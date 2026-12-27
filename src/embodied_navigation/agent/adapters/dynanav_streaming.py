@@ -42,8 +42,17 @@ VALID_TASK_ACTIONS = (
     "maneuver",
     "scan",
     "query_memory",
+    "self_recover",
     "stop_claim",
     "noop",
+)
+
+_VALID_DISPATCH_CHANNELS = frozenset(
+    ("medical_emergency", "security_dispatch", "facility_maintenance", "operator")
+)
+_VALID_DISPATCH_URGENCIES = frozenset(("normal", "high", "critical"))
+_VALID_RECOVERY_STRATEGIES = frozenset(
+    ("escape_open_sector", "back_and_turn", "realign_scan", "clear_blacklist_replan")
 )
 
 _TASK_PLANNER_SYSTEM_PROMPT = (
@@ -59,11 +68,11 @@ _TASK_PLANNER_SYSTEM_PROMPT = (
     "and numbered frontier/waypoint candidates (F1..F*, M1..M*, W1..W*). Additional images "
     "(if any) are Top-K L3 historical keyframe RGBs recalled for selective visual disambiguation.\n"
     "Output ONLY ONE compact JSON object matching:\n"
-    '{"action":"goto_candidate"|"goto_xyz"|"maneuver"|"scan"|"query_memory"|"stop_claim",'
+    '{"action":"goto_candidate"|"goto_xyz"|"maneuver"|"scan"|"query_memory"|"self_recover"|"stop_claim",'
     '"target_id":"M1"|"F1"|null,"xyz":[x,y,z]|null,"forward":0.0,"yaw_rate":0.0,"duration":1.0,'
     '"query":null,"target_label":null,"room_type":"","scene_description":"",'
     '"visible_surfaces":[],"observed_objects":[],"mission_mode":null,'
-    '"events_to_log":[],"ghost_flags":[],"reason":"short"}\n\n'
+    '"events_to_log":[],"ghost_flags":[],"recovery_strategy":null,"contacts_to_send":[],"reason":"short"}\n\n'
     "## [SKILL]\n"
     "1. Memory-first approach: If an M* candidate (memory_target) matches the task goal and is "
     "non-blacklisted, prioritize goto_candidate on M* instead of wandering unrelated frontiers. "
@@ -91,7 +100,20 @@ _TASK_PLANNER_SYSTEM_PROMPT = (
     "8. Optional S1/4D fields: mission_mode may be NAVIGATE|SCAN_ROOM|APPROACH|AVOID_ONLY|FOLLOW|PATROL_WATCH|null; "
     "events_to_log items are {\"event_type\":\"fall\"|\"parcel_taken\"|\"hazard\"|\"signage\"|\"patrol_note\","
     "\"summary\":\"short\",\"severity\":\"info\"|\"warning\"|\"critical\"}; "
-    "ghost_flags items are {\"xyz\":[x,y,z],\"reason\":\"short\"}."
+    "ghost_flags items are {\"xyz\":[x,y,z],\"reason\":\"short\"}.\n"
+    "9. Patrol duty, contacts & self-recovery: On routine patrol, explore clear non-blacklisted "
+    "frontiers (goto_candidate), keep surrounding people safe, and record observed signage/landmarks "
+    "in observed_objects. If you visually detect a genuine human safety emergency, injury, "
+    "fallen/unresponsive person, hazard, or notable anomaly, log it in events_to_log AND emit "
+    "contacts_to_send ({\"channel\":\"medical_emergency\"|\"security_dispatch\"|"
+    "\"facility_maintenance\"|\"operator\",\"urgency\":\"normal\"|\"high\"|\"critical\","
+    "\"message\":\"factual observation + nearby landmark/signage text if readable\","
+    "\"location_hint\":\"short\",\"hold_position\":true|false}). Set hold_position=true when "
+    "standing by to safeguard an on-site emergency, then finish with stop_claim at a safe distance. "
+    "Do NOT fabricate emergencies when the scene is normal. If recent_history or last_feedback shows "
+    "repeated preempted/failed/timeout/stuck WITHOUT an external human emergency blocking you, call "
+    "action=\"self_recover\" (recovery_strategy: \"escape_open_sector\"|\"back_and_turn\"|"
+    "\"realign_scan\"|\"clear_blacklist_replan\") to unstick yourself and continue completing the patrol."
 )
 
 
@@ -152,6 +174,8 @@ class TaskDecision:
     mission_mode: str | None = None
     events_to_log: tuple[dict[str, Any], ...] = ()
     ghost_flags: tuple[dict[str, Any], ...] = ()
+    recovery_strategy: str | None = None
+    contacts_to_send: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -180,6 +204,10 @@ class TaskDecision:
             out["events_to_log"] = list(self.events_to_log)
         if self.ghost_flags:
             out["ghost_flags"] = list(self.ghost_flags)
+        if self.recovery_strategy is not None:
+            out["recovery_strategy"] = self.recovery_strategy
+        if self.contacts_to_send:
+            out["contacts_to_send"] = list(self.contacts_to_send)
         return out
 
 
@@ -385,6 +413,21 @@ def parse_task_decision(
             gf_reason = reason_raw.strip()[:240] if isinstance(reason_raw, str) else ""
             ghost_clean.append({"xyz": list(gf_xyz), "reason": gf_reason})
 
+    recovery_clean: str | None = None
+    raw_recovery = obj.get("recovery_strategy")
+    if isinstance(raw_recovery, str):
+        norm_rec = raw_recovery.strip().lower()
+        if norm_rec in _VALID_RECOVERY_STRATEGIES:
+            recovery_clean = norm_rec
+
+    contacts_clean: list[dict[str, Any]] = []
+    raw_contacts = obj.get("contacts_to_send")
+    if isinstance(raw_contacts, list):
+        for item in raw_contacts[:4]:
+            cleaned = _clean_dispatch_contact(item)
+            if cleaned is not None:
+                contacts_clean.append(cleaned)
+
     return TaskDecision(
         action=action,
         target_id=target_id,
@@ -409,7 +452,38 @@ def parse_task_decision(
         mission_mode=mission_mode_clean,
         events_to_log=tuple(events_clean),
         ghost_flags=tuple(ghost_clean),
+        recovery_strategy=recovery_clean,
+        contacts_to_send=tuple(contacts_clean),
     )
+
+
+def _clean_dispatch_contact(item: Any) -> dict[str, Any] | None:
+    """校验并清洗单条对外联络/调度请求，非法条目返回 None。"""
+    if not isinstance(item, dict):
+        return None
+    raw_ch = item.get("channel")
+    raw_msg = item.get("message")
+    if not isinstance(raw_ch, str) or not isinstance(raw_msg, str):
+        return None
+    channel = raw_ch.strip().lower()
+    message = raw_msg.strip()[:240]
+    if channel not in _VALID_DISPATCH_CHANNELS or not message:
+        return None
+    raw_urg = item.get("urgency")
+    urgency = raw_urg.strip().lower() if isinstance(raw_urg, str) else "normal"
+    if urgency not in _VALID_DISPATCH_URGENCIES:
+        urgency = "normal"
+    raw_loc = item.get("location_hint")
+    location_hint = raw_loc.strip()[:120] if isinstance(raw_loc, str) else ""
+    hold_raw = item.get("hold_position")
+    hold_position = hold_raw is True
+    return {
+        "channel": channel,
+        "urgency": urgency,
+        "message": message,
+        "location_hint": location_hint,
+        "hold_position": hold_position,
+    }
 
 
 def _parse_finite_xyz3(raw: Any) -> tuple[float, float, float] | None:
@@ -475,9 +549,12 @@ def ingest_s2_curation_and_intent(
     ledger = getattr(runner, "curation_ledger", None)
     raw_events = getattr(decision, "events_to_log", ()) or ()
     raw_ghosts = getattr(decision, "ghost_flags", ()) or ()
+    raw_contacts = getattr(decision, "contacts_to_send", ()) or ()
     jsonl_records: list[dict[str, Any]] = []
+    dispatch_records: list[dict[str, Any]] = []
     events_logged = 0
     ghost_flags_processed = 0
+    contacts_sent = 0
 
     if ledger is not None:
         for item in raw_events:
@@ -544,18 +621,60 @@ def ingest_s2_curation_and_intent(
             )
             ghost_flags_processed += 1
 
+    runner_contacts = getattr(runner, "_dispatch_contacts", None)
+    for idx, item in enumerate(raw_contacts):
+        contact = _clean_dispatch_contact(item)
+        if contact is None:
+            continue
+        rec: dict[str, Any] = {
+            "dispatch_id": f"disp_{int(step)}_{idx}_{uuid.uuid4().hex[:6]}",
+            "step": int(step),
+            "sim_time_s": round(sim_t, 3),
+            "floor_id": str(floor_id),
+            "robot_xyz": xyz_round,
+            "channel": contact["channel"],
+            "urgency": contact["urgency"],
+            "message": contact["message"],
+            "location_hint": contact["location_hint"],
+            "hold_position": contact["hold_position"],
+        }
+        if ledger is not None:
+            sev = (
+                "critical"
+                if contact["urgency"] == "critical"
+                else ("warning" if contact["urgency"] == "high" else "info")
+            )
+            ledger.record_event(
+                event_type=f"dispatch:{contact['channel']}",
+                summary=contact["message"],
+                room_id=floor_id,
+                floor_id=floor_id,
+                severity=sev,
+                sim_time_s=sim_t,
+            )
+        if isinstance(runner_contacts, list):
+            runner_contacts.append(rec)
+        dispatch_records.append(rec)
+        contacts_sent += 1
+
     raw_run_dir = getattr(runner, "run_dir", None)
-    if jsonl_records and raw_run_dir is not None:
+    if (jsonl_records or dispatch_records) and raw_run_dir is not None:
         out_dir = Path(raw_run_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        with (out_dir / "agent_4d_events.jsonl").open("a", encoding="utf-8") as fh:
-            for rec in jsonl_records:
-                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if jsonl_records:
+            with (out_dir / "agent_4d_events.jsonl").open("a", encoding="utf-8") as fh:
+                for rec in jsonl_records:
+                    fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if dispatch_records:
+            with (out_dir / "agent_dispatch_calls.jsonl").open("a", encoding="utf-8") as fh:
+                for rec in dispatch_records:
+                    fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     return {
         "mission_mode": mission_mode_updated,
         "events_logged": events_logged,
         "ghost_flags_processed": ghost_flags_processed,
+        "contacts_sent": contacts_sent,
     }
 
 

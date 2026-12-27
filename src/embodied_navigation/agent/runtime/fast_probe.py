@@ -119,6 +119,7 @@ class LocalFastProbe:
         self._last_l1_xyz: tuple[float, float, float] | None = None
         self._stuck_anchor_ns: int | None = None
         self._stuck_anchor_xyz: tuple[float, float, float] | None = None
+        self._stuck_anchor_yaw: float | None = None
         self._prev_robot_stamp_ns: int | None = None
         self._prev_robot_xyz: tuple[float, float, float] | None = None
         self._prev_visual_thumb: np.ndarray | None = None
@@ -148,13 +149,18 @@ class LocalFastProbe:
 
     def reset_stuck_timer(
         self,
-        *,
         stamp_ns: int | None = None,
         position_xyz: Sequence[float] | None = None,
+        yaw_rad: float | None = None,
     ) -> None:
         """在新动作代次或外部重置时清空零进度卡滞计时器。"""
         self._stuck_anchor_ns = int(stamp_ns) if stamp_ns is not None else None
         self._stuck_anchor_xyz = _to_vec3(position_xyz)
+        self._stuck_anchor_yaw = (
+            float(yaw_rad)
+            if (yaw_rad is not None and not isinstance(yaw_rad, bool) and math.isfinite(float(yaw_rad)))
+            else None
+        )
 
     def _compute_visual_delta(self, frame: Any) -> float | None:
         """对前视帧执行降采样灰度差分，输出归一化视觉突变分值。"""
@@ -213,6 +219,7 @@ class LocalFastProbe:
         action_epoch: int = 0,
         state_epoch: int = 0,
         robot_xyz: Sequence[float] | None = None,
+        robot_yaw_rad: float | None = None,
         robot_velocity_xyz: Sequence[float] | None = None,
         tracks: Sequence[DynamicTrackTagRecord | Mapping[str, Any] | Any] = (),
         min_clearance_m: float | None = None,
@@ -240,18 +247,37 @@ class LocalFastProbe:
             else 0.0
         )
 
-        # 卡滞/零进度计时
+        # 卡滞/零进度计时（兼顾原地转向航向进度）
+        yaw_val = (
+            float(robot_yaw_rad)
+            if (
+                robot_yaw_rad is not None
+                and not isinstance(robot_yaw_rad, bool)
+                and math.isfinite(float(robot_yaw_rad))
+            )
+            else None
+        )
+        yaw_progressed = False
+        if yaw_val is not None and self._stuck_anchor_yaw is not None:
+            yaw_diff = abs((yaw_val - self._stuck_anchor_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+            yaw_progressed = yaw_diff >= 0.08
+
         stuck_duration_s = 0.0
         if not motion_active or r_xyz is None:
             self._stuck_anchor_ns = cur_ns
             self._stuck_anchor_xyz = r_xyz
+            self._stuck_anchor_yaw = yaw_val
         elif self._stuck_anchor_xyz is None or self._stuck_anchor_ns is None:
             self._stuck_anchor_ns = cur_ns
             self._stuck_anchor_xyz = r_xyz
-        elif math.dist(r_xyz, self._stuck_anchor_xyz) >= self.progress_epsilon_m:
+            self._stuck_anchor_yaw = yaw_val
+        elif math.dist(r_xyz, self._stuck_anchor_xyz) >= self.progress_epsilon_m or yaw_progressed:
             self._stuck_anchor_ns = cur_ns
             self._stuck_anchor_xyz = r_xyz
+            self._stuck_anchor_yaw = yaw_val
         else:
+            if self._stuck_anchor_yaw is None and yaw_val is not None:
+                self._stuck_anchor_yaw = yaw_val
             stuck_duration_s = max(0.0, (cur_ns - self._stuck_anchor_ns) * 1e-9)
 
         # 动态 Track 与 8 方向径向净空/动作可行性扫描（eff_clearance 仅保留纯径向净空，不混入方向投影障碍距）

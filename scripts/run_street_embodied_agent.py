@@ -15,7 +15,7 @@ from embodied_navigation.agent.adapters.street_embodied_orchestrator import (
 def main() -> int:
     """解析命令行参数并执行单集街区具身闭环。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", required=True, help="单指令自然语言任务描述")
+    parser.add_argument("--task", default="执行日常巡查任务并保障现场人员安全。", help="单指令自然语言任务描述")
     parser.add_argument("--urbanverse", type=Path, help="已核查支撑的派生街区目录，省略时使用医院")
     parser.add_argument("--storefront", type=Path, help="在同一街区挂接通过彩深与碰撞检查的动作层")
     parser.add_argument("--isaac-root", type=Path, help="指定 Isaac 安装目录，覆盖原生启动器默认值")

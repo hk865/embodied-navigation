@@ -154,6 +154,7 @@ class MidtermHarnessBridge:
         camera_pose_4x4: Any = None,
         intrinsics: Mapping[str, float] | None = None,
         robot_xyz: Sequence[float] | None = None,
+        robot_yaw_rad: float | None = None,
         robot_velocity_xyz: Sequence[float] = (0.0, 0.0, 0.0),
         action_epoch: int = 0,
         state_epoch: int = 0,
@@ -161,6 +162,7 @@ class MidtermHarnessBridge:
         min_static_clearance_m: float | None = None,
         sector8_clearance_m: Mapping[str, float | None] | None = None,
         action_feasibility: Mapping[str, Mapping[str, Any]] | None = None,
+        motion_active: bool = True,
     ) -> MidtermBridgeStepResult:
         """单步消费 ``MidtermSnapshot``，输出语义轨迹、隔离回执、光学/退化标志与探针信号。"""
         crop_extractor = None
@@ -204,11 +206,13 @@ class MidtermHarnessBridge:
                 action_epoch=action_epoch,
                 state_epoch=state_epoch,
                 robot_xyz=robot_xyz,
+                robot_yaw_rad=robot_yaw_rad,
                 robot_velocity_xyz=robot_velocity_xyz,
                 tracks=track_records,
                 min_clearance_m=min_static_clearance_m,
                 sector8_clearance_m=sector8_clearance_m,
                 action_feasibility=action_feasibility,
+                motion_active=motion_active,
                 visual_delta_score=visual_change_score if visual_change_score > 0.0 else None,
             )
 

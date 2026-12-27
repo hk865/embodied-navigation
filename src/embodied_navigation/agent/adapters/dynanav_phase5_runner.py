@@ -31,6 +31,7 @@ from embodied_navigation.agent.adapters.ego_bev_renderer import (
     render_ego_bev_and_composite,
 )
 from embodied_navigation.agent.adapters.midterm_harness_bridge import MidtermHarnessBridge
+from embodied_navigation.agent.adapters.patrol_recovery import execute_patrol_self_recovery
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
     DEFAULT_TACTICAL_PLAYBOOKS,
@@ -314,6 +315,7 @@ class Phase5EmbodiedLiveRunner:
         self._preemption_events: list[dict[str, Any]] = []
         self._visited_xyz: list[tuple[float, float, float]] = []
         self._blacklist: dict[str, int] = {}
+        self._dispatch_contacts: list[dict[str, Any]] = []
         self._scans_executed = 0
         self._last_scan_travel_m = 0.0
         self._stair_climb_summary: dict[str, Any] | None = None
@@ -1112,7 +1114,7 @@ class Phase5EmbodiedLiveRunner:
                 self._consec_preempt_hits = 0
 
             if (
-                self._consec_preempt_hits >= self.preemption_min_hits
+                self._consec_preempt_hits >= (1 if verdict.risk >= 3 else self.preemption_min_hits)
                 and is_preempt_verdict
                 and (now - self._last_preempt_time) >= self.preemption_cooldown_s
             ):
@@ -1286,11 +1288,13 @@ class Phase5EmbodiedLiveRunner:
         br_res = self.bridge.consume(
             snap,
             robot_xyz=robot_xyz,
+            robot_yaw_rad=yaw_rad,
             action_epoch=self._action_epoch,
             state_epoch=self._fast_frame_seq,
             min_static_clearance_m=bev_obs.min_static_clearance_m,
             sector8_clearance_m=bev_obs.sector8_clearance_m,
             action_feasibility=bev_obs.action_feasibility,
+            motion_active=(self._current_robot_state != "IDLE_NO_GOAL"),
         )
         goal_rel_m: list[float] | None = None
         if self._current_goal_xyz is not None and len(self._current_goal_xyz) >= 3:
@@ -1452,7 +1456,7 @@ class Phase5EmbodiedLiveRunner:
             req = waypoint_mailbox.submit(
                 self.mailbox,
                 action="yaw",
-                ttl_s=60.0,
+                ttl_s=12.0,
                 pose_source=self.pose_source,
                 run_id=run_id,
                 extra={"delta_yaw_rad": math.radians(step_deg), "action_epoch": self._action_epoch},
@@ -1460,12 +1464,11 @@ class Phase5EmbodiedLiveRunner:
             res = self._wait_for_action(
                 int(req["seq"]),
                 run_id,
-                timeout_s=65.0,
+                timeout_s=14.0,
                 pump_fast_selector=True,
                 allow_preemption=False,
             )
-            if res.get("success"):
-                ok += 1
+            ok += int(_is_action_confirmed_success(res) or _is_action_confirmed_success(self._run_maneuver_pulse(run_id, forward=0.0, yaw_rate=0.15 if step_deg >= 0 else -0.15, duration_s=min(2.0, max(0.6, abs(math.radians(step_deg)) / 0.15)), pump_fast=False)))
         self._scans_executed += 1
         return ok
 
@@ -1923,6 +1926,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
+                    if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(
                         self.mailbox,
                         action="goto",
@@ -1962,6 +1966,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
+                    if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(
                         self.mailbox,
                         action="goto",
@@ -2005,6 +2010,9 @@ class Phase5EmbodiedLiveRunner:
                     )
                     exec_info = {"status": res.get("status"), "success": bool(res.get("success"))}
                     last_feedback = f"maneuver -> {res.get('status')}"
+                elif decision.action == "self_recover":
+                    e = exec_info = execute_patrol_self_recovery(self, run_id, step, decision.recovery_strategy)
+                    last_feedback = f"self_recover({e['strategy']},{e['chosen_sector']}) -> {e['status']}"
                 else:
                     last_feedback = f"{decision.action} ({decision.reason})"
 
@@ -2083,6 +2091,7 @@ class Phase5EmbodiedLiveRunner:
             },
             "backend_status": self._read_backend_status(),
             "curation_events": self.curation_ledger.query_events(max_results=50),
+            "dispatch_contacts": list(self._dispatch_contacts),
             "preemption_events": list(self._preemption_events),
             "stair_climb": self._stair_climb_summary,
             "floor_summary": {

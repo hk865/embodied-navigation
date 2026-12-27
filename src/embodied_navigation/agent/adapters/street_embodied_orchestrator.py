@@ -125,7 +125,7 @@ def build_hedged_street_runner(
     step_timeout_s: float = 55.0,
     opening_scan: bool = False,
     preemption_cooldown_s: float = 4.0,
-    preemption_min_hits: int = 1,
+    preemption_min_hits: int = 2,
     fast_selector_hz: float = 2.5,
     target_label: str | None = None,
 ) -> Phase5EmbodiedLiveRunner:
@@ -216,7 +216,7 @@ def build_hedged_street_runner(
 
     dispatcher.close = _close_with_slots  # type: ignore[method-assign]
 
-    return Phase5EmbodiedLiveRunner(
+    runner = Phase5EmbodiedLiveRunner(
         run_dir,
         task_instruction=task_instruction,
         planner=planner,
@@ -234,6 +234,10 @@ def build_hedged_street_runner(
         hedged_dispatcher=dispatcher,
         fast_action_schema="direction12",
     )
+    if runner.bridge.fast_probe is not None:
+        runner.bridge.fast_probe.stuck_watch_s = 3.5
+        runner.bridge.fast_probe.stuck_escalate_s = 6.5
+    return runner
 
 
 def _wait_for_fresh_pose(
@@ -357,6 +361,7 @@ def run_single_prompt_street_episode(
                     "reached_goals": agent_report.get("reached_goals"),
                     "fast_selector": agent_report.get("fast_selector"),
                     "curation_events": agent_report.get("curation_events"),
+                    "dispatch_contacts": agent_report.get("dispatch_contacts"),
                     "stop_receipt": agent_report.get("stop_receipt"),
                 }
             )
