@@ -32,7 +32,9 @@ def review_native_motion(native: Path):
     capture = native / "capture"
     result = load_json(capture / "result.json")
     backend = load_json(native / "backend_status.json")
-    receipt = list(source_rows(capture / "interactive/receipts.jsonl"))
+    # 纯等待的有限录制可能从未收到航点，不能补写到达记录。
+    log = capture / "interactive/receipts.jsonl"
+    receipt = list(source_rows(log)) if log.exists() else []
     submitted = [x["seq"] for x in receipt if x["event"] == "waypoint_accepted"]
     reached = [x["seq"] for x in receipt if x["event"] == "waypoint_reached"]
     failed = {x["seq"]: x.get("reason") for x in receipt if x["event"] == "waypoint_failed"}
@@ -51,7 +53,7 @@ def review_native_motion(native: Path):
             last = dict(position_xyz_m=row["aligned_position_xyz_m"], yaw_rad=row["aligned_yaw_rad"],
                         source_s=row["odom_stamp_s"], frame=row["frame_id"])
     pairs = result["contact_pair_summary"]
-    return dict(end_reason=result["end_reason"], transport_receipts="native/capture/interactive/receipts.jsonl",
+    return dict(end_reason=result["end_reason"], transport_receipts="native/capture/interactive/receipts.jsonl" if receipt else None,
                 simulation_s=result["last_imu_clock_check"]["physics_s"], wall_loop_s=result["loop_wall_seconds"],
                 accepted=submitted, reached=reached, failed=failed, delivery_proof=None,
                 pose_sources=sorted({row["navigation_pose_source"] for row in frames}),

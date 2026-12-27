@@ -78,3 +78,20 @@ class NativeStampTests(unittest.TestCase):
         shifted = [t + 1 for t in source]
         self.assertFalse(compare_stamps(shifted, source, 5_000_000)["exact"])
         self.assertFalse(compare_stamps(source[::2], source[::2], 5_000_000)["exact"])
+
+
+class NativeRecordingEnvironmentTests(unittest.TestCase):
+    def test_recording_environment_is_private_to_receiver(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from embodied_navigation.simulation.street.hospital import recorder_environment
+
+        before = dict(os.environ)
+        with TemporaryDirectory() as temp:
+            env = recorder_environment(87, Path(temp))
+            self.assertEqual(before, dict(os.environ))
+            self.assertEqual(env["ROS_DOMAIN_ID"], "87")
+            self.assertEqual(env["FASTDDS_BUILTIN_TRANSPORTS"], "UDPv4")
+            self.assertTrue(Path(env["FASTRTPS_DEFAULT_PROFILES_FILE"]).is_file())
+            self.assertIn(str(Path(temp) / "install/ros/lib"), env["LD_LIBRARY_PATH"])

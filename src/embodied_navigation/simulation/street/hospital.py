@@ -1,0 +1,130 @@
+"""启动医院原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import traceback
+
+from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
+from embodied_navigation.project import data_root, project_root
+from .launch import check_volume, freeze, interrupt
+from .native_review import review_native_motion
+from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN
+
+
+def recorder_environment(domain, prefix):
+    """在录包子进程注册扫描消息，避免把接收缓冲和动态库路径注入原生控制器。"""
+    site = f"python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    lib = prefix / "install/ros/lib"
+    env = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+               FASTDDS_BUILTIN_TRANSPORTS="UDPv4",
+               FASTRTPS_DEFAULT_PROFILES_FILE=str(project_root() / "configs/simulation/dynanav/observer_udp_rx4m.xml"))
+    for key, folder in (("LD_LIBRARY_PATH", lib), ("PYTHONPATH", lib / site), ("AMENT_PREFIX_PATH", lib.parent)):
+        env[key] = os.pathsep.join([str(folder), *([env[key]] if env.get(key) else [])])
+    return env
+
+
+def _available(domain):
+    """避免和已有实验的本地 UDP 参与者共用相同话题、时钟和动作邮箱。"""
+    if not 0 <= domain <= 232:
+        raise ValueError("请选择可用的 ROS 域")
+    listing = subprocess.check_output(["ss", "-H", "-l", "-u", "-n"], text=True)
+    first = 7400 + 250 * domain
+    for line in listing.splitlines():
+        port = line.split()[3].rsplit(":", 1)[-1]
+        if port.isdigit() and first <= int(port) < first + 250:
+            raise RuntimeError("本机该域的端口已占用，请选择空闲域")
+
+
+def _run_pair(folder, launch, environment, recorder_env):
+    recorder_cmd = [
+        "ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "268435456",
+        "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
+        "-o", str(folder / "sensors"), "--topics", CLOCK, IMU, RGB, INFO, LIDAR, SCAN,
+    ]
+    with (folder / "recorder.log").open("w") as log, (folder / "launcher.log").open("w") as main:
+        recorder = subprocess.Popen(recorder_cmd, cwd=project_root(), env=recorder_env, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            native = subprocess.Popen(launch, cwd=project_root(), env=environment, stdout=main,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                while native.poll() is None:
+                    if recorder.poll() is not None:
+                        raise RuntimeError("录包进程提前退出，检查 recorder.log")
+                    try:
+                        native.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if native.poll() is None:
+                    # 原生壳已有停车、超时、进程组回收和地图保存逻辑。
+                    native.terminate()
+                    native.wait()
+        finally:
+            if recorder.poll() is None:
+                recorder.send_signal(signal.SIGINT)
+            recorder.wait()
+    if native.returncode or recorder.returncode:
+        raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
+
+
+def run_hospital(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path):
+    """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
+    signal.signal(signal.SIGTERM, interrupt)
+    root = data_root()
+    check_volume(root, 2 * 1024**3 + seconds * 40 * 1024**2)
+    _available(domain)
+    scene = root / "runtime_assets/street/indoor/Isaac/Environments/Hospital/hospital.usd"
+    if not scene.is_file():
+        raise FileNotFoundError("请先准备医院 USD 及其依赖")
+    launch_env = dict(os.environ, ROS_DOMAIN_ID=str(domain), SIMULATION_SCENE=str(scene),
+                      DURATION_SIM_S=str(seconds), SPEED_MPS=str(speed), BUILD_PREFIX=str(lio_prefix.resolve()))
+    record_env = recorder_environment(domain, lio_prefix.resolve())
+    subprocess.run([sys.executable, "-B", "-c",
+                    "import rosbag2_py; from dynanav_sensor_msgs.msg import CompleteLidarScan"],
+                   env=record_env, check=True)
+    folder = root / "runs/street-game-simulation" / datetime.now(timezone.utc).strftime("go2-hospital-%Y%m%dT%H%M%SZ")
+    folder.mkdir(parents=True)
+    print(folder, flush=True)
+    native = folder / "native"
+    launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
+              "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / "config/hospital_go2.json")]
+    meta = freeze(folder)
+    manifest = folder / "manifest.json"
+    meta.update(scene=str(scene.relative_to(root)), hospital_sha256=sha256_file(scene), status="starting",
+                sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
+                ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
+                observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
+                ros_domain_id=domain, clock="传感器消息头为仿真时间，录包索引为接收墙钟",
+                frames="估计位姿使用 livo_post_vio，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
+                report="experiments/street-game-simulation/DELIVERY.md")
+    atomic_write_json(manifest, meta, ensure_ascii=False)
+    try:
+        _run_pair(folder, launch, launch_env, record_env)
+        private = folder / "private"
+        private.mkdir(mode=0o700)
+        review = review_native_motion(native)
+        atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
+        meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing")
+        output = subprocess.run([sys.executable, "-B", "scripts/audit_street_native_bag.py", str(folder)],
+                                cwd=project_root(), env=record_env, capture_output=True, text=True)
+        if not output.stdout.strip():
+            raise RuntimeError(output.stderr)
+        audit = json.loads(output.stdout)
+        atomic_write_json(folder / "audit.json", audit, indent=2)
+        complete = audit["complete"] and output.returncode == 0
+        meta.update(status="recorded" if complete else "incomplete_bag", audit="audit.json",
+                    fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
+                    native_os1=True, depth_published=False, imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
+        print(meta["status"], flush=True)
+        return complete
+    except BaseException:
+        meta.update(status="incomplete", error=traceback.format_exc())
+        raise
+    finally:
+        atomic_write_json(manifest, meta, ensure_ascii=False, indent=2, allow_nan=False)
