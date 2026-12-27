@@ -54,6 +54,19 @@ def _bake(cast, target):
     stage.SetEndTimeCode(source.GetEndTimeCode())
     if not UsdSkel.BakeSkinning(Usd.PrimRange(stage.GetPrimAtPath("/Players"))):
         raise RuntimeError("无法将人物骨骼重放至独立变形层")
+    # 标准烘焙只将 SkelRoot 降为 Xform。Kit 仍可能读取下层网格指向骨架的绑定并二次变形。
+    # 只在烘焙覆盖层屏蔽这些继承项。角色的贴图绑定和独立物理骨段保持不变。
+    for prim in list(Usd.PrimRange(stage.GetPrimAtPath("/Players"))):
+        if prim.IsA(UsdSkel.Skeleton):
+            prim.SetActive(False)
+        elif prim.HasAPI(UsdSkel.BindingAPI):
+            prim.RemoveAPI(UsdSkel.BindingAPI)
+            for attr in prim.GetAuthoredAttributes():
+                if attr.GetName().startswith(("primvars:skel:", "skel:")):
+                    attr.Block()
+            for rel in prim.GetAuthoredRelationships():
+                if rel.GetName().startswith("skel:"):
+                    rel.SetTargets([])
     layer.Save()
     # 按相同的可见蒙皮网格路径和顶点顺序复查，避免把隐藏的头盔和工牌纳入误差。
     errors = []
