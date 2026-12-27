@@ -14,6 +14,7 @@ from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
 from .native_review import review_native_motion
 from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN
+from .urbanverse import source_files
 
 
 def recorder_environment(domain, prefix):
@@ -83,7 +84,8 @@ def select_stage(root, urbanverse):
     scene = folder / "street.usda"
     if (meta["status"] != "verified" or meta["visual_markers_active"] is not False
             or sha256_file(scene) != meta["scene_sha256"]
-            or sha256_file(folder / "source/World0.usd") != meta["source_sha256"]):
+            or sha256_file(folder / "source/World0.usd") != meta["source_sha256"]
+            or source_files(folder / "source") != meta.get("source_files")):
         raise ValueError("街区场景未通过独立支撑检查，或已与检查时不同")
     return "urbanverse", scene
 

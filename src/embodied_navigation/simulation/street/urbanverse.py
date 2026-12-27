@@ -18,6 +18,30 @@ STREET_SURFACES = (ROAD, LEFT, LEFT + "_01", RIGHT)
 WORLD_HASH = "c837aad8481ad19d0c78f0b71d5689da8fa660a6944ba7524dce7d6c524f6d40"
 
 
+def source_files(source):
+    """派生层只引用原件，主 USD 哈希无法发现子网格被替换或贴图别名丢失。"""
+    textures = source / "SubUSDs/textures"
+    if (source / "SubUSDs/materials/textures").resolve(strict=True) != textures.resolve(strict=True):
+        raise ValueError("街道贴图别名与核验时不同")
+    return {p.relative_to(source).as_posix(): sha256_file(p) for p in sorted(source.rglob("*")) if p.is_file()}
+
+
+def _disable_unused_templates(stage):
+    """原件三份未绑定模板引用缺失的材质库，先检查关系和继承绑定再在强层停用。"""
+    from pxr import UsdShade
+
+    templates = ["/World/Looks/" + name for name in
+                 ("material_tmp", "material_walkable_stair_base", "material_walkable_stair_base2")]
+    targets = {str(t) for p in stage.Traverse() for r in p.GetRelationships() for t in r.GetTargets()}
+    bound = {str(UsdShade.MaterialBindingAPI(p).ComputeBoundMaterial()[0].GetPath())
+             for p in stage.Traverse() if p.GetTypeName() in ("Mesh", "GeomSubset")}
+    if (targets | bound).intersection(templates):
+        raise ValueError("缺少依赖的模板已被用于场景，不可直接停用")
+    for path in templates:
+        stage.GetPrimAtPath(path).SetActive(False)
+    return templates
+
+
 def compose(original: Path, folder: Path):
     """强层只修复已知场景，保留原有 19 个网格碰撞体和材质引用。"""
     from pxr import Usd, UsdGeom, UsdPhysics
@@ -38,6 +62,7 @@ def compose(original: Path, folder: Path):
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     # 调试射线标记须在任何渲染器挂接前停用。只用原网格，避免隐形无限平面填补缺口。
     stage.GetPrimAtPath("/Visuals").SetActive(False)
+    templates = _disable_unused_templates(stage)
     planes = [p for p in stage.Traverse() if p.GetTypeName() == "Plane" and p.HasAPI(UsdPhysics.CollisionAPI)]
     if len(planes) != 21:
         raise ValueError("原件共面碰撞数量已变更")
@@ -53,6 +78,7 @@ def compose(original: Path, folder: Path):
     if stage.GetCompositionErrors() or len(active) != 19 or not set(STREET_SURFACES).issubset(active):
         raise RuntimeError("组合层缺少地面、道具碰撞或依赖项")
     return dict(active_colliders=active, planes_disabled=len(planes), visual_markers_active=False,
+                unused_templates_disabled=templates, source_files=source_files(assets),
                 dome_intensity=1250.0, renderer="RTX", physics="CPU", texture_alias="SubUSDs/materials/textures")
 
 

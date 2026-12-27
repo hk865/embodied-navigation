@@ -81,6 +81,40 @@ class NativeStampTests(unittest.TestCase):
 
 
 class NativeRecordingEnvironmentTests(unittest.TestCase):
+    def test_support_check_is_bound_to_subordinate_assets(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from embodied_navigation.common.runtime_io import sha256_file
+        from embodied_navigation.simulation.street.native import select_stage
+        from embodied_navigation.simulation.street.urbanverse import source_files
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "runs/street-game-simulation/ready"
+            assets = folder / "source"
+            sub = assets / "SubUSDs"
+            (sub / "textures").mkdir(parents=True)
+            (sub / "materials").mkdir()
+            link = sub / "materials/textures"
+            link.symlink_to("../textures", target_is_directory=True)
+            scene = folder / "street.usda"
+            scene.write_text("场景")
+            original = assets / "World0.usd"
+            original.write_text("来源")
+            mesh = sub / "mesh.usd"
+            mesh.write_text("已验证网格")
+            meta = dict(status="verified", visual_markers_active=False, scene_sha256=sha256_file(scene),
+                        source_sha256=sha256_file(original), source_files=source_files(assets))
+            (folder / "manifest.json").write_text(json.dumps(meta))
+            self.assertEqual(select_stage(root, folder), ("urbanverse", scene))
+            mesh.write_text("被替换的网格")
+            with self.assertRaises(ValueError):
+                select_stage(root, folder)
+            link.unlink()
+            with self.assertRaises(FileNotFoundError):
+                select_stage(root, folder)
+
     def test_matching_empty_source_is_not_a_usable_recording(self):
         from types import SimpleNamespace
         from embodied_navigation.simulation.street.rtx_audit import RGB, LIDAR, SCAN, payload_problem
