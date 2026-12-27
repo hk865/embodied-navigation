@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "私有四维事件逐行记录",
-  "description": "仅供离线评测。三维位置为场地右手系，时间相对本次首帧。未证明可见、无报告或不涉及残影时保留空值。",
+  "description": "仅供离线评测。三维位置为场地右手系，社区、独立门店从首帧计时，原生门店按仿真零点。未证明可见、无报告或不涉及残影时保留空值。",
   "type": "object",
   "additionalProperties": false,
   "required": [

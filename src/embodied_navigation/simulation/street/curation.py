@@ -12,11 +12,11 @@ from .launch import check_volume, git
 
 
 def outdoor_event(stamps, i, *, ident, kind, anchor, xyz, evidence, moving="unknown",
-                  trust="solid", severity="warning", **detail):
-    """输入统一为场地右手米制三维坐标。时间相对于传感器首帧。"""
+                  trust="solid", severity="warning", origin_ns=None, **detail):
+    """输入统一为场地右手米制三维坐标。默认以首帧为零，原生运行使用仿真零点。"""
     x, y, z = map(float, xyz)
     stamp = int(stamps[i])
-    t = (stamp - int(stamps[0])) / 1e9
+    t = (stamp - (int(stamps[0]) if origin_ns is None else origin_ns)) / 1e9
     return dict(event_id=ident, kind=kind, movability=moving, optical_trust=trust, ghost_kind=None,
                 xyz_m=[x, y, z], anchor=anchor, floor_id=0, room_id="outdoor",
                 sim_time_s=t, physical_effect_s=t, first_visible_s=None, first_reported_s=None,
@@ -114,9 +114,47 @@ def validate_event(row, validator):
         raise ValueError("事件不能在生效前可见")
 
 
+def begin_review(run, origin, **details):
+    """只在新的私有目录生成派生证据。输入场次保持只读。"""
+    schema = project_root() / "configs/simulation/street/curation.schema.json"
+    folder = data_root() / "runs/street-game-simulation" / datetime.now(timezone.utc).strftime("curation-%Y%m%dT%H%M%S.%fZ")
+    folder.mkdir(parents=True, mode=0o700)
+    print(folder, flush=True)
+    meta = dict(status="incomplete", branch=git("branch", "--show-current"), commit=git("rev-parse", "HEAD"),
+                changes=git("status", "--porcelain", "-uall"), backup=None,
+                source_commit=origin["commit"],
+                config=run.name + "/config/", schema_sha256=sha256_file(schema),
+                ground_truth="private/events.jsonl",
+                report="experiments/street-game-simulation/REPORT.md",
+                reproduce=["python3", "scripts/export_street_events.py", str(run)])
+    meta.update(details)
+    out = folder / "private"
+    out.mkdir(mode=0o700)
+    atomic_write_json(folder / "manifest.json", meta, ensure_ascii=False)
+    return out, meta
+
+
+def finish_review(out, meta, rows):
+    """逐条执行统一的三维位置、类别与时序检查，再封存评分端事件表。"""
+    from jsonschema import Draft202012Validator
+
+    folder = out.parent
+    schema = project_root() / "configs/simulation/street/curation.schema.json"
+    validator = Draft202012Validator(load_json(schema))
+    for row in rows:
+        validate_event(row, validator)
+    target = out / "events.jsonl"
+    with target.open("x", encoding="utf-8") as f:
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=f)
+    meta.update(status="reviewed", rows=len(rows), events_sha256=sha256_file(target),
+                confirmed_visible=sum(row["first_visible_s"] is not None for row in rows))
+    atomic_write_json(folder / "manifest.json", meta, ensure_ascii=False, indent=2)
+    return rows
+
+
 def export_private_events(run: Path):
     """在新建私有目录中单独导出，原录包、剧本和已保存的真值保持不变。"""
-    from jsonschema import Draft202012Validator
     from .visibility import review_visibility
 
     root = data_root()
@@ -131,31 +169,10 @@ def export_private_events(run: Path):
         tracks = {k: arrays[k] for k in ("stamp_ns", "frame", "rig", "vehicles", "cone", "suitcase", "precipitation")}
     bindings = load_json(private / "bindings.json")
     rows = physical_events(tracks, bindings, load_json(private / "contacts.json"), origin, config)
-    schema = project_root() / "configs/simulation/street/curation.schema.json"
-    validator = Draft202012Validator(load_json(schema))
-    folder = root / "runs/street-game-simulation" / datetime.now(timezone.utc).strftime("curation-%Y%m%dT%H%M%S.%fZ")
-    folder.mkdir(parents=True, mode=0o700)
-    print(folder, flush=True)
-    meta = dict(status="incomplete", branch=git("branch", "--show-current"), commit=git("rev-parse", "HEAD"),
-                changes=git("status", "--porcelain", "-uall"), backup=None,
-                source_bag=run.name + "/bag", bag_sha256=origin["bag_sha256"], source_commit=origin["commit"],
-                config=run.name + "/config/", schema_sha256=sha256_file(schema), tracks_sha256=sha256_file(source),
-                ground_truth="private/events.jsonl", frames="场地米制右手系，原始横坐标、反号纵坐标、高度",
-                clock="以采集首帧为零；原始源时间为纳秒。文件引用相对输入采集目录。",
-                report="experiments/street-game-simulation/REPORT.md",
-                reproduce=["python3", "scripts/export_street_events.py", str(run)])
-    out = folder / "private"
-    out.mkdir(mode=0o700)
-    atomic_write_json(folder / "manifest.json", meta, ensure_ascii=False)
+    out, meta = begin_review(run, origin, source_bag=run.name + "/bag", bag_sha256=origin["bag_sha256"],
+                             frames="场地米制右手系，原始横坐标、反号纵坐标、高度",
+                             clock="以采集首帧为零。原始源时间为纳秒。文件引用相对输入采集目录。",
+                             tracks_sha256=sha256_file(source))
     checks = review_visibility(run / "bag", tracks, rows, bindings)
     atomic_write_json(out / "sightings.json", checks, indent=2, allow_nan=False)
-    for row in rows:
-        validate_event(row, validator)
-    target = out / "events.jsonl"
-    with target.open("x", encoding="utf-8") as f:
-        for row in rows:
-            print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=f)
-    meta.update(status="reviewed", rows=len(rows), events_sha256=sha256_file(target),
-                confirmed_visible=sum(row["first_visible_s"] is not None for row in rows))
-    atomic_write_json(folder / "manifest.json", meta, ensure_ascii=False, indent=2)
-    return rows
+    return finish_review(out, meta, rows)

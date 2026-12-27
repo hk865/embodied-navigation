@@ -22,22 +22,32 @@ def observed_surface(points, world_to_camera, camera, depth):
     return len(np.unique(v[match] * width + u[match]))
 
 
-def events(stamps, cfg, tracks, counts):
+def events(stamps, cfg, tracks, counts, *, native_images=None):
     """按帧观察状态转换，不能把动作开始、抓取指令或道具暂时被挡视为真实事件。"""
     result = []
 
+    origin = int(stamps[0]) if native_images is None else 0
+
     def record(kind, i, xyz, ref, last):
         human = ref == "Visitor"
-        row = outdoor_event(stamps, i, ident=kind, kind=kind, xyz=xyz,
+        row = outdoor_event(stamps, i, ident=kind, kind=kind, xyz=xyz, origin_ns=origin,
                             anchor="hip_joint" if human else "parcel_center",
                             evidence=f"private/tracks.npz#{ref}[{i}]", moving="dynamic_agent" if human else "unknown",
                             severity="warning" if kind == "pedestrian_fall" else "info")
         row["visibility"] = "no_depth_evidence"
         seen = np.flatnonzero(np.asarray(counts[i:last]) >= 25)
-        if len(seen):
-            first = i + int(seen[0])
-            row.update(visibility="surface_depth", first_visible_s=(int(stamps[first]) - int(stamps[0])) / 1e9,
-                       visible_evidence_ref=f"depth/{first:05d}.npy")
+        for offset in seen:
+            first = i + int(offset)
+            if native_images is None:
+                stamp = int(stamps[first])
+                evidence = f"depth/{first:05d}.npy"
+            else:
+                stamp = native_images[first]["source_stamp_ns"]
+                evidence = f"sensors#/dynanav/depth@{stamp}"
+            if stamp >= int(stamps[i]):
+                row.update(visibility="surface_depth", first_visible_s=(stamp - origin) / 1e9,
+                           visible_evidence_ref=evidence)
+                break
         result.append(row)
 
     if "Visitor" in tracks:
