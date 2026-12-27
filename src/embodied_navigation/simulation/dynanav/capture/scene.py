@@ -27,6 +27,8 @@ def start_simulation_app(use_fabric, *, rtx_lidar=False, log_to_stdout=False):
     app = SimulationApp(
         {
             "headless": True,
+            # 实验诊断仅留在本机。Kit 默认可在崩溃时自动上传进程转储。
+            "enable_crashreporter": False,
             "width": 512,
             "height": 512,
             "renderer": "RaytracedLighting",
@@ -37,6 +39,9 @@ def start_simulation_app(use_fabric, *, rtx_lidar=False, log_to_stdout=False):
             "sync_loads": bool(rtx_lidar),
             "limit_cpu_threads": 8,
             "extra_args": [
+                "--/crashreporter/enabled=false",
+                "--/app/uploadDumpsOnStartup=false",
+                "--/crashreporter/skipOldDumpUpload=true",
                 # The native launcher owns the bounded stdout/stderr sink. Keep
                 # Info (the original Kit file threshold), without a second file.
                 *(["--/log/file=", "--/log/enableStandardStreamOutput=true",
