@@ -133,6 +133,13 @@ class StreetGo2:
             return self._native.submit_goto(goal_xyz, preempt=True)
         return self._motion.submit_goto(goal_xyz)
 
+    def submit_turn(self, action: str, *, step_rad: float, preempt=False):
+        """由上层固定动作表给出步角，仅委托相对航向请求，旋转净空仍由原生规划器判断。"""
+        if action not in ("TURN_LEFT", "TURN_RIGHT") or not 0 < step_rad <= np.pi:
+            raise ValueError("转向需要左右动作名和不超过半圈的正步角")
+        delta = step_rad if action == "TURN_LEFT" else -step_rad
+        return self._native.submit_yaw(delta_yaw_rad=delta, preempt=preempt)
+
     def submit_cancel(self):
         return self._native.submit_cancel()
 

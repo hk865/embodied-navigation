@@ -110,7 +110,10 @@ def run_hospital(*, domain: int, seconds: int, speed: float, scan_prefix: Path, 
         private.mkdir(mode=0o700)
         review = review_native_motion(native)
         atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
-        meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing")
+        meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing",
+                    parking_confirmed=review["navigation"]["stopped_and_parked_reported"] is True,
+                    terminal_failure=review["navigation"]["terminal_request_failure"],
+                    stop_ack=review["stop_ack"])
         output = subprocess.run([sys.executable, "-B", "scripts/audit_street_native_bag.py", str(folder)],
                                 cwd=project_root(), env=record_env, capture_output=True, text=True)
         if not output.stdout.strip():

@@ -12,7 +12,7 @@ from embodied_navigation.agent.adapters.street import (
     StreetGo2, StreetMeasurement, StreetView, local_slice, street_measurement,
 )
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
-from embodied_navigation.simulation.street.native_review import contacts_without_floor
+from embodied_navigation.simulation.street.native_review import contacts_without_floor, review_native_motion
 
 
 def horizontal_scan():
@@ -64,6 +64,42 @@ class StreetPortTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.native.read_observation()
             self.pose[key] = saved
+
+    def test_relative_turn_uses_native_yaw_and_epoch(self):
+        left = self.native.submit_turn("TURN_LEFT", step_rad=0.3)
+        right = self.native.submit_turn("TURN_RIGHT", step_rad=0.25, preempt=True)
+        self.assertEqual(left["action"], "yaw")
+        self.assertEqual(left["delta_yaw_rad"], 0.3)
+        self.assertEqual(right["delta_yaw_rad"], -0.25)
+        self.assertTrue(right["preempt"])
+        self.assertGreater(right["action_epoch"], left["action_epoch"])
+        for name, step in [("TURN", 0.1), ("TURN_LEFT", -1), ("TURN_RIGHT", float("nan"))]:
+            with self.assertRaises(ValueError):
+                self.native.submit_turn(name, step_rad=step)
+
+    def test_budget_without_parking_is_reported_even_when_all_waypoints_reached(self):
+        native = self.mail.parent
+        capture = native / "capture"
+        (capture / "interactive").mkdir(parents=True)
+        result = dict(navigation_terminal_request=dict(failure="route_motion_budget", arrived=False),
+                      contact_pair_summary=dict(pairs=[], pair_evictions=0), contact_contract_validated=False,
+                      contact_observation=dict(body_contact_report_only=True),
+                      last_imu_clock_check=dict(physics_s=15), loop_wall_seconds=20)
+        (capture / "result.json").write_text(json.dumps(result))
+        status = dict(adopted=True, loops=1, keyframes=2, stats=dict(travel_m=1))
+        (native / "backend_status.json").write_text(json.dumps(status))
+        (capture / "interactive/receipts.jsonl").write_text("\n".join(
+            json.dumps(dict(seq=1, event=name)) for name in ("waypoint_accepted", "waypoint_reached")))
+        state = dict(native_state64=[0]*4+[1]+[0]*59, actual_command=[0]*3,
+                     navigation_pose_source="measured_livo_post_vio")
+        (capture / "policy_frames.jsonl").write_text(json.dumps(state))
+        (capture / "interactive_waypoint_control.jsonl").write_text("{}")
+        report = review_native_motion(native)
+        self.assertEqual(report["reached"], [1])
+        self.assertEqual(report["navigation"]["terminal_request_failure"], "route_motion_budget")
+        self.assertIsNone(report["navigation"]["stopped_and_parked_reported"])
+        self.assertIsNone(report["estimated_xy_displacement_m"])
+        self.assertFalse(report["stop_ack"])
 
     def test_front_and_all_directions_without_clearance_assumptions(self):
         rgb = np.full((27, 48, 3), 42, dtype=np.uint8)

@@ -6,6 +6,7 @@ import numpy as np
 
 from embodied_navigation.common.geometry import quaternion_matrix
 from embodied_navigation.common.runtime_io import load_json
+from embodied_navigation.simulation.dynanav.experiment_summary import navigation_metrics
 from .rtx_audit import source_rows
 
 
@@ -47,20 +48,28 @@ def review_native_motion(native: Path):
     speed = np.linalg.norm(velocity[:, :2], axis=1)
     tilt = np.rad2deg(np.arccos(np.clip(rot[:, 2, 2], -1, 1)))
     moved = np.linalg.norm(np.diff(state[:, 1:3], axis=0), axis=1)
-    last = None
+    first = last = None
     for row in source_rows(capture / "interactive_waypoint_control.jsonl"):
         if row.get("distinct_measurement") and row.get("aligned_position_xyz_m") is not None:
             last = dict(position_xyz_m=row["aligned_position_xyz_m"], yaw_rad=row["aligned_yaw_rad"],
                         source_s=row["odom_stamp_s"], frame=row["frame_id"])
+            if first is None:
+                first = last
     pairs = result["contact_pair_summary"]
-    return dict(end_reason=result["end_reason"], transport_receipts="native/capture/interactive/receipts.jsonl" if receipt else None,
+    # 用尽运动预算时原生记录可以没有停车字段，保留未知状态并单列失败原因。
+    termination = navigation_metrics(result)
+    return dict(end_reason=termination["end_reason"], navigation=termination,
+                transport_receipts="native/capture/interactive/receipts.jsonl" if receipt else None,
                 simulation_s=result["last_imu_clock_check"]["physics_s"], wall_loop_s=result["loop_wall_seconds"],
                 accepted=submitted, reached=reached, failed=failed, delivery_proof=None,
                 pose_sources=sorted({row["navigation_pose_source"] for row in frames}),
                 stop_ack=any(x["event"] == "stop_accepted" for x in receipt),
                 backend=dict(adopted=backend["adopted"], loops=backend["loops"], keyframes=backend["keyframes"],
                              travel_m=backend["stats"]["travel_m"], last_error=backend.get("last_error")),
-                last_estimate=last, physics=dict(
+                first_estimate=first, last_estimate=last,
+                estimated_xy_displacement_m=float(np.linalg.norm(
+                    np.subtract(last["position_xyz_m"][:2], first["position_xyz_m"][:2]))) if last else None,
+                physics=dict(
                     measured_horizontal_peak_mps=float(speed.max()), forward_command_peak_mps=float(abs(command[:, 0]).max()),
                     base_xy_path_m=float(moved.sum()), max_tilt_deg=float(tilt.max()),
                     min_base_z_m=float(state[:, 3].min()), max_abs_yaw_rate_rad_s=float(abs(state[:, 13]).max()),
