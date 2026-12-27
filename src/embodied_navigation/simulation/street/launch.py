@@ -21,14 +21,14 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=project_root(), text=True).rstrip("\n")
 
 
-def check_volume(directory):
+def check_volume(directory, required=2 * 1024**3):
     """数据卷意外卸载时，避免把录包写入同名的系统盘目录。"""
     target = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", "-T", directory], text=True).strip()
     subprocess.run(["df", "-h", directory], check=True)
     if target == "/" or directory.stat().st_dev == Path.home().stat().st_dev:
         raise RuntimeError("请核对项目数据卷挂载点")
-    if shutil.disk_usage(directory).free < 2 * 1024**3:
-        raise RuntimeError("单集录包和调试图要求至少 2 GiB 可用空间")
+    if shutil.disk_usage(directory).free < required:
+        raise RuntimeError(f"录包和调试图要求至少 {required / 1024**3:.2f} GiB 可用空间")
 
 
 @contextmanager
@@ -39,7 +39,9 @@ def dedicated_server(root, port, logfile):
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("", number))
     cmd = [
-        "./CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping", "CarlaUE4", "-RenderOffScreen", "-nosound", "-unattended",
+        # 客户端原生扩展若异常中止，仍由内核回收本次专用服务器。
+        "setpriv", "--pdeathsig", "KILL", "./CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping",
+        "CarlaUE4", "-RenderOffScreen", "-nosound", "-unattended",
         "-quality-level=Epic", f"-carla-rpc-port={port}", f"-carla-streaming-port={port + 1}",
         f"-carla-secondary-port={port + 2}",
     ]
@@ -89,7 +91,7 @@ def freeze(directory):
     if changes:
         (directory / "source.diff").write_text(git("diff", "--binary", "HEAD") + "\n")
         for name in git("ls-files", "--others", "--exclude-standard").splitlines():
-            if name.startswith(("scripts/run_street_sample", "src/embodied_navigation/simulation/street/",
+            if name.startswith(("scripts/run_street_", "src/embodied_navigation/simulation/street/",
                                 "src/embodied_navigation/visualization/street_monitor", "tests/unit/test_street_",
                                 "experiments/street-game-simulation/")):
                 dest = directory / "untracked" / name
@@ -107,6 +109,10 @@ def freeze(directory):
     }
 
 
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
 def run(port, episodes, preview):
     import jsonschema
     from .capture import capture
@@ -115,9 +121,6 @@ def run(port, episodes, preview):
     base = data_root()
     assets = base / "runtime_assets/street"
     sys.path.insert(0, str(assets / "client"))
-
-    def interrupt(signum, frame):
-        raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
     with ExitStack() as stack:

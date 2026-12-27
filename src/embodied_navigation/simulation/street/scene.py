@@ -97,17 +97,23 @@ class StreetScene:
         car = self.case["scene"]["assets"]["parked_car"]["binding"]
         self.spawn("car", car, self.pose(cfg["vehicle_start_m"], cfg["shoulder_offset_m"], 0.35))
         self.actors["car"].apply_control(self.api.VehicleControl(brake=1.0))
+        camera = self.attach_sensors(self.rig_pose(0))
+        self.spawn("overhead", "sensor.camera.rgb", self.pose(8, 1, 18, pitch=-90, yaw=90), **camera)
+        self.world.get_spectator().set_transform(self.rig_pose(0))
+
+    def attach_sensors(self, transform, **camera_settings):
+        """街角和整区巡逻共用同轴彩深、射线雷达与惯导安装。"""
+        cfg = self.cfg
         camera = dict(image_size_x=cfg["image_size"][0], image_size_y=cfg["image_size"][1],
                       fov=cfg["horizontal_fov_deg"], lens_k=0, lens_kcube=0)
-        rig = self.spawn("rig", "sensor.camera.rgb", self.rig_pose(0), **camera)
+        rig = self.spawn("rig", "sensor.camera.rgb", transform, **camera, **camera_settings)
         identity = self.api.Transform()
         self.spawn("depth", "sensor.camera.depth", identity, rig, **camera)
         self.spawn("lidar", "sensor.lidar.ray_cast", identity, rig,
                    range=cfg["lidar_range_m"], channels=cfg["lidar_channels"], noise_seed=self.case["seed"],
                    rotation_frequency=cfg["fps"], points_per_second=cfg["lidar_points_per_turn"] * cfg["fps"])
         self.spawn("imu", "sensor.other.imu", identity, rig, noise_seed=self.case["seed"])
-        self.spawn("overhead", "sensor.camera.rgb", self.pose(8, 1, 18, pitch=-90, yaw=90), **camera)
-        self.world.get_spectator().set_transform(self.rig_pose(0))
+        return camera
 
     def act(self, t):
         # 独立异步控制可能迟于本帧时钟，导致平台停一帧再跳两步。先等待本批确认再推进。

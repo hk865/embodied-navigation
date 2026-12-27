@@ -132,14 +132,18 @@ def record(scene, directory, preview):
     return rows
 
 
-def capture(client, case, cfg, directory, preview):
+def synchronized_world(client, name, fps):
     # 重新载入世界之前启用同步，整集只允许本客户端推进时钟。
     old = client.get_world()
     settings = old.get_settings()
     settings.synchronous_mode = True
-    settings.fixed_delta_seconds = 1 / cfg["fps"]
+    settings.fixed_delta_seconds = 1 / fps
     old.apply_settings(settings)
-    world = client.load_world(case["scene"]["map"], reset_settings=False)
+    return client.load_world(name, reset_settings=False)
+
+
+def capture(client, case, cfg, directory, preview):
+    world = synchronized_world(client, case["scene"]["map"], cfg["fps"])
     scene = StreetScene(client, world, case, cfg)
     try:
         scene.setup()

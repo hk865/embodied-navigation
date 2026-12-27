@@ -36,7 +36,7 @@
 
 | 分支 | 负责人 | 与本地 `main` 的共同祖先 | 假设与验收 | 消费者与复盘 |
 | --- | --- | --- | --- | --- |
-| `exp/street-game-simulation` | 主控、Codex | `20019d7`（创建时亦为父提交） | 先验证原生街区、双人交会和车辆起步的同步采集，保留 Isaac 物理链。[架构与收据](../../experiments/street-game-simulation/ARCHITECTURE.md)、[剧本](../../configs/simulation/street/) | 仿真、SLAM 中端、具身导航评测，2027-01-03 复盘，经独立验收后再议转功能分支 |
+| `exp/street-game-simulation` | 主控、Codex | `20019d7`（创建时亦为父提交） | 验证四公顷社区密度、导览、事件复查与室内外配送。实采与任务契约分验，保留 Isaac 物理链。[架构与收据](../../experiments/street-game-simulation/ARCHITECTURE.md)、[剧本](../../configs/simulation/street/) | 仿真、SLAM 中端、具身导航评测，2027-01-03 复盘，经独立验收后再议转功能分支 |
 
 ## 分支与合龙状态登记表（2026-12-11）
 

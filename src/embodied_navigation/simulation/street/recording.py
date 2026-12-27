@@ -113,17 +113,19 @@ def _messages(stamp_ns, rgb, color, meters, xyzi, acceleration, gyro):
 class SensorBag:
     """把完全同步的传感器组写入独立 MCAP。调用方在关闭后再做回读验收。"""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, storage_config: Path | None = None):
         self.path = path
+        self.storage_config = storage_config
         self._last_frame = self._last_stamp = -1
 
     def __enter__(self):
         import rosbag2_py as bag
 
         self._writer = bag.SequentialWriter()
-        self._writer.open(
-            bag.StorageOptions(uri=str(self.path), storage_id="mcap"), bag.ConverterOptions()
-        )
+        options = bag.StorageOptions(uri=str(self.path), storage_id="mcap")
+        if self.storage_config:
+            options.storage_config_uri = str(self.storage_config)
+        self._writer.open(options, bag.ConverterOptions())
         try:
             for i, (topic, cls) in enumerate(_topics().items()):
                 self._writer.create_topic(bag.TopicMetadata(
