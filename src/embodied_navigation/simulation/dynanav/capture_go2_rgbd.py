@@ -284,7 +284,7 @@ def run_capture(config):
             from embodied_navigation.simulation.dynanav.capture.lidar import RtxLidar
             rtx_lidar = RtxLidar(camera_rig, lidar_asset)
             rgbd_annotators = create_rgbd_annotators(
-                camera_rig, include_depth=False,
+                camera_rig, include_depth=config.experiment.get("rtx_camera_depth") is True,
                 recover_invalid_native_frames=(config.experiment.get("interactive_controller") in ("native_route", "pct_scan")),
             )
         else:
@@ -309,6 +309,8 @@ def run_capture(config):
                 modality="RGB plus physical IMU plus RTX rotating LiDAR; depth point cloud disabled",
                 lidar=rtx_lidar.installation(),
             )
+            if rgbd_annotators.depth_ann is not None:
+                receipts.result["sensor_installation"]["native_camera_depth"] = "distance_to_image_plane"
         receipts.save()
 
         cancellation.check()

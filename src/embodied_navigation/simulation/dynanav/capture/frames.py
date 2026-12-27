@@ -8,6 +8,7 @@ journal 字段与断言均保持原样；“10 Hz”是由上层每 20 个 0.005
 """
 
 from collections import deque
+from hashlib import sha256
 import json
 
 import numpy as np
@@ -182,7 +183,7 @@ class FrameStream:
         if not result.get("rtx_lidar_connected"):
             result["rtx_lidar_reads_without_new_scan"] = result.get("rtx_lidar_reads_without_new_scan", 0) + 1
     def _process_rtx_frame(
-        self, it, actual_time, rgb, overview_ann, camera_rows, *, publish_to_slam=True
+        self, it, actual_time, rgb, overview_ann, camera_rows, *, publish_to_slam=True, camera_depth=None
     ):
         """RGB stays visual input; the only primary cloud is native RTX LiDAR."""
         if publish_to_slam:
@@ -197,8 +198,14 @@ class FrameStream:
         self.video_frames = self.video.write(overview, rgb, it, self.target_speed, self.gt_diagnostic)
         if publish_to_slam:
             self.ros.publish_rgb(it, rgb)
-            camera_rows.append({"time": actual_time, "published_time": it,
-                                "point_cloud_source": "isaac_rtx_lidar", "depth_backprojection_enabled": False})
+            row = {"time": actual_time, "published_time": it,
+                   "point_cloud_source": "isaac_rtx_lidar", "depth_backprojection_enabled": False}
+            if camera_depth is not None:
+                # 独立光学深度使用同一图像时戳。相机内参已经随 RGB 发布，点云仍只取原生扫描。
+                self.ros.publish_depth_and_info(it, camera_depth, include_info=False)
+                row["depth_sha256"] = sha256(np.ascontiguousarray(camera_depth, dtype="<f4")).hexdigest()
+                row["rgb_sha256"] = sha256(np.ascontiguousarray(rgb)).hexdigest()
+            camera_rows.append(row)
             self.receipts.journal("camera_frames.jsonl", camera_rows[-1])
 
     def process(
@@ -321,7 +328,8 @@ class FrameStream:
                 raise error
         if self.rtx_lidar is not None:
             self._process_rtx_frame(
-                it, actual_time, rgb, overview_ann, camera_rows, publish_to_slam=publish_to_slam
+                it, actual_time, rgb, overview_ann, camera_rows, publish_to_slam=publish_to_slam,
+                camera_depth=cached_rgb.get("depth"),
             )
             return
         # 这里的内参/外参与 sensors.create_camera_rig 的 USD 相机同源；

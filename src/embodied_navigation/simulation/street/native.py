@@ -13,7 +13,7 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
 from .native_review import confirmed_observation, review_native_motion
-from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN
+from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH
 from .urbanverse import source_files
 
 
@@ -41,7 +41,7 @@ def _available(domain):
             raise RuntimeError("本机该域的端口已占用，请选择空闲域")
 
 
-def _run_pair(folder, launch, environment, recorder_env, request_stop):
+def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth):
     request = None
     capture = folder / "native/capture"
     recorder_cmd = [
@@ -49,6 +49,8 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop):
         "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
         "-o", str(folder / "sensors"), "--topics", CLOCK, IMU, RGB, INFO, LIDAR, SCAN,
     ]
+    if depth:
+        recorder_cmd.append(DEPTH)
     with (folder / "recorder.log").open("w") as log, (folder / "launcher.log").open("w") as main:
         recorder = subprocess.Popen(recorder_cmd, cwd=project_root(), env=recorder_env, stdout=log,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -143,7 +145,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
-    check_volume(root, 2 * 1024**3 + seconds * 40 * 1024**2)
+    depth = storefront is not None
+    check_volume(root, 2 * 1024**3 + seconds * (50 if depth else 40) * 1024**2)
     _available(domain)
     kind, scene = select_stage(root, urbanverse)
     if not scene.is_file():
@@ -177,8 +180,6 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             launch_env["SIMULATION_SCENE"] = str(scene)
         station = "frontage" if storefront and meta["actors"]["episode"] == "fall" else kind
         profile = meta["profile"] = "config/" + station + "_go2.json"
-        launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
-                  "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
         atomic_write_json(manifest, meta, ensure_ascii=False)
         if urbanverse:
             spawns = load_json(urbanverse / "manifest.json").get("spawn_sha256", {})
@@ -187,7 +188,15 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 expected = sha256_file(urbanverse / profile)
             if sha256_file(folder / profile) != expected:
                 raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
-        request = _run_pair(folder, launch, launch_env, record_env, request_stop)
+        if depth:
+            # 出生位配置保持原样，只给门店采集派生一个带光学深度的冻结配置。
+            experiment = load_json(folder / profile)
+            profile = meta["profile"] = "config/storefront_go2.json"
+            atomic_write_json(folder / profile, dict(experiment, rtx_camera_depth=True), ensure_ascii=False)
+            atomic_write_json(manifest, meta, ensure_ascii=False)
+        launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
+                  "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
+        request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
         private = folder / "private"
         private.mkdir(mode=0o700)
         review = review_native_motion(native)
@@ -204,10 +213,11 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             raise RuntimeError(output.stderr)
         audit = json.loads(output.stdout)
         atomic_write_json(folder / "audit.json", audit, indent=2)
-        complete = audit["complete"] and output.returncode == 0
+        complete = audit["complete"] and output.returncode == 0 and (not depth or DEPTH in audit["stamps"])
         meta.update(status="recorded" if complete else "incomplete_bag", audit="audit.json",
                     fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
-                    native_os1=True, depth_published=False, imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
+                    native_os1=True, depth_published=audit["stamps"].get(DEPTH, {}).get("exact", False),
+                    imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
         if request_stop and not meta["observation_confirmed"]:
             meta["status"] = "incomplete_observation"
         print(meta["status"], flush=True)

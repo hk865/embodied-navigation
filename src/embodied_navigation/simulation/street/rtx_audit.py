@@ -15,6 +15,7 @@ from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import messa
 CLOCK = "/clock"
 IMU = "/dynanav/imu"
 RGB = "/dynanav/camera"
+DEPTH = "/dynanav/depth"
 INFO = "/dynanav/camera_info"
 LIDAR = "/dynanav/lidar_rtx"
 SCAN = LIDAR + "/complete_scan"
@@ -44,10 +45,14 @@ def source_rows(path):
 
 def _source(capture):
     imu = [round(item["time"] * 1e9) for item in source_rows(capture / "imu_stream.jsonl")]
-    camera = [round(item["published_time"] * 1e9) for item in source_rows(capture / "camera_frames.jsonl")]
+    images = list(source_rows(capture / "camera_frames.jsonl"))
+    camera = [round(item["published_time"] * 1e9) for item in images]
     lidar = list(source_rows(capture / "rtx_lidar_frames.jsonl"))
     stamps = [row["stamp_ns"] for row in lidar]
-    return {IMU: imu, CLOCK: imu, RGB: camera, INFO: camera, LIDAR: stamps, SCAN: stamps}, dict(zip(stamps, lidar))
+    expected = {IMU: imu, CLOCK: imu, RGB: camera, INFO: camera, LIDAR: stamps, SCAN: stamps}
+    if load_json(capture / "experiment.json").get("rtx_camera_depth") is True:
+        expected[DEPTH] = camera
+    return expected, dict(zip(stamps, lidar)), dict(zip(camera, images))
 
 
 def payload_problem(name, payload):
@@ -57,6 +62,14 @@ def payload_problem(name, payload):
             return "invalid_rgb_size"
         if not np.frombuffer(payload.data, dtype=np.uint8).any():
             return "black_rgb"
+    elif name == DEPTH:
+        if (payload.header.frame_id != "go2_camera_optical" or payload.encoding != "32FC1"
+                or payload.is_bigendian or payload.step != payload.width * 4
+                or (payload.height, payload.width) != (512, 512) or len(payload.data) != payload.step * payload.height):
+            return "invalid_depth_format"
+        z = np.frombuffer(payload.data, dtype="<f4")
+        if not (np.isfinite(z) & (z > 0)).any():
+            return "empty_depth"
     elif name in (SCAN, LIDAR):
         if not payload.data or not payload.width or not payload.height:
             return "empty_scan" if name == SCAN else "empty_cloud"
@@ -71,7 +84,7 @@ def audit_native_bag(bag: Path, capture: Path):
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
-    expected, packets = _source(capture)
+    expected, packets, images = _source(capture)
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
                 rosbag2_py.ConverterOptions("cdr", "cdr"))
@@ -95,6 +108,11 @@ def audit_native_bag(bag: Path, capture: Path):
             bad_data[issue] += 1
         stamp = message_stamp_ns(payload)
         actual[name].append(stamp)
+        if DEPTH in expected and name in (RGB, DEPTH):
+            row = images.get(stamp, {})
+            key = "rgb_sha256" if name == RGB else "depth_sha256"
+            if row.get("depth_backprojection_enabled") is not False or sha256(payload.data).hexdigest() != row.get(key):
+                bad_data[name] += 1
         if name in (SCAN, LIDAR):
             packet = packets.get(stamp)
             if not packet or sha256(payload.data).hexdigest() != packet["point_sha256"]:
