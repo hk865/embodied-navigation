@@ -17,6 +17,8 @@ from PIL import Image
 
 from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
+    extract_observation_sim_time_s,
+    ingest_s2_curation_and_intent,
     select_active_chart_and_candidates,
 )
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
@@ -1818,6 +1820,14 @@ class Phase5EmbodiedLiveRunner:
                     decision,
                     floor_id=("F2" if reached_floor2 else "F1"),
                 )
+                ingest_s2_curation_and_intent(
+                    self,
+                    decision,
+                    step=step,
+                    sim_time_s=extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox)),
+                    robot_xyz=robot_xyz,
+                    floor_id=("F2" if reached_floor2 else "F1"),
+                )
                 # 单步内至多执行 1 次真实 query_memory 召回，随后立即再决策一次。
                 if decision.action == "query_memory":
                     recall, recall_imgs = self._execute_memory_recall(decision.query or self.target_label or "")
@@ -2072,6 +2082,7 @@ class Phase5EmbodiedLiveRunner:
                 "events": ocr_events,
             },
             "backend_status": self._read_backend_status(),
+            "curation_events": self.curation_ledger.query_events(max_results=50),
             "preemption_events": list(self._preemption_events),
             "stair_climb": self._stair_climb_summary,
             "floor_summary": {

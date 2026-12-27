@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import traceback
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
@@ -41,9 +42,19 @@ def require_free_domain(domain):
             raise RuntimeError("本机该域的端口已占用，请选择空闲域")
 
 
-def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth):
+def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth, agent_runner=None):
     request = None
+    agent_thread = None
+    agent_state = {}
     capture = folder / "native/capture"
+
+    def _agent_entry():
+        # 在独立后台线程内驱动智能体，避免阻塞录包与原生进程状态监测。
+        try:
+            agent_state["result"] = agent_runner(capture)
+        except BaseException:
+            agent_state["error"] = traceback.format_exc()
+
     recorder_cmd = [
         "ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "268435456",
         "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
@@ -61,10 +72,19 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth)
                 while native.poll() is None:
                     if recorder.poll() is not None:
                         raise RuntimeError("录包进程提前退出，检查 recorder.log")
-                    if request_stop and request is None and (capture / "interactive/observation.json").is_file():
+                    obs_ready = (capture / "interactive/observation.json").is_file()
+                    if request_stop and request is None and obs_ready:
                         request = request_stop(capture)
+                    if agent_runner is not None and agent_thread is None and obs_ready:
+                        agent_thread = threading.Thread(
+                            target=_agent_entry, name="street-embodied-agent", daemon=True
+                        )
+                        agent_thread.start()
+                    waiting_trigger = (request_stop and request is None) or (
+                        agent_runner is not None and agent_thread is None
+                    )
                     try:
-                        native.wait(timeout=0.1 if request_stop and request is None else 1)
+                        native.wait(timeout=0.1 if waiting_trigger else 1)
                     except subprocess.TimeoutExpired:
                         continue
             finally:
@@ -76,8 +96,13 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth)
             if recorder.poll() is None:
                 recorder.send_signal(signal.SIGINT)
             recorder.wait()
+            if agent_thread is not None and agent_thread.is_alive():
+                # 给予智能体有限时间完成收尾与摘要落盘，避免拖挂退出流程。
+                agent_thread.join(timeout=30.0)
     if native.returncode or recorder.returncode:
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
+    if "error" in agent_state:
+        raise RuntimeError(f"交互式智能体线程异常：\n{agent_state['error']}")
     return request
 
 
@@ -159,8 +184,10 @@ def add_cast(root, folder, street, take, seconds, *, kit=None):
 
 
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
-            urbanverse=None, storefront=None, request_stop=None, isaac_root=None):
+            urbanverse=None, storefront=None, request_stop=None, isaac_root=None, agent_runner=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
+    if request_stop is not None and agent_runner is not None:
+        raise ValueError("不能同时启用驻足观察停止回调与交互式智能体")
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
     depth = storefront is not None
@@ -183,6 +210,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     manifest = folder / "manifest.json"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
                 stage=kind, observation_only=request_stop is not None,
+                interactive_agent=agent_runner is not None,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
@@ -219,7 +247,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                   "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
         if isaac_root:
             launch.extend(["--isaac-root", str(isaac_root.resolve())])
-        request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+        request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth, agent_runner=agent_runner)
+        if (folder / "embodied_agent_summary.json").is_file():
+            meta["embodied_summary"] = "embodied_agent_summary.json"
         review = review_native_motion(native)
         atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
         meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing",
