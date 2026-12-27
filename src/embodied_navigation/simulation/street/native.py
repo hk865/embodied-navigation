@@ -12,7 +12,7 @@ import traceback
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
-from .native_review import review_native_motion
+from .native_review import confirmed_observation, review_native_motion
 from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN
 from .urbanverse import source_files
 
@@ -41,7 +41,9 @@ def _available(domain):
             raise RuntimeError("本机该域的端口已占用，请选择空闲域")
 
 
-def _run_pair(folder, launch, environment, recorder_env):
+def _run_pair(folder, launch, environment, recorder_env, request_stop):
+    request = None
+    capture = folder / "native/capture"
     recorder_cmd = [
         "ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "268435456",
         "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
@@ -57,8 +59,10 @@ def _run_pair(folder, launch, environment, recorder_env):
                 while native.poll() is None:
                     if recorder.poll() is not None:
                         raise RuntimeError("录包进程提前退出，检查 recorder.log")
+                    if request_stop and request is None and (capture / "interactive/observation.json").is_file():
+                        request = request_stop(capture)
                     try:
-                        native.wait(timeout=1)
+                        native.wait(timeout=0.1 if request_stop and request is None else 1)
                     except subprocess.TimeoutExpired:
                         continue
             finally:
@@ -72,6 +76,7 @@ def _run_pair(folder, launch, environment, recorder_env):
             recorder.wait()
     if native.returncode or recorder.returncode:
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
+    return request
 
 
 def select_stage(root, urbanverse):
@@ -134,7 +139,7 @@ def add_cast(root, folder, street, take, seconds):
 
 
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
-            urbanverse=None, storefront=None):
+            urbanverse=None, storefront=None, request_stop=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -154,16 +159,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     print(folder, flush=True)
     native = folder / "native"
     meta = freeze(folder)
-    if storefront:
-        scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds)
-        launch_env["SIMULATION_SCENE"] = str(scene)
-    station = "frontage" if storefront and meta["actors"]["episode"] == "fall" else kind
-    profile = "config/" + station + "_go2.json"
-    launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
-              "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
     manifest = folder / "manifest.json"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
-                stage=kind, profile=profile,
+                stage=kind, observation_only=request_stop is not None,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
@@ -172,6 +170,16 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
+        if storefront:
+            scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds)
+            meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
+                        report="experiments/street-game-simulation/PEOPLE.md")
+            launch_env["SIMULATION_SCENE"] = str(scene)
+        station = "frontage" if storefront and meta["actors"]["episode"] == "fall" else kind
+        profile = meta["profile"] = "config/" + station + "_go2.json"
+        launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
+                  "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
+        atomic_write_json(manifest, meta, ensure_ascii=False)
         if urbanverse:
             spawns = load_json(urbanverse / "manifest.json").get("spawn_sha256", {})
             expected = spawns.get(Path(profile).name)
@@ -179,7 +187,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 expected = sha256_file(urbanverse / profile)
             if sha256_file(folder / profile) != expected:
                 raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
-        _run_pair(folder, launch, launch_env, record_env)
+        request = _run_pair(folder, launch, launch_env, record_env, request_stop)
         private = folder / "private"
         private.mkdir(mode=0o700)
         review = review_native_motion(native)
@@ -188,6 +196,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     parking_confirmed=review["navigation"]["stopped_and_parked_reported"] is True,
                     terminal_failure=review["navigation"]["terminal_request_failure"],
                     stop_ack=review["stop_ack"])
+        if request_stop:
+            meta.update(stop_request=request, observation_confirmed=confirmed_observation(request, review))
         output = subprocess.run([sys.executable, "-B", "scripts/audit_street_native_bag.py", str(folder)],
                                 cwd=project_root(), env=record_env, capture_output=True, text=True)
         if not output.stdout.strip():
@@ -198,8 +208,10 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
         meta.update(status="recorded" if complete else "incomplete_bag", audit="audit.json",
                     fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
                     native_os1=True, depth_published=False, imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
+        if request_stop and not meta["observation_confirmed"]:
+            meta["status"] = "incomplete_observation"
         print(meta["status"], flush=True)
-        return complete
+        return complete and meta.get("observation_confirmed", True)
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise

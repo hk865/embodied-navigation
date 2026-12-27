@@ -182,3 +182,17 @@ class StreetGo2:
 
     def close(self):
         self._native.close()
+
+
+def stop_after_observation(capture: Path, *, until_s: float):
+    """驻足采集只按新鲜估计的传感器时间申请终止。提交后由外层停止轮询并独立核对回执。"""
+    port = StreetGo2(capture)
+    try:
+        obs = port.read_observation()
+        if not obs or not obs["pose"]["fresh"] or obs["pose"]["stamp_ns"] < round(until_s * 1e9):
+            return None
+        sent = port.submit_stop()
+        return dict(run_id=sent["run_id"], seq=sent["seq"], action_epoch=sent["action_epoch"],
+                    observation_ns=obs["pose"]["stamp_ns"])
+    finally:
+        port.close()

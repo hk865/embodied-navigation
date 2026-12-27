@@ -33,6 +33,14 @@ def contacts_without_floor(summary):
     return contacts
 
 
+def confirmed_observation(request, review):
+    """收件箱写入、对应代次的终止接收与原生停车必须同时有证据。"""
+    if request is None or review["navigation"]["stopped_and_parked_reported"] is not True:
+        return False
+    return any(all(row.get(k) == request[k] for k in ("run_id", "seq", "action_epoch"))
+               and row.get("run_continues") is False for row in review["stop_receipts"])
+
+
 def review_native_motion(native: Path):
     """分别列出传感器估计、仅在离线评分可见的基座运动以及不可混用的业务结果。"""
     capture = native / "capture"
@@ -77,6 +85,8 @@ def review_native_motion(native: Path):
                 yaw_receipts=turns, yaw_hold_ticks=dict(yaw_holds),
                 pose_sources=sorted({row["navigation_pose_source"] for row in frames}),
                 stop_ack=any(x["event"] == "stop_accepted" for x in receipt),
+                stop_receipts=[x for x in receipt if x["event"] == "stop_accepted"],
+                scene_animation=result.get("scene_animation"),
                 backend=dict(adopted=backend["adopted"], loops=backend["loops"], keyframes=backend["keyframes"],
                              travel_m=backend["stats"]["travel_m"], last_error=backend.get("last_error")),
                 first_estimate=first, last_estimate=last,

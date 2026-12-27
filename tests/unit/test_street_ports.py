@@ -9,10 +9,10 @@ import unittest
 import numpy as np
 
 from embodied_navigation.agent.adapters.street import (
-    StreetGo2, StreetMeasurement, StreetView, lio_measurement, local_slice, street_measurement,
+    StreetGo2, StreetMeasurement, StreetView, lio_measurement, local_slice, stop_after_observation, street_measurement,
 )
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
-from embodied_navigation.simulation.street.native_review import contacts_without_floor, review_native_motion
+from embodied_navigation.simulation.street.native_review import confirmed_observation, contacts_without_floor, review_native_motion
 from embodied_navigation.visualization.street_replay import LIO_CLOUD, LIO_ODOMETRY, RGB, exact_lio_frames
 
 
@@ -102,6 +102,28 @@ class StreetPortTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.native.submit_goto([1, 2])
         self.assertFalse(hasattr(self.native, "submit_maneuver"))
+
+    def test_standing_observation_uses_fresh_measurements_and_matching_terminal_receipt(self):
+        here = self.mail.parent
+        self.assertIsNone(stop_after_observation(here, until_s=9))
+        self.pose.update(stamp_ns=9_000_000_000, fresh=False)
+        self.write_observation()
+        self.assertIsNone(stop_after_observation(here, until_s=9))
+        self.pose.update(fresh=True)
+        self.write_observation()
+        sent = stop_after_observation(here, until_s=9)
+        self.assertEqual(sent["observation_ns"], 9_000_000_000)
+        self.assertEqual(set(sent), {"run_id", "seq", "action_epoch", "observation_ns"})
+        ack = dict(sent, run_continues=False)
+        review = dict(stop_receipts=[ack], navigation={"stopped_and_parked_reported": False})
+        self.assertFalse(confirmed_observation(sent, review))
+        review["navigation"]["stopped_and_parked_reported"] = True
+        self.assertTrue(confirmed_observation(sent, review))
+        self.assertFalse(confirmed_observation(None, review))
+        for key, bad in (("action_epoch", -1), ("seq", -1), ("run_id", "unrelated")):
+            self.assertFalse(confirmed_observation(dict(sent, **{key: bad}), review))
+        ack["run_continues"] = True
+        self.assertFalse(confirmed_observation(sent, review))
 
     def test_no_privileged_or_nonfinite_pose(self):
         for key, value in (("source", "simulation_truth"), ("map_frame", "world"),
