@@ -98,3 +98,10 @@ class LivoReplayTests(unittest.TestCase):
             self.assertEqual(tree.findtext(".//{*}useBuiltinTransports"), "false")
             self.assertEqual([node.text for node in tree.findall(".//{*}interfaceWhiteList/{*}address")],
                              ["127.0.0.1"])
+            self.assertEqual([node.text for node in tree.findall(".//{*}initialPeersList//{*}address")],
+                             ["127.0.0.1"])
+            transports = {node.findtext("{*}type"): node for node in tree.findall(".//{*}transport_descriptor")}
+            self.assertEqual(set(transports), {"UDPv4", "SHM"})
+            self.assertEqual(int(transports["SHM"].findtext("{*}segment_size")), 32 * 1024**2)
+            self.assertEqual({n.text for n in tree.findall(".//{*}userTransports/{*}transport_id")},
+                             {node.findtext("{*}transport_id") for node in transports.values()})

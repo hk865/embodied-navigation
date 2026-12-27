@@ -22,6 +22,7 @@ def sync_samples(log):
                 rows.append((round(float(stamp) * 1e9), int(count), int(complete)))
     return rows
 
+
 def pose_status(msg):
     """后视觉状态为独立文本消息，禁止把单纯发布位姿计为视觉更新。"""
     state = json.loads(msg.data)
@@ -70,15 +71,23 @@ def paired_observations(images, estimates, sync_ticks, count):
         raise ValueError("前端同步与源相机覆盖范围不符")
 
 
+def estimate_groups(folder):
+    """同一读法核查复播输出与后续离线评分的位姿、点云和状态。"""
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import PointCloud2
+    from std_msgs.msg import String
+
+    names = {LIO_CLOUD: PointCloud2, LIO_ODOMETRY: Odometry, POST_VIO: Odometry, POST_STATUS: String}
+    return exact_groups(read_whitelist(folder / "estimates", names), names, _stamp)
+
+
 def _make_views(source, folder, ticks, count):
     import rosbag2_py
     from nav_msgs.msg import Odometry
     from rclpy.serialization import serialize_message
     from sensor_msgs.msg import Image, PointCloud2
-    from std_msgs.msg import String
 
-    names = {LIO_CLOUD: PointCloud2, LIO_ODOMETRY: Odometry, POST_VIO: Odometry, POST_STATUS: String}
-    groups = exact_groups(read_whitelist(folder / "estimates", names), names, _stamp)
+    groups = estimate_groups(folder)
     images = _images(source / "sensors")
     target = folder / "paired"
     writer = rosbag2_py.SequentialWriter()
