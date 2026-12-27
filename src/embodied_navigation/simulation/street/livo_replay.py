@@ -45,13 +45,16 @@ def _live(*children):
 
 
 def _play(source, folder, domain, prefix, meta):
+    local = dict(ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST", ROS_LOG_DIR=str(folder / "ros_logs"))
     clock = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
-                 FASTDDS_BUILTIN_TRANSPORTS="UDPv4", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST",
-                 ROS_LOG_DIR=str(folder / "ros_logs"))
-    env = recorder_environment(domain, prefix)
-    env.update(clock)
+                 FASTDDS_BUILTIN_TRANSPORTS="UDPv4", **local)
+    env = dict(recorder_environment(domain, prefix), **local)
     player = dict(env)
     player.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+    # 播放器遇到未注册的自定义消息只警告并跳过。提前核对包路径，避免缺扫描时图像队列溢出。
+    package = subprocess.check_output(["ros2", "pkg", "prefix", "dynanav_sensor_msgs"], env=player, text=True)
+    if Path(package.strip()).resolve() != (prefix / "install/ros").resolve():
+        raise RuntimeError("播放进程没有使用指定的完整扫描消息包")
     observer = folder / "observer"
     frontend = ["bash", "scripts/run_dynanav_lio.sh", "--mode", "livo", "--binary-prefix", str(prefix),
                 "--config-dir", str(folder / "config"), "--capture-result", str(folder / "config/camera.json"),
