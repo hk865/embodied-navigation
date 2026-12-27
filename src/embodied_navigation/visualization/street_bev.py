@@ -3,8 +3,10 @@
 import numpy as np
 from scipy.ndimage import zoom
 
+from embodied_navigation.perception.street import GRID_SIDE, StreetMeasurement, local_slice
 
-PANEL = 384
+
+PANEL = 2 * GRID_SIDE
 
 
 def front_and_bev(rgb, cells, resolution_m):
@@ -28,3 +30,12 @@ def front_and_bev(rgb, cells, resolution_m):
     right[ticks] = [61, 77, 94]
     right[(dy <= 6) & (dy >= -10) & (np.abs(dx) < (dy + 11) * 0.46)] = [250, 251, 255]
     return panel
+
+
+def observation_packet(measurement: StreetMeasurement):
+    """两个只读入口共用相同观测视图，不携带运动或世界引用。"""
+    scale = 0.10
+    cells = local_slice(measurement.xyz_m, measurement.up_body, scale)
+    return dict(stamp_ns=int(measurement.stamp_ns), color_sensor=measurement.rgb8.copy(),
+                local_occupancy=cells, resolution_m=scale,
+                front_bev_rgb=front_and_bev(measurement.rgb8, cells, scale))

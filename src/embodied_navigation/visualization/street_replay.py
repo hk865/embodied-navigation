@@ -5,9 +5,10 @@ from pathlib import Path
 
 import numpy as np
 
-from embodied_navigation.agent.adapters.street import StreetView, lio_measurement, street_measurement
 from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
+from embodied_navigation.perception.street import lio_measurement, street_measurement
 from embodied_navigation.project import data_root
+from embodied_navigation.visualization.street_bev import observation_packet
 from embodied_navigation.simulation.street.launch import check_volume, freeze
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
 from embodied_navigation.simulation.street.recording import exact_groups, read_whitelist, sensor_frames
@@ -56,7 +57,7 @@ def export_views(bag: Path, indices: list[int], imu_mount=None):
                 measurement = street_measurement(frame["/street/rgb"], frame["/street/lidar"], frame["/street/imu"])
             else:
                 measurement = lio_measurement(frame[RGB], frame[LIO_CLOUD], frame[LIO_ODOMETRY], imu_mount)
-            view = StreetView(lambda: measurement).read_observation()
+            view = observation_packet(measurement)
             grid = view["local_occupancy"]
             picture = folder / f"{index:05d}.png"
             Image.fromarray(view["front_bev_rgb"]).save(picture)
