@@ -6,6 +6,8 @@
 ``OverviewRender``）与安装收据，不启动应用、不打开 stage。
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np

@@ -86,23 +86,34 @@ def _bake(cast, target):
     return dict(sha256=sha256_file(target), samples=len(errors), max_error_m=max(errors))
 
 
-def prepare(cast, output, *, bake):
+def prepare(cast, output, *, mode):
     surface = reference_surface(cast)
     target = output / "surface.npy"
     np.save(target, surface, allow_pickle=False)
     receipt = dict(cast_sha256=sha256_file(cast), surface_sha256=sha256_file(target), vertices=len(surface))
-    if bake:
+    if mode == "bake":
         receipt["cache"] = _bake(cast, output / "skin.usdc")
+    elif mode == "schedule":
+        from pxr import Sdf
+
+        # 只复制已录制好的动画曲线。碰撞体、刚体、相机、光源和物品都不进入这层。
+        layer = Sdf.Layer.CreateNew(str(output / "motion.usdc"))
+        original = Sdf.Layer.FindOrOpen(str(cast))
+        layer.timeCodesPerSecond = original.timeCodesPerSecond
+        if not Sdf.CopySpec(original, "/Motions", layer, "/Motions"):
+            raise RuntimeError("无法单独排程骨骼曲线")
+        layer.Save()
+        receipt["motion_sha256"] = sha256_file(output / "motion.usdc")
     atomic_write_json(output / "surface.json", receipt)
 
 
-def build_surface(isaac_root, cast, output, *, bake=False):
+def build_surface(isaac_root, cast, output, *, mode="sample"):
     """ROS 与独立 USD 绑定分进程使用，避免在控制进程加载另一套运行库。"""
     command = ("import sys; from pathlib import Path; "
                "from embodied_navigation.simulation.street.native_skin import prepare; "
-               "prepare(Path(sys.argv[1]), Path(sys.argv[2]), bake=sys.argv[3]=='bake')")
+               "prepare(Path(sys.argv[1]), Path(sys.argv[2]), mode=sys.argv[3])")
     with (output / "surface.log").open("x") as stream:
         subprocess.run([str(isaac_root / "python.sh"), "-B", "-c", command, str(cast), str(output),
-                        "bake" if bake else "sample"], cwd=project_root(), env=dict(os.environ, PYTHONPATH="src"),
+                        mode], cwd=project_root(), env=dict(os.environ, PYTHONPATH="src"),
                        check=True, stdout=stream, stderr=subprocess.STDOUT)
     return load_json(output / "surface.json")

@@ -97,7 +97,7 @@ def select_stage(root, urbanverse):
     return "urbanverse", scene
 
 
-def add_cast(root, folder, street, take, seconds, *, bake_with=None):
+def add_cast(root, folder, street, take, seconds, *, kit=None, bake_skin=False):
     """只挂接已验收的动作层，不把真值表或回放相机载入机器人舞台。"""
     take = take.resolve()
     runs = root / "runs/street-game-simulation"
@@ -114,13 +114,14 @@ def add_cast(root, folder, street, take, seconds, *, bake_with=None):
     # 先让原生惯导与定位初始化。仅平移采样时间，不伸缩片段或循环重置人物。
     delay_s = 10
     geometry = None
-    if bake_with:
+    if kit:
         from .native_skin import build_surface
 
-        geometry = build_surface(bake_with, cast, folder / "private", bake=True)
+        geometry = build_surface(kit, cast, folder / "private", mode="bake" if bake_skin else "schedule")
         if geometry["cast_sha256"] != summary["cast_sha256"]:
             raise ValueError("烘焙期间动作层发生变化")
-        cast = folder / "private/skin.usdc"
+        if bake_skin:
+            cast = folder / "private/skin.usdc"
     names = [os.path.relpath(path, folder) for path in (cast, street)]
     if any(set("@\r\n").intersection(name) for name in names):
         raise ValueError("无法编码舞台层路径")
@@ -128,6 +129,11 @@ def add_cast(root, folder, street, take, seconds, *, bake_with=None):
     # 原生启动器设置每秒 200 个时间码。层偏移量用父层单位，子层仍保留原始帧率。
     rate = 200
     end = (seconds + 6) * rate
+    motion = ""
+    if geometry and not bake_skin:
+        # 仅预排当前已知的固定骨骼曲线，供下一个原生渲染周期使用。保留物理排程与传感器原始时间。
+        geometry["skin_queue_period_s"] = 0.1
+        motion = f"@private/motion.usdc@ (offset = {delay_s * rate - rate // 10}),\n        "
     bodies = (["/BodyShapes/Visitor/Hip", "/BodyShapes/Visitor/Head"] if meta["episode"] == "fall"
               else ["/Parcel", "/BodyShapes/Porter/L_Hand", "/BodyShapes/Porter/R_Hand"])
     scene.write_text(f"""#usda 1.0
@@ -141,7 +147,7 @@ def add_cast(root, folder, street, take, seconds, *, bake_with=None):
     framesPerSecond = {rate}
     metersPerUnit = 1
     subLayers = [
-        @{names[0]}@ (offset = {delay_s * rate}),
+        {motion}@{names[0]}@ (offset = {delay_s * rate}),
         @{names[1]}@
     ]
     timeCodesPerSecond = {rate}
@@ -190,7 +196,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
         private.mkdir(mode=0o700)
         if storefront:
             scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds,
-                                              bake_with=isaac_root.resolve() if bake_skin else None)
+                                              kit=isaac_root.resolve() if isaac_root else None, bake_skin=bake_skin)
             meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
                         report="experiments/street-game-simulation/PEOPLE.md")
             launch_env["SIMULATION_SCENE"] = str(scene)

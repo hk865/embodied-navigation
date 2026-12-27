@@ -127,8 +127,11 @@ def export_native_events(run: Path, isaac_root: Path):
     if (not bodies.is_file() or sha256_file(cast) != actors["cast_sha256"]
             or sha256_file(run / "actors.usda") != meta["scene_sha256"]):
         raise ValueError("缺失原生物理步，或场景层与实采收据不一致")
-    if actors.get("geometry") and sha256_file(run / "private/skin.usdc") != actors["geometry"]["cache"]["sha256"]:
+    geometry = actors.get("geometry") or {}
+    if "cache" in geometry and sha256_file(run / "private/skin.usdc") != geometry["cache"]["sha256"]:
         raise ValueError("原生蒙皮缓存已变更")
+    if "motion_sha256" in geometry and sha256_file(run / "private/motion.usdc") != geometry["motion_sha256"]:
+        raise ValueError("原生骨骼曲线已变更")
     times, tracks, rotations = measured_tracks(source_rows(bodies), actors["episode"])
     reference = [round(row["time"] * 1e9) for row in source_rows(capture / "truth_scoring_stream.jsonl")]
     if not np.array_equal(times, reference):
