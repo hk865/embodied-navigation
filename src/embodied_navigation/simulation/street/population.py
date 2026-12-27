@@ -28,6 +28,7 @@ class PedestrianPopulation:
         self.people = []
         self.zones = {}
         self.lost = {}
+        self.inactive = {}
         self.target = scene.cfg["profiles"][profile]
 
     def _walkways(self):
@@ -103,7 +104,7 @@ class PedestrianPopulation:
     def update(self, t):
         """接近目的地短暂停留，若导航停滞则在原地重新选点。"""
         for index, r in enumerate(self.people):
-            if index in self.lost:
+            if index in self.inactive or index in self.lost:
                 continue
             if t < max(r.yield_until, r.rest_until):
                 continue
@@ -127,7 +128,7 @@ class PedestrianPopulation:
         here = self.positions()
         for k in np.flatnonzero(np.linalg.norm(here - now, axis=1) < 5.0):
             person = self.people[k]
-            if t < person.yield_until or person.goal is None:
+            if k in self.inactive or t < person.yield_until or person.goal is None:
                 continue
             v = person.body.get_velocity()
             q = here[k] - now
@@ -158,11 +159,13 @@ class PedestrianPopulation:
                 self.lost[index] = dict(frame=self.scene.world.get_snapshot().frame, actor=r.body.id,
                                         controller_alive=r.controller.is_alive)
                 continue
-            if not r.controller.is_alive:
-                raise RuntimeError(f"行人 {r.body.id} 仍在场但控制器已经失效")
             p = r.body.get_location()
+            # 原生控制器有时先于角色消失。保留躯体的几何占用，单独记录失控时刻。
+            if index not in self.inactive and not r.controller.is_alive:
+                self.inactive[index] = dict(frame=self.scene.world.get_snapshot().frame, actor=r.body.id,
+                                            x=p.x, y=p.y, z=p.z, controller=r.controller.id)
             points[index] = p.x, p.y
-        if len(self.lost) == len(self.people):
+        if len(self.lost.keys() | self.inactive.keys()) == len(self.people):
             raise RuntimeError("场景内所有行人均已失效")
         return points
 

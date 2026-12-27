@@ -156,9 +156,14 @@ def run_patrol(port, profile, seconds, keep_case):
                 paths, stops = _collect(scene, directory, route, stop)
             finally:
                 scene.close()
-            receipt.update(departure_s=scene.departure, removal_s=scene.removal)
-            atomic_write_json(directory / "private/departures.json", scene.population.lost, indent=2)
-            atomic_write_json(directory / "private/contacts.json", scene.contacts, indent=2)
+                private = directory / "private"
+                private.mkdir(mode=0o700, exist_ok=True)
+                atomic_write_json(private / "departures.json", scene.population.lost, indent=2)
+                atomic_write_json(private / "inactive.json", scene.population.inactive, indent=2)
+                atomic_write_json(private / "contacts.json", scene.contacts, indent=2)
+            inactive = scene.population.inactive.keys() | scene.population.lost.keys()
+            receipt.update(departure_s=scene.departure, removal_s=scene.removal,
+                           active_at_end=len(scene.population.people) - len(inactive))
         receipt["metrics"] = _verify(cfg, route, paths, stops, scene.contacts)
         receipt["status"] = "auditing"
         atomic_write_json(manifest, receipt, indent=2, allow_nan=False)
