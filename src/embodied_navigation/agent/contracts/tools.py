@@ -25,6 +25,10 @@ _TOOL_CAPABILITIES = {
     "get_evidence": frozenset({"recheck"}),
     "ask_human": frozenset({"external", "commonsense"}),
     "update_belief": frozenset({"belief"}),
+    "label_4d_entity": frozenset({"curate", "belief", "four_d"}),
+    "flag_map_ghost": frozenset({"curate", "verify", "four_d"}),
+    "log_4d_event": frozenset({"memory", "four_d"}),
+    "query_4d_events": frozenset({"recheck", "memory", "four_d"}),
     "finish_task": frozenset({"finish"}),
 }
 

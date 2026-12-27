@@ -21,6 +21,7 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
     EgoDynamicOverlay,
     LiveDynamicClusterTracker,
+    clamp_direction_action_to_safe_goal,
     load_recent_measured_points,
     load_static_grid_for_floor,
     render_ego_bev_and_composite,
@@ -31,12 +32,15 @@ from embodied_navigation.agent.contracts.fast_harness import (
     DEFAULT_TACTICAL_PLAYBOOKS,
     FastSelectorVerdict,
 )
+from embodied_navigation.agent.runtime.append_only_slow_session import AppendOnlySlowBrainSession
 from embodied_navigation.agent.runtime.context_bundle import ThreeSegmentContextBuilder
 from embodied_navigation.agent.runtime.fast_probe import LocalFastProbe
+from embodied_navigation.agent.runtime.hedged_fast_dispatch import HedgedFastDispatcher
 from embodied_navigation.agent.runtime.sentinel_transport import (
     AsyncDecisionRunner,
     FastSentinelClient,
 )
+from embodied_navigation.agent.tools.embodied_tools.four_d_curation import FourDCurationLedger
 from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.midterm_map.readout import read_midterm_snapshot
@@ -189,6 +193,8 @@ class Phase5EmbodiedLiveRunner:
         target_travel_m: float | None = None,
         floor1_target_travel_m: float = 38.0,
         opening_scan: bool = False,
+        hedged_dispatcher: HedgedFastDispatcher | None = None,
+        fast_action_schema: str = "legacy_playbooks",
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.capture_dir = self.run_dir / "capture"
@@ -231,11 +237,22 @@ class Phase5EmbodiedLiveRunner:
             anchor_index=self.anchor_index,
             fast_probe=self.fast_probe,
         )
-        self.context_builder = ThreeSegmentContextBuilder(delta_image_detail="auto")
+        self.context_builder = ThreeSegmentContextBuilder(
+            delta_image_detail="auto",
+            action_schema=fast_action_schema,
+        )
         self.context_builder.allowed_image_roots = (self.frames_dir,)
+        self.curation_ledger = FourDCurationLedger()
+        self.slow_session = AppendOnlySlowBrainSession()
+        self.slow_session.update_intent_context(
+            mission_mode="PATROL_WATCH" if self.two_floor_explore else "NAVIGATE",
+            intent_brief=self.task_instruction[:200],
+        )
+        self.hedged_dispatcher = hedged_dispatcher
         self._prefix_images: list[Path] = []
         self._live_track_extractor = LiveDynamicClusterTracker()
         self._latest_sector_clearance: dict[str, float | None] = {}
+        self._latest_sector8_clearance: dict[str, float | None] = {}
         self._latest_min_static_clearance_m: float | None = None
         self._latest_dynamic_tracks_body: list[dict[str, Any]] = []
         self._active_chart_npz: str | Path | None = None
@@ -500,9 +517,60 @@ class Phase5EmbodiedLiveRunner:
             )
             cancel_status = str(cancel_res.get("status") or cancel_res.get("event") or "unknown")
         before = self._wait_for_pose(timeout_s=2.0)
+        clamped_goal: dict[str, Any] | None = None
+        if verdict.direction_act is not None and before is not None and self._latest_sector8_clearance:
+            clamped_goal = clamp_direction_action_to_safe_goal(
+                verdict.direction_act,
+                verdict.pace,
+                self._latest_sector8_clearance,
+                before[1],
+                before[2],
+            )
         maneuver_status = "hold_complete"
-        if effective_pb_id == "HOLD_WAIT":
-            hold_end = time.monotonic() + max(0.2, pb.duration_s)
+        if clamped_goal is not None and clamped_goal.get("mode") == "local_waypoint":
+            g_req = waypoint_mailbox.submit(
+                self.mailbox,
+                action="goto",
+                target_xyz=clamped_goal["xyz_m"],
+                ttl_s=10.0,
+                pose_source=self.pose_source,
+                run_id=run_id,
+                extra={"action_epoch": self._action_epoch, "pace": clamped_goal["pace"]},
+            )
+            g_res = self._wait_for_action(
+                int(g_req["seq"]),
+                run_id,
+                timeout_s=12.0,
+                pump_fast_selector=False,
+                allow_preemption=False,
+            )
+            maneuver_status = str(g_res.get("status") or g_res.get("event") or "unknown")
+        elif clamped_goal is not None and clamped_goal.get("mode") == "maneuver":
+            m_req = waypoint_mailbox.submit(
+                self.mailbox,
+                action="maneuver",
+                ttl_s=10.0,
+                pose_source=self.pose_source,
+                run_id=run_id,
+                extra={
+                    "body_forward_mps": clamped_goal["forward_mps"],
+                    "body_lateral_mps": 0.0,
+                    "yaw_rate_rps": clamped_goal["yaw_rate_rps"],
+                    "duration_s": clamped_goal["duration_s"],
+                    "action_epoch": self._action_epoch,
+                },
+            )
+            m_res = self._wait_for_action(
+                int(m_req["seq"]),
+                run_id,
+                timeout_s=12.0,
+                pump_fast_selector=False,
+                allow_preemption=False,
+            )
+            maneuver_status = str(m_res.get("status") or m_res.get("event") or "unknown")
+        elif (clamped_goal is not None and clamped_goal.get("mode") == "hold") or effective_pb_id == "HOLD_WAIT":
+            hold_dur = float(clamped_goal.get("duration_s", pb.duration_s)) if clamped_goal else pb.duration_s
+            hold_end = time.monotonic() + max(0.2, hold_dur)
             while time.monotonic() < hold_end:
                 waypoint_mailbox.write_heartbeat(self.mailbox)
                 time.sleep(0.1)
@@ -532,6 +600,9 @@ class Phase5EmbodiedLiveRunner:
         event = {
             "playbook_id": effective_pb_id,
             "requested_playbook_id": verdict.playbook_id,
+            "direction_act": verdict.direction_act,
+            "pace": verdict.pace,
+            "clamped_goal": clamped_goal,
             "risk": verdict.risk,
             "reason_code": verdict.reason_code,
             "frame_seq": verdict.frame_seq,
@@ -681,6 +752,7 @@ class Phase5EmbodiedLiveRunner:
             goal_xyz_m=self._current_goal_xyz,
         )
         self._latest_sector_clearance = dict(bev_obs.sector_clearance_m)
+        self._latest_sector8_clearance = dict(bev_obs.sector8_clearance_m)
         self._latest_min_static_clearance_m = bev_obs.min_static_clearance_m
         self._latest_dynamic_tracks_body = list(bev_obs.dynamic_tracks_body)
         tail_image = bev_obs.composite_image_path or resized
@@ -708,6 +780,7 @@ class Phase5EmbodiedLiveRunner:
             action_epoch=self._action_epoch,
             state_epoch=self._fast_frame_seq,
             min_static_clearance_m=bev_obs.min_static_clearance_m,
+            sector8_clearance_m=bev_obs.sector8_clearance_m,
         )
         goal_rel_m: list[float] | None = None
         if self._current_goal_xyz is not None and len(self._current_goal_xyz) >= 3:
@@ -729,9 +802,21 @@ class Phase5EmbodiedLiveRunner:
             robot_state=self._current_robot_state,
             current_goal_rel_m=goal_rel_m,
             sector_clearance_m=bev_obs.sector_clearance_m,
+            sector8_clearance_m=bev_obs.sector8_clearance_m,
+            intent_context=self.slow_session.export_intent_context(),
             stamp_ns=stamp_ns,
         )
         msgs = self.context_builder.build_messages(bundle, supports_vision=True)
+        if self.hedged_dispatcher is not None:
+            outcome = self.hedged_dispatcher.dispatch_epoch(
+                lambda _slot, _seq: msgs,
+                action_epoch=self._action_epoch,
+                state_epoch=self._fast_frame_seq,
+                base_frame_seq=self._fast_frame_seq,
+            )
+            if outcome.verdict is not None:
+                self._fast_verdicts.append(outcome.verdict)
+            return
         self._fast_runner.submit(
             {"messages": msgs, "action_epoch": self._action_epoch, "frame_seq": self._fast_frame_seq},
             action_epoch=self._action_epoch,

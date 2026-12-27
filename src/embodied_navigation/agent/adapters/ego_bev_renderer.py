@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -16,6 +16,12 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
+
+from embodied_navigation.agent.contracts.fast_harness import (
+    DIRECTION_ANGLES_DEG,
+    LEGACY_PLAYBOOK_TO_DIRECTION,
+    PACE_PROFILES,
+)
 
 
 @dataclass(frozen=True)
@@ -52,6 +58,7 @@ class EgoBevObservation:
     min_static_clearance_m: float | None
     dynamic_tracks_body: list[dict[str, Any]]
     render_ms: float
+    sector8_clearance_m: dict[str, float | None] = field(default_factory=dict)
 
 
 def _atomic_save_jpeg(image: Image.Image, dst_path: Path, *, quality: int = 82) -> Path:
@@ -432,6 +439,171 @@ def compute_sector_clearances(
     return sectors, min_overall
 
 
+def compute_sector8_clearances(
+    grid: StaticFloorGrid | None,
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    radius_m: float = 5.0,
+    self_radius_m: float = 0.22,
+) -> tuple[dict[str, float | None], float | None]:
+    """根据静态占据栅格计算 8 方向（45° 扇区）最近静态墙距与全局最小净空。"""
+    sectors: dict[str, float | None] = {name: None for name in DIRECTION_ANGLES_DEG}
+    if grid is None:
+        return sectors, None
+    occ = grid.code == 1
+    if not np.any(occ):
+        return sectors, None
+    wx = (grid.ix[occ].astype(np.float64) + 0.5) * grid.resolution_m
+    wy = (grid.iy[occ].astype(np.float64) + 0.5) * grid.resolution_m
+    dx = wx - float(robot_xyz[0])
+    dy = wy - float(robot_xyz[1])
+    dist = np.hypot(dx, dy)
+    keep = (dist >= self_radius_m) & (dist <= radius_m)
+    if not np.any(keep):
+        return sectors, None
+    fwd, left = _world_to_body_xy(dx[keep], dy[keep], yaw_rad)
+    dk = dist[keep]
+    bearing = np.degrees(np.arctan2(left, fwd))
+
+    for name, center_deg in DIRECTION_ANGLES_DEG.items():
+        diff = np.abs((bearing - center_deg + 180.0) % 360.0 - 180.0)
+        mask = diff <= 22.5
+        if np.any(mask):
+            sectors[name] = round(float(np.min(dk[mask])), 2)
+    min_overall = round(float(np.min(dk)), 2)
+    return sectors, min_overall
+
+
+_SECTOR8_RING_ORDER: tuple[str, ...] = (
+    "FWD",
+    "DIAG_LEFT",
+    "LEFT",
+    "BACK_LEFT",
+    "BACK",
+    "BACK_RIGHT",
+    "RIGHT",
+    "DIAG_RIGHT",
+)
+
+
+def _adjacent_directions(dir_act: str) -> list[str]:
+    """按 ±45°、±90° 顺序返回相邻逃逸方向候选。"""
+    if dir_act not in _SECTOR8_RING_ORDER:
+        return []
+    idx = _SECTOR8_RING_ORDER.index(dir_act)
+    n = len(_SECTOR8_RING_ORDER)
+    return [
+        _SECTOR8_RING_ORDER[(idx + 1) % n],
+        _SECTOR8_RING_ORDER[(idx - 1) % n],
+        _SECTOR8_RING_ORDER[(idx + 2) % n],
+        _SECTOR8_RING_ORDER[(idx - 2) % n],
+    ]
+
+
+def clamp_direction_action_to_safe_goal(
+    act: str,
+    pace: str,
+    sector8_clearance_m: Mapping[str, float | None],
+    robot_xyz: Sequence[float],
+    robot_yaw_rad: float,
+    *,
+    wall_guard_m: float = 0.45,
+    fallback_min_clear_m: float = 0.80,
+) -> dict[str, Any]:
+    """将 S1 离散方向与节奏档位经 8 扇区净空几何钳位后翻译为安全局部目标或有界机动。"""
+    raw_act = str(act or "CONT").strip().upper()
+    dir_act = LEGACY_PLAYBOOK_TO_DIRECTION.get(raw_act, raw_act)
+    pace_norm = str(pace or "normal").strip().lower()
+    if pace_norm not in PACE_PROFILES:
+        pace_norm = "normal"
+    profile = PACE_PROFILES[pace_norm]
+
+    if dir_act == "CONT":
+        return {"mode": "continue", "direction": "CONT", "pace": pace_norm}
+    if dir_act == "HOLD":
+        return {"mode": "hold", "direction": "HOLD", "pace": pace_norm, "duration_s": 0.8}
+    if dir_act not in DIRECTION_ANGLES_DEG:
+        return {"mode": "hold", "direction": "HOLD", "pace": pace_norm, "duration_s": 0.8, "reason": f"unknown_dir:{raw_act}"}
+
+    def _clear_val(name: str) -> float | None:
+        v = sector8_clearance_m.get(name)
+        if v is None or isinstance(v, bool):
+            return None
+        fv = float(v)
+        return fv if math.isfinite(fv) else None
+
+    eff_dir = dir_act
+    redirected_from: str | None = None
+    clear_m = _clear_val(eff_dir)
+    if clear_m is not None and clear_m < wall_guard_m:
+        found: str | None = None
+        for cand in _adjacent_directions(dir_act):
+            cand_clear = _clear_val(cand)
+            if cand_clear is None or cand_clear >= fallback_min_clear_m:
+                found = cand
+                clear_m = cand_clear
+                break
+        if found is None:
+            return {
+                "mode": "hold",
+                "direction": "HOLD",
+                "pace": pace_norm,
+                "duration_s": 0.8,
+                "redirected_from": dir_act,
+                "reason": "all_adjacent_blocked",
+            }
+        redirected_from = dir_act
+        eff_dir = found
+
+    if clear_m is None:
+        clamped_step = min(profile["step_m"], 1.0)
+    else:
+        clamped_step = max(0.0, min(profile["step_m"], clear_m - wall_guard_m))
+
+    if clamped_step <= 0.15:
+        return {
+            "mode": "hold",
+            "direction": "HOLD",
+            "pace": pace_norm,
+            "duration_s": 0.8,
+            "redirected_from": redirected_from or dir_act,
+            "reason": "clamped_step_too_short",
+        }
+
+    if eff_dir == "BACK":
+        out: dict[str, Any] = {
+            "mode": "maneuver",
+            "direction": "BACK",
+            "pace": pace_norm,
+            "forward_mps": -0.20,
+            "yaw_rate_rps": 0.0,
+            "duration_s": round(min(0.8, clamped_step / 0.25), 3),
+            "step_m": round(clamped_step, 3),
+            "speed_limit_mps": min(profile["speed_mps"], 0.25),
+        }
+        if redirected_from is not None:
+            out["redirected_from"] = redirected_from
+        return out
+
+    ang_rad = float(robot_yaw_rad) + math.radians(DIRECTION_ANGLES_DEG[eff_dir])
+    gx = float(robot_xyz[0]) + clamped_step * math.cos(ang_rad)
+    gy = float(robot_xyz[1]) + clamped_step * math.sin(ang_rad)
+    gz = float(robot_xyz[2]) if len(robot_xyz) >= 3 else 0.0
+    out = {
+        "mode": "local_waypoint",
+        "direction": eff_dir,
+        "pace": pace_norm,
+        "xyz_m": [round(gx, 3), round(gy, 3), round(gz, 3)],
+        "step_m": round(clamped_step, 3),
+        "speed_limit_mps": profile["speed_mps"],
+        "clearance_m": round(clear_m, 2) if clear_m is not None else None,
+    }
+    if redirected_from is not None:
+        out["redirected_from"] = redirected_from
+    return out
+
+
 def summarize_tracks_body(
     overlays: Sequence[EgoDynamicOverlay],
     robot_xyz: Sequence[float],
@@ -641,6 +813,9 @@ def render_ego_bev_and_composite(
     sector_clearance, min_clearance = compute_sector_clearances(
         grid, robot_xyz, yaw_rad, radius_m=range_m
     )
+    sector8_clearance, _ = compute_sector8_clearances(
+        grid, robot_xyz, yaw_rad, radius_m=range_m
+    )
     tracks_body = summarize_tracks_body(overlays, robot_xyz, yaw_rad)
     bev_img = _render_bev_canvas(
         grid,
@@ -687,6 +862,7 @@ def render_ego_bev_and_composite(
         min_static_clearance_m=min_clearance,
         dynamic_tracks_body=tracks_body,
         render_ms=round(render_ms, 2),
+        sector8_clearance_m=sector8_clearance,
     )
 
 
@@ -695,6 +871,8 @@ __all__ = [
     "EgoDynamicOverlay",
     "LiveDynamicClusterTracker",
     "StaticFloorGrid",
+    "clamp_direction_action_to_safe_goal",
+    "compute_sector8_clearances",
     "compute_sector_clearances",
     "load_recent_measured_points",
     "load_static_grid_for_floor",

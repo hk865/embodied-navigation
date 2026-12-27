@@ -215,6 +215,7 @@ class LocalFastProbe:
         robot_velocity_xyz: Sequence[float] | None = None,
         tracks: Sequence[DynamicTrackTagRecord | Mapping[str, Any] | Any] = (),
         min_clearance_m: float | None = None,
+        sector8_clearance_m: Mapping[str, float | None] | None = None,
         path_blocked: bool = False,
         motion_active: bool = True,
         visual_frame: Any | None = None,
@@ -253,6 +254,22 @@ class LocalFastProbe:
 
         # 动态 Track 净空与碰撞时间（TTC）扫描
         eff_clearance = _finite_opt(min_clearance_m)
+        best_escape_dir: str | None = None
+        if sector8_clearance_m:
+            best_open_val = -1.0
+            for sec_name, raw_val in sector8_clearance_m.items():
+                val = _finite_opt(raw_val)
+                if val is not None:
+                    if eff_clearance is None or val < eff_clearance:
+                        eff_clearance = val
+                    if val >= 0.80 and val > best_open_val:
+                        best_open_val = val
+                        best_escape_dir = str(sec_name).strip().upper()
+                else:
+                    # None 表示超出渲染半径无障碍，视作最开阔逃逸候选
+                    if best_open_val < float("inf"):
+                        best_open_val = float("inf")
+                        best_escape_dir = str(sec_name).strip().upper()
         nearest_track_id: int | None = None
         nearest_ttc_s: float | None = None
         nearest_track_clearance: float | None = None
@@ -344,6 +361,8 @@ class LocalFastProbe:
                 or (nearest_ttc_s is not None and nearest_ttc_s <= self.critical_stop_ttc_s)
             )
             reflex = "STOP" if critical else "HOLD"
+            if best_escape_dir is not None:
+                flags.append(f"escape:{best_escape_dir}")
         elif path_blocked or escalate_stuck or escalate_vis:
             level = "escalate"
             reflex = "HOLD" if (path_blocked or escalate_stuck) else None

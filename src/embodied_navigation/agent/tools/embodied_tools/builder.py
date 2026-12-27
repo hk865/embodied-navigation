@@ -17,6 +17,7 @@ from embodied_navigation.agent.prompts.embodied_prompts import precise_stop_guid
 from embodied_navigation.agent.runtime import ToolCall, ToolResult, ToolSpec
 from embodied_navigation.agent.tools.embodied_tools.commonsense import build_commonsense_tools
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext, ToolContext
+from embodied_navigation.agent.tools.embodied_tools.four_d_curation import build_four_d_curation_tools
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     handle_finish_task,
     handle_get_evidence,
@@ -53,6 +54,7 @@ def build_world_memory_tools(
     ctx: MemoryToolContext,
     *,
     include_commonsense_tools: bool | None = None,
+    include_four_d_curation_tools: bool | None = None,
 ):
     """将检索、证据读取、实例信念与观测分割绑定到同一个世界。"""
     tools = [
@@ -166,6 +168,13 @@ def build_world_memory_tools(
     )
     if should_register_commonsense:
         tools.extend(build_commonsense_tools(ctx))
+    should_register_curation = (
+        getattr(ctx, "curation_ledger", None) is not None
+        if include_four_d_curation_tools is None
+        else bool(include_four_d_curation_tools)
+    )
+    if should_register_curation:
+        tools.extend(build_four_d_curation_tools(ctx))
     for _, handler in tools:
         setattr(handler, "_rank_snapshot_daemon", ctx.daemon)
     return tools
@@ -193,6 +202,8 @@ def build_agent_tools(
     record_anchor_fn: Callable[[MemoryAnchorRecord], Any] | None = None,
     max_external_queries: int = 3,
     include_commonsense_tools: bool | None = None,
+    curation_ledger: Any | None = None,
+    include_four_d_curation_tools: bool | None = None,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """根据注入的观测端口与运动执行器组装具身工具。"""
     out_root = daemon.output_dir.resolve()
@@ -229,6 +240,7 @@ def build_agent_tools(
         anchor_query_fn=anchor_query_fn,
         record_anchor_fn=record_anchor_fn,
         max_external_queries=max_external_queries,
+        curation_ledger=curation_ledger,
     )
 
     finish_description = (

@@ -74,6 +74,7 @@ class MemoryToolContext:
     record_anchor_fn: Callable[[MemoryAnchorRecord], Any] | None = None
     max_external_queries: int = 3
     external_queries_used: int = 0
+    curation_ledger: Any | None = None
 
     if sys.version_info < (3, 10):
         def __init__(
@@ -83,6 +84,7 @@ class MemoryToolContext:
             ocr_backend=ocr_backend, external_query_port=external_query_port,
             anchor_query_fn=anchor_query_fn, record_anchor_fn=record_anchor_fn,
             max_external_queries=max_external_queries, external_queries_used=external_queries_used,
+            curation_ledger=curation_ledger,
         ):
             self.daemon = daemon
             self.active_target_getter = active_target_getter
@@ -99,6 +101,7 @@ class MemoryToolContext:
             self.record_anchor_fn = record_anchor_fn
             self.max_external_queries = max_external_queries
             self.external_queries_used = external_queries_used
+            self.curation_ledger = curation_ledger
 
     @property
     def world(self) -> MemoryWorldPort:

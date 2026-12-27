@@ -15,6 +15,93 @@ from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts 
 
 VALID_PROBE_LEVELS: tuple[str, ...] = ("clear", "watch", "preempt", "escalate")
 
+DIRECTION_ACTIONS: tuple[str, ...] = (
+    "CONT",
+    "HOLD",
+    "FWD",
+    "DIAG_LEFT",
+    "DIAG_RIGHT",
+    "LEFT",
+    "RIGHT",
+    "BACK_LEFT",
+    "BACK_RIGHT",
+    "BACK",
+)
+
+DIRECTION_ANGLES_DEG: dict[str, float] = {
+    "FWD": 0.0,
+    "DIAG_LEFT": 45.0,
+    "DIAG_RIGHT": -45.0,
+    "LEFT": 90.0,
+    "RIGHT": -90.0,
+    "BACK_LEFT": 135.0,
+    "BACK_RIGHT": -135.0,
+    "BACK": 180.0,
+}
+
+VALID_PACES: tuple[str, ...] = ("cautious", "normal", "urgent")
+
+PACE_PROFILES: dict[str, dict[str, float]] = {
+    "cautious": {"step_m": 0.8, "speed_mps": 0.35},
+    "normal": {"step_m": 1.8, "speed_mps": 0.75},
+    "urgent": {"step_m": 1.0, "speed_mps": 0.50},
+}
+
+LEGACY_PLAYBOOK_TO_DIRECTION: dict[str, str] = {
+    "CONT": "CONT",
+    "NOOP": "CONT",
+    "HOLD_WAIT": "HOLD",
+    "YIELD_LEFT": "DIAG_LEFT",
+    "YIELD_RIGHT": "DIAG_RIGHT",
+    "STEP_BACK": "BACK",
+    "DETOUR": "CONT",
+    "MARK_HAZARD": "HOLD",
+    "ESCALATE_SLOW": "HOLD",
+}
+
+
+@dataclass(frozen=True)
+class S1IntentContext:
+    """S2 下发给 S1 的低频意图偏置（写入温 Prefix B 以保持 KV-Cache 稳定）。"""
+
+    mission_mode: str = "NAVIGATE"
+    intent_brief: str = ""
+    goal_rel_m: tuple[float, ...] | None = None
+    follow_track_id: str | None = None
+    watch_rules: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        mode = str(self.mission_mode or "NAVIGATE").strip().upper()
+        if not mode:
+            mode = "NAVIGATE"
+        object.__setattr__(self, "mission_mode", mode)
+        object.__setattr__(self, "intent_brief", str(self.intent_brief or "").strip()[:240])
+        if self.goal_rel_m is not None:
+            object.__setattr__(self, "goal_rel_m", tuple(round(float(v), 2) for v in self.goal_rel_m[:3]))
+        if self.follow_track_id is not None:
+            cleaned = str(self.follow_track_id).strip() or None
+            object.__setattr__(self, "follow_track_id", cleaned)
+        object.__setattr__(
+            self,
+            "watch_rules",
+            tuple(str(r).strip()[:120] for r in self.watch_rules if str(r).strip()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为紧凑可序列化的意图字典。"""
+        out: dict[str, Any] = {
+            "mission_mode": self.mission_mode,
+        }
+        if self.intent_brief:
+            out["intent_brief"] = self.intent_brief
+        if self.goal_rel_m is not None:
+            out["goal_rel_m"] = list(self.goal_rel_m)
+        if self.follow_track_id is not None:
+            out["follow_track_id"] = self.follow_track_id
+        if self.watch_rules:
+            out["watch_rules"] = list(self.watch_rules)
+        return out
+
 
 @dataclass(frozen=True)
 class FastProbeSignal:
@@ -178,6 +265,8 @@ class FastSelectorVerdict:
     capture_time_s: float = 0.0
     latency_ms: float = 0.0
     escalate: bool = False
+    pace: str = "normal"
+    direction_act: str | None = None
 
     def __post_init__(self) -> None:
         normalized_id = str(self.playbook_id).strip().upper()
@@ -186,6 +275,14 @@ class FastSelectorVerdict:
         risk_val = int(self.risk)
         if not 0 <= risk_val <= 3:
             raise ValueError(f"risk 必须落在 [0, 3] 区间，实际为 {risk_val}")
+        pace_norm = str(self.pace or "normal").strip().lower()
+        if pace_norm not in VALID_PACES:
+            raise ValueError(f"pace 必须属于 {VALID_PACES}，实际为 {self.pace!r}")
+        dir_norm: str | None = None
+        if self.direction_act is not None and str(self.direction_act).strip():
+            dir_norm = str(self.direction_act).strip().upper()
+            if dir_norm not in DIRECTION_ACTIONS:
+                raise ValueError(f"direction_act 必须属于 {DIRECTION_ACTIONS}，实际为 {self.direction_act!r}")
         object.__setattr__(self, "playbook_id", normalized_id)
         object.__setattr__(self, "risk", risk_val)
         object.__setattr__(self, "action_epoch", int(self.action_epoch))
@@ -194,10 +291,12 @@ class FastSelectorVerdict:
         object.__setattr__(self, "capture_time_s", float(self.capture_time_s))
         object.__setattr__(self, "latency_ms", float(self.latency_ms))
         object.__setattr__(self, "escalate", bool(self.escalate))
+        object.__setattr__(self, "pace", pace_norm)
+        object.__setattr__(self, "direction_act", dir_norm)
 
     def to_dict(self) -> dict[str, Any]:
         """导出为可 JSON 序列化的字典。"""
-        return {
+        out: dict[str, Any] = {
             "playbook_id": self.playbook_id,
             "risk": self.risk,
             "target_id": self.target_id,
@@ -208,7 +307,11 @@ class FastSelectorVerdict:
             "capture_time_s": self.capture_time_s,
             "latency_ms": self.latency_ms,
             "escalate": self.escalate,
+            "pace": self.pace,
         }
+        if self.direction_act is not None:
+            out["direction_act"] = self.direction_act
+        return out
 
 
 @dataclass(frozen=True)
@@ -288,16 +391,22 @@ class ExternalQueryPort(Protocol):
 
 __all__ = [
     "DEFAULT_TACTICAL_PLAYBOOKS",
+    "DIRECTION_ACTIONS",
+    "DIRECTION_ANGLES_DEG",
     "DynamicTrackTagRecord",
     "DynamicVlnEvalMetrics",
     "ExternalQueryPort",
     "FastProbeSignal",
     "FastSelectorVerdict",
+    "LEGACY_PLAYBOOK_TO_DIRECTION",
     "MemoryAnchorRecord",
     "OcrBackend",
     "OcrDetection",
+    "PACE_PROFILES",
+    "S1IntentContext",
     "TacticalPlaybook",
     "ThreeSegmentContextBundle",
     "VALID_ANCHOR_KINDS",
+    "VALID_PACES",
     "VALID_PROBE_LEVELS",
 ]

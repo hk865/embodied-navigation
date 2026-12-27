@@ -10,12 +10,28 @@ from typing import Any
 
 from embodied_navigation.agent.contracts.fast_harness import (
     DEFAULT_TACTICAL_PLAYBOOKS,
+    DIRECTION_ACTIONS,
     DynamicTrackTagRecord,
     FastProbeSignal,
     FastSelectorVerdict,
+    S1IntentContext,
     TacticalPlaybook,
     ThreeSegmentContextBundle,
+    VALID_PACES,
 )
+
+_DIRECTION_TO_LEGACY_PLAYBOOK: dict[str, str] = {
+    "CONT": "CONT",
+    "HOLD": "HOLD_WAIT",
+    "FWD": "CONT",
+    "DIAG_LEFT": "YIELD_LEFT",
+    "LEFT": "YIELD_LEFT",
+    "BACK_LEFT": "YIELD_LEFT",
+    "DIAG_RIGHT": "YIELD_RIGHT",
+    "RIGHT": "YIELD_RIGHT",
+    "BACK_RIGHT": "YIELD_RIGHT",
+    "BACK": "STEP_BACK",
+}
 from embodied_navigation.common.llm_config import encode_image_part
 
 
@@ -106,6 +122,7 @@ class ThreeSegmentContextBuilder:
         allowed_image_roots: Iterable[str | Path] | None = None,
         compress_max_bytes: int | None = None,
         delta_image_detail: str = "low",
+        action_schema: str = "legacy_playbooks",
     ) -> None:
         self.playbooks = dict(playbooks)
         self.allowed_image_roots = (
@@ -115,9 +132,13 @@ class ThreeSegmentContextBuilder:
         )
         self.compress_max_bytes = compress_max_bytes
         self.delta_image_detail = str(delta_image_detail or "low").strip().lower()
-        self._cached_prefix_a_key: tuple[str, tuple[str, ...]] | None = None
+        schema_norm = str(action_schema or "legacy_playbooks").strip().lower()
+        if schema_norm not in ("legacy_playbooks", "direction8"):
+            raise ValueError(f"不支持的 action_schema: {action_schema!r}")
+        self.action_schema = schema_norm
+        self._cached_prefix_a_key: tuple[str, str, tuple[str, ...]] | None = None
         self._cached_prefix_a: str = ""
-        self._cached_prefix_b_key: tuple[int, str] | None = None
+        self._cached_prefix_b_key: tuple[int, str, str] | None = None
         self._cached_prefix_b_text: str = ""
         self._image_part_cache: dict[tuple[str, int, int, bool], dict[str, Any]] = {}
         self.last_prefix_stats: dict[str, Any] = {}
@@ -171,30 +192,57 @@ class ThreeSegmentContextBuilder:
         robot_state: str | None = None,
         current_goal_rel_m: Sequence[float] | None = None,
         sector_clearance_m: Mapping[str, float | None] | None = None,
+        sector8_clearance_m: Mapping[str, float | None] | None = None,
+        intent_context: S1IntentContext | Mapping[str, Any] | None = None,
         stamp_ns: int | None = None,
     ) -> ThreeSegmentContextBundle:
         """生成带修订号缓存的三段式 `ThreeSegmentContextBundle`。"""
         topo_text = _compact_json_block(topology_summary)
         redlines = tuple(str(r).strip() for r in extra_redlines if str(r).strip())
-        a_key = (topo_text, redlines)
+        a_key = (self.action_schema, topo_text, redlines)
         if self._cached_prefix_a_key != a_key or not self._cached_prefix_a:
             redline_block = "\n".join(f"- {r}" for r in redlines) if redlines else "- 严禁越障碰撞"
-            self._cached_prefix_a = (
-                "你是具身导航 Layer 1 异步战术快选器。只能从以下预设预案中选择一项，"
-                "或输出 ESCALATE_SLOW 唤醒慢脑。\n"
-                '只回复 1 行紧凑 JSON: {"playbook_id":"<ID>","risk":0..3,'
-                '"target_id":null|"<ID>","reason_code":"<ASCII<=12>"}\n'
-                f"{_format_playbook_catalog(self.playbooks)}\n"
-                f"NAVIGATION_REDLINES:\n{redline_block}\n"
-                f"FLOOR_TOPOLOGY:\n{topo_text}"
-            )
+            if self.action_schema == "direction8":
+                dirs_str = "|".join(DIRECTION_ACTIONS)
+                paces_str = "|".join(VALID_PACES)
+                self._cached_prefix_a = (
+                    "你是具身导航 Layer 1 异步快脑（固定动作集 + 意图偏置）。"
+                    "只负责 0.5–5s 短时动态安全博弈、局部斜绕与异常上报。\n"
+                    f'只回复 1 行紧凑 JSON: {{"act":"{dirs_str}","pace":"{paces_str}",'
+                    '"escalate":true|false,"reason":"<ASCII<=24>"}\n'
+                    "说明：CONT=保持主路径；HOLD=原地停稳；8 方向相对车头朝向"
+                    "（FWD=0,DIAG_LEFT=+45,DIAG_RIGHT=-45,LEFT=+90,RIGHT=-90,"
+                    "BACK_LEFT=+135,BACK_RIGHT=-135,BACK=180）；"
+                    "pace 控制默认步幅与限速（cautious/normal/urgent），底层会按真实净空自动钳位。\n"
+                    f"NAVIGATION_REDLINES:\n{redline_block}\n"
+                    f"FLOOR_TOPOLOGY:\n{topo_text}"
+                )
+            else:
+                self._cached_prefix_a = (
+                    "你是具身导航 Layer 1 异步战术快选器。只能从以下预设预案中选择一项，"
+                    "或输出 ESCALATE_SLOW 唤醒慢脑。\n"
+                    '只回复 1 行紧凑 JSON: {"playbook_id":"<ID>","risk":0..3,'
+                    '"target_id":null|"<ID>","reason_code":"<ASCII<=12>"}\n'
+                    f"{_format_playbook_catalog(self.playbooks)}\n"
+                    f"NAVIGATION_REDLINES:\n{redline_block}\n"
+                    f"FLOOR_TOPOLOGY:\n{topo_text}"
+                )
             self._cached_prefix_a_key = a_key
 
         rev = int(prefix_revision)
         submap_text = _compact_json_block(submap_summary)
-        b_key = (rev, submap_text)
+        if isinstance(intent_context, S1IntentContext):
+            intent_text = _compact_json_block(intent_context.to_dict(), default="")
+        elif isinstance(intent_context, Mapping):
+            intent_text = _compact_json_block(dict(intent_context), default="")
+        else:
+            intent_text = ""
+        b_key = (rev, submap_text, intent_text)
         if self._cached_prefix_b_key != b_key or not self._cached_prefix_b_text:
-            self._cached_prefix_b_text = f"[PREFIX_B rev={rev}]\n{submap_text}"
+            body_parts = [f"[PREFIX_B rev={rev}]\n{submap_text}"]
+            if intent_text:
+                body_parts.append(f"INTENT_CONTEXT:\n{intent_text}")
+            self._cached_prefix_b_text = "\n".join(body_parts)
             self._cached_prefix_b_key = b_key
 
         imgs = tuple(str(p) for p in prefix_b_images)
@@ -235,6 +283,11 @@ class ThreeSegmentContextBuilder:
             tail_payload["sector_clearance_m"] = {
                 str(k): (round(float(v), 2) if v is not None else None)
                 for k, v in sector_clearance_m.items()
+            }
+        if sector8_clearance_m is not None:
+            tail_payload["sector8_clearance_m"] = {
+                str(k): (round(float(v), 2) if v is not None else None)
+                for k, v in sector8_clearance_m.items()
             }
         if stamp_ns is not None:
             tail_payload["stamp_ns"] = int(stamp_ns)
@@ -354,8 +407,48 @@ def parse_fast_selector_verdict(
     raw_id = obj.get("playbook_id")
     if raw_id is None:
         raw_id = obj.get("playbook")
-    if raw_id is None:
-        raw_id = obj.get("act")
+    raw_dir = obj.get("act")
+    raw_pace = str(obj.get("pace") or "normal").strip().lower()
+    pace_norm = raw_pace if raw_pace in VALID_PACES else "normal"
+
+    # 新版 8 方向 + 节奏档位协议优先判定（当不含 playbook_id 且 act 命中 DIRECTION_ACTIONS）
+    if raw_id is None and raw_dir is not None:
+        dir_cand = str(raw_dir or "").strip().upper()
+        if dir_cand in DIRECTION_ACTIONS:
+            escalate = bool(obj.get("escalate", False))
+            mapped_pb = _DIRECTION_TO_LEGACY_PLAYBOOK.get(dir_cand, "HOLD_WAIT")
+            if mapped_pb not in playbooks:
+                mapped_pb = norm_fallback
+            default_risk = 0 if dir_cand in ("CONT", "FWD") else (2 if escalate else 1)
+            raw_risk = obj.get("risk", default_risk)
+            try:
+                risk_val = int(raw_risk) if not isinstance(raw_risk, bool) else default_risk
+            except (TypeError, ValueError):
+                risk_val = default_risk
+            risk_val = max(0, min(3, risk_val))
+            raw_target = obj.get("target_id")
+            target_id = (
+                raw_target.strip()
+                if isinstance(raw_target, str) and raw_target.strip()
+                else None
+            )
+            reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:120]
+            return FastSelectorVerdict(
+                playbook_id=mapped_pb,
+                risk=risk_val,
+                target_id=target_id,
+                reason_code=reason_code,
+                action_epoch=int(action_epoch),
+                state_epoch=int(state_epoch),
+                frame_seq=int(frame_seq),
+                capture_time_s=eff_capture,
+                latency_ms=eff_latency,
+                escalate=escalate,
+                pace=pace_norm,
+                direction_act=dir_cand,
+            )
+        raw_id = raw_dir
+
     pb_id = str(raw_id or "").strip().upper()
     if pb_id == "ESCALATE_SLOW_BRAIN" and "ESCALATE_SLOW" in playbooks and pb_id not in playbooks:
         pb_id = "ESCALATE_SLOW"
@@ -389,6 +482,7 @@ def parse_fast_selector_verdict(
         capture_time_s=eff_capture,
         latency_ms=eff_latency,
         escalate=escalate,
+        pace=pace_norm,
     )
 
 

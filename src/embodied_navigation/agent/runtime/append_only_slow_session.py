@@ -1,0 +1,164 @@
+"""S2 单条只追加（Append-Only）长程会话管理器。
+
+绝不原地改写或滑动删除历史消息，确保服务端 KV-Cache 前缀字节级可复用；
+仅在 `last_prompt_tokens >= compaction_threshold_tokens` 时执行一次显式检查点压缩。
+同时维护可下发给 S1 的 `S1IntentContext` 意图偏置与供实验 Fork 的前缀快照导出。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import copy
+import threading
+from typing import Any
+
+from embodied_navigation.agent.contracts.fast_harness import S1IntentContext
+
+
+class AppendOnlySlowBrainSession:
+    """严格只追加的 S2 长程多轮会话，支持前缀 Fork 快照与 S1 意图下发。"""
+
+    def __init__(
+        self,
+        system_prompt: str = "",
+        *,
+        compaction_threshold_tokens: int = 96_000,
+        initial_intent: S1IntentContext | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.system_prompt = str(system_prompt or "")
+        self.compaction_threshold_tokens = max(1024, int(compaction_threshold_tokens))
+        self.messages: list[dict[str, Any]] = []
+        if self.system_prompt:
+            self.messages.append({"role": "system", "content": self.system_prompt})
+        self.last_prompt_tokens: int = 0
+        self.last_cache_hit_tokens: int = 0
+        self.turn_count: int = 0
+        self.compaction_count: int = 0
+        self._intent_context: S1IntentContext = (
+            initial_intent if initial_intent is not None else S1IntentContext()
+        )
+
+    def append_user_turn(
+        self,
+        text: str,
+        image_parts: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """追加一轮用户/传感器观测消息，绝不修改既有历史条目。"""
+        clean_text = str(text or "")
+        parts = [dict(p) for p in image_parts if isinstance(p, Mapping)]
+        if parts:
+            content: Any = [{"type": "text", "text": clean_text}, *parts]
+        else:
+            content = clean_text
+        msg: dict[str, Any] = {"role": "user", "content": content}
+        with self._lock:
+            self.messages.append(msg)
+            self.turn_count += 1
+        return msg
+
+    def append_assistant_and_tool_results(
+        self,
+        assistant_msg: Mapping[str, Any],
+        tool_results: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        """按 OpenAI Function-Calling 顺序追加 assistant 与 tool 回执消息。"""
+        with self._lock:
+            self.messages.append(copy.deepcopy(dict(assistant_msg)))
+            for tr in tool_results:
+                self.messages.append(copy.deepcopy(dict(tr)))
+
+    def record_usage(
+        self,
+        *,
+        prompt_tokens: int | None = None,
+        cache_hit_tokens: int | None = None,
+    ) -> None:
+        """记录最近一次 LLM 返回的上下文长度与缓存命中 token 数。"""
+        with self._lock:
+            if prompt_tokens is not None and int(prompt_tokens) >= 0:
+                self.last_prompt_tokens = int(prompt_tokens)
+            if cache_hit_tokens is not None and int(cache_hit_tokens) >= 0:
+                self.last_cache_hit_tokens = int(cache_hit_tokens)
+
+    def maybe_compact(self, summary_text: str) -> bool:
+        """仅当超过阈值时执行一次性检查点压缩，返回是否实际触发压缩。"""
+        with self._lock:
+            if self.last_prompt_tokens < self.compaction_threshold_tokens:
+                return False
+            summary = str(summary_text or "").strip()
+            if not summary:
+                return False
+            rebuilt: list[dict[str, Any]] = []
+            if self.system_prompt:
+                rebuilt.append({"role": "system", "content": self.system_prompt})
+            rebuilt.append(
+                {
+                    "role": "user",
+                    "content": f"[COMPACTION_CHECKPOINT #{self.compaction_count + 1}]\n{summary}",
+                }
+            )
+            rebuilt.append(
+                {
+                    "role": "assistant",
+                    "content": '{"ack":"checkpoint_loaded"}',
+                }
+            )
+            self.messages = rebuilt
+            self.compaction_count += 1
+            self.last_prompt_tokens = 0
+            self.last_cache_hit_tokens = 0
+            return True
+
+    def export_forkable_prefix_messages(self) -> list[dict[str, Any]]:
+        """导出当前已提交前缀的浅快照列表，供 S1 对冲请求只读 Fork。"""
+        with self._lock:
+            return list(self.messages)
+
+    def update_intent_context(
+        self,
+        *,
+        mission_mode: str | None = None,
+        intent_brief: str | None = None,
+        goal_rel_m: Sequence[float] | None = None,
+        follow_track_id: str | None = None,
+        watch_rules: Sequence[str] | None = None,
+    ) -> S1IntentContext:
+        """更新 S2 下发给 S1 的低频意图偏置（不改动历史消息列表）。"""
+        with self._lock:
+            cur = self._intent_context
+            updated = S1IntentContext(
+                mission_mode=cur.mission_mode if mission_mode is None else mission_mode,
+                intent_brief=cur.intent_brief if intent_brief is None else intent_brief,
+                goal_rel_m=cur.goal_rel_m if goal_rel_m is None else tuple(float(v) for v in goal_rel_m[:3]),
+                follow_track_id=cur.follow_track_id if follow_track_id is None else follow_track_id,
+                watch_rules=cur.watch_rules if watch_rules is None else tuple(watch_rules),
+            )
+            self._intent_context = updated
+            return updated
+
+    def export_intent_context(self) -> S1IntentContext:
+        """获取当前冻结的 `S1IntentContext` 快照。"""
+        with self._lock:
+            return self._intent_context
+
+    def stats(self) -> dict[str, Any]:
+        """返回会话长度、缓存命中与压缩次数统计。"""
+        with self._lock:
+            hit_rate = (
+                round(100.0 * self.last_cache_hit_tokens / self.last_prompt_tokens, 2)
+                if self.last_prompt_tokens > 0
+                else 0.0
+            )
+            return {
+                "message_count": len(self.messages),
+                "turn_count": self.turn_count,
+                "compaction_count": self.compaction_count,
+                "last_prompt_tokens": self.last_prompt_tokens,
+                "last_cache_hit_tokens": self.last_cache_hit_tokens,
+                "cache_hit_rate_pct": hit_rate,
+                "mission_mode": self._intent_context.mission_mode,
+            }
+
+
+__all__ = ["AppendOnlySlowBrainSession"]
