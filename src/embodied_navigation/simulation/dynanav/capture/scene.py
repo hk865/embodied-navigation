@@ -484,8 +484,9 @@ def _align_stage_animation(app, result):
 
         app.measure_stage_bodies = measure_bodies
 
-    def before_render():
-        if not timeline.is_playing():
+    def prepare_sensor_tick(completed_s):
+        # 在原生十赫兹采样前一个五毫秒步提交，避免额外渲染挤掉完整雷达扫描。
+        if round(completed_s * 1e9) % 100_000_000 != 95_000_000 or not timeline.is_playing():
             return
         seconds = float(SimulationManager.get_simulation_time())
         if record.get("last_s") == seconds:
@@ -497,7 +498,7 @@ def _align_stage_animation(app, result):
         record["max_error_s"] = max(record["max_error_s"], abs(timeline.get_current_time() - seconds))
 
     # 在提交渲染前设置。Kit 的预更新事件可能已经晚于当前帧的骨骼求值。
-    app.update_stage_animation = before_render
+    app.update_stage_animation = prepare_sensor_tick
 
 
 def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):

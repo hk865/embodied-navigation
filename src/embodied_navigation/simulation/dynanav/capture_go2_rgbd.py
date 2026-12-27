@@ -590,9 +590,8 @@ def run_capture(config):
             cancellation.check()
             if rtx_lidar is not None and (i + 1) % 10 == 0:
                 rtx_lidar.capture()
-            # 在下一次原生 10 Hz 传感器采样前一物理步提交舞台时间，不额外触发渲染或传感器。
-            if update_stage_animation is not None and round(measurement.actual_time * 1e9) % 100_000_000 == 95_000_000:
-                update_stage_animation()
+            if update_stage_animation is not None:
+                update_stage_animation(measurement.actual_time)
             control.observe_imu(measurement.reading)
             previous_completed_tau = measurement.previous_completed_tau
             slam_sensors_enabled = (

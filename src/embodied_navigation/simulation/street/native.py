@@ -97,7 +97,7 @@ def select_stage(root, urbanverse):
     return "urbanverse", scene
 
 
-def add_cast(root, folder, street, take, seconds, *, kit=None, bake_skin=False):
+def add_cast(root, folder, street, take, seconds, *, kit=None):
     """只挂接已验收的动作层，不把真值表或回放相机载入机器人舞台。"""
     take = take.resolve()
     runs = root / "runs/street-game-simulation"
@@ -117,11 +117,9 @@ def add_cast(root, folder, street, take, seconds, *, kit=None, bake_skin=False):
     if kit:
         from .native_skin import build_surface
 
-        geometry = build_surface(kit, cast, folder / "private", mode="bake" if bake_skin else "schedule")
+        geometry = build_surface(kit, cast, folder / "private", mode="schedule")
         if geometry["cast_sha256"] != summary["cast_sha256"]:
-            raise ValueError("烘焙期间动作层发生变化")
-        if bake_skin:
-            cast = folder / "private/skin.usdc"
+            raise ValueError("提取骨骼曲线期间动作层发生变化")
     names = [os.path.relpath(path, folder) for path in (cast, street)]
     if any(set("@\r\n").intersection(name) for name in names):
         raise ValueError("无法编码舞台层路径")
@@ -130,10 +128,11 @@ def add_cast(root, folder, street, take, seconds, *, kit=None, bake_skin=False):
     rate = 200
     end = (seconds + 6) * rate
     motion = ""
-    if geometry and not bake_skin:
+    if geometry:
         # 仅预排当前已知的固定骨骼曲线，供下一个原生渲染周期使用。保留物理排程与传感器原始时间。
-        geometry["skin_queue_period_s"] = 0.1
-        motion = f"@private/motion.usdc@ (offset = {delay_s * rate - rate // 10}),\n        "
+        calibrated_steps = 18  # 原生十赫兹彩深与逐束回波的共同几何相位，保留两步余量。
+        geometry["skin_queue_period_s"] = calibrated_steps / rate
+        motion = f"@private/motion.usdc@ (offset = {delay_s * rate - calibrated_steps}),\n        "
     bodies = (["/BodyShapes/Visitor/Hip", "/BodyShapes/Visitor/Head"] if meta["episode"] == "fall"
               else ["/Parcel", "/BodyShapes/Porter/L_Hand", "/BodyShapes/Porter/R_Hand"])
     scene.write_text(f"""#usda 1.0
@@ -160,7 +159,7 @@ def add_cast(root, folder, street, take, seconds, *, kit=None, bake_skin=False):
 
 
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
-            urbanverse=None, storefront=None, request_stop=None, isaac_root=None, bake_skin=False):
+            urbanverse=None, storefront=None, request_stop=None, isaac_root=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -195,8 +194,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
         private = folder / "private"
         private.mkdir(mode=0o700)
         if storefront:
-            scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds,
-                                              kit=isaac_root.resolve() if isaac_root else None, bake_skin=bake_skin)
+            isaac_root = isaac_root or Path(os.environ.get("ISAAC_SIM_ROOT", Path.home() / "isaacsim"))
+            scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds, kit=isaac_root.resolve())
             meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
                         report="experiments/street-game-simulation/PEOPLE.md")
             launch_env["SIMULATION_SCENE"] = str(scene)

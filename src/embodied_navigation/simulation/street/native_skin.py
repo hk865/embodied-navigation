@@ -1,13 +1,13 @@
-"""在独立 OpenUSD 进程核查可见人物顶点，准备原生动态观测所需的几何。"""
+"""在独立 OpenUSD 进程准备骨骼渲染队列和私有表面取样。"""
 
 import os
-from pathlib import Path
 import subprocess
 
 import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import project_root
+
 
 def reference_surface(cast):
     """只在独立的 OpenUSD 解释器读取已核验的原生层。取局部表面，绝不按预定动作时刻推断物体位置。"""
@@ -37,63 +37,12 @@ def reference_surface(cast):
     return vertices[np.linalg.norm(vertices, axis=1) <= 0.26]
 
 
-def _bake(cast, target):
-    from pxr import Usd, UsdGeom, UsdSkel
-    from .rigging import Skin
-
-    source = Usd.Stage.Open(str(cast))
-    stage = Usd.Stage.CreateNew(str(target))
-    layer = stage.GetRootLayer()
-    layer.subLayerPaths = [os.path.relpath(cast, target.parent)]
-    for dep in stage.GetUsedLayers():
-        if dep not in (layer, stage.GetSessionLayer()):
-            dep.SetPermissionToEdit(False)
-    stage.SetTimeCodesPerSecond(source.GetTimeCodesPerSecond())
-    stage.SetFramesPerSecond(source.GetFramesPerSecond())
-    stage.SetStartTimeCode(source.GetStartTimeCode())
-    stage.SetEndTimeCode(source.GetEndTimeCode())
-    if not UsdSkel.BakeSkinning(Usd.PrimRange(stage.GetPrimAtPath("/Players"))):
-        raise RuntimeError("无法将人物骨骼重放至独立变形层")
-    # 标准烘焙只将 SkelRoot 降为 Xform。Kit 仍可能读取下层网格指向骨架的绑定并二次变形。
-    # 只在烘焙覆盖层屏蔽这些继承项。角色的贴图绑定和独立物理骨段保持不变。
-    for prim in list(Usd.PrimRange(stage.GetPrimAtPath("/Players"))):
-        if prim.IsA(UsdSkel.Skeleton):
-            prim.SetActive(False)
-        elif prim.HasAPI(UsdSkel.BindingAPI):
-            prim.RemoveAPI(UsdSkel.BindingAPI)
-            for attr in prim.GetAuthoredAttributes():
-                if attr.GetName().startswith(("primvars:skel:", "skel:")):
-                    attr.Block()
-            for rel in prim.GetAuthoredRelationships():
-                if rel.GetName().startswith("skel:"):
-                    rel.SetTargets([])
-    layer.Save()
-    # 按相同的可见蒙皮网格路径和顶点顺序复查，避免把隐藏的头盔和工牌纳入误差。
-    errors = []
-    for player in source.GetPrimAtPath("/Players").GetChildren():
-        body = Skin(next(p for p in Usd.PrimRange(player) if p.IsA(UsdSkel.Skeleton)))
-        for t in np.linspace(0, source.GetEndTimeCode(), 8).round().astype(int):
-            expected = body.points(int(t)) @ body.world[:3, :3] + body.world[3, :3]
-            points = []
-            for attr, _ in body.meshes:
-                mesh = UsdGeom.Mesh(stage.GetPrimAtPath(attr.GetPrim().GetPath()))
-                transform = np.asarray(mesh.ComputeLocalToWorldTransform(int(t)))
-                xyz = np.asarray(mesh.GetPointsAttr().Get(int(t)))
-                points.append(xyz @ transform[:3, :3] + transform[3, :3])
-            errors.append(float(np.linalg.norm(expected - np.concatenate(points), axis=1).max()))
-    if not np.isfinite(errors).all() or max(errors) > 1e-4 or stage.GetCompositionErrors():
-        raise RuntimeError("缓存顶点与同帧蒙皮不符")
-    return dict(sha256=sha256_file(target), samples=len(errors), max_error_m=max(errors))
-
-
 def prepare(cast, output, *, mode):
     surface = reference_surface(cast)
     target = output / "surface.npy"
     np.save(target, surface, allow_pickle=False)
     receipt = dict(cast_sha256=sha256_file(cast), surface_sha256=sha256_file(target), vertices=len(surface))
-    if mode == "bake":
-        receipt["cache"] = _bake(cast, output / "skin.usdc")
-    elif mode == "schedule":
+    if mode == "schedule":
         from pxr import Sdf
 
         # 只复制已录制好的动画曲线。碰撞体、刚体、相机、光源和物品都不进入这层。

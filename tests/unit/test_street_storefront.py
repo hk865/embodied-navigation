@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -46,6 +47,19 @@ class StorefrontTests(unittest.TestCase):
             self.assertNotIn("Visitor", text)
             self.assertNotIn("events.jsonl", text)
             self.assertIsNone(rec["motion_verified"])
+            # 曲线预排不能提前移动碰撞体、包裹或街区，也不得悄悄改变原始动作长度。
+            queued = runs / "queued"
+            queued.mkdir()
+            with patch("embodied_navigation.simulation.street.native_skin.build_surface",
+                       return_value={"cast_sha256": summary["cast_sha256"]}) as prep:
+                layer, rec = add_cast(root, queued, street, take, 45, kit=root)
+            prep.assert_called_once_with(root, cast, queued / "private", mode="schedule")
+            text = layer.read_text()
+            self.assertIn("@private/motion.usdc@ (offset = 1982)", text)
+            self.assertIn("cast.usdc@ (offset = 2000)", text)
+            self.assertIn("street.usda@\n", text)
+            self.assertEqual(rec["geometry"]["skin_queue_period_s"], 0.09)
+            self.assertNotIn("scale =", text)
             cast.write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 add_cast(root, out, street, take, 45)
