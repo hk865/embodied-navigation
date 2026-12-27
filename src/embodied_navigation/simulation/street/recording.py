@@ -163,7 +163,7 @@ class SensorBag:
         }
 
 
-def audit_bag(path: Path, frames: int) -> dict[str, int]:
+def sensor_frames(path: Path):
     """逐条反序列化，核对消息类型、六路时间序列、源时间及完整性。"""
     import rosbag2_py as bag
     from rclpy.serialization import deserialize_message
@@ -176,19 +176,33 @@ def audit_bag(path: Path, frames: int) -> dict[str, int]:
         actual = {m.name: (m.type, m.serialization_format) for m in reader.get_all_topics_and_types()}
         if actual != expected:
             raise ValueError(f"bag_topic_mismatch: {actual}")
-        timestamps = {topic: [] for topic in topics}
+        stamp = None
+        group = {}
         while reader.has_next():
             topic, data, ns = reader.read_next()
             msg = deserialize_message(data, topics[topic])
             source = msg.clock if topic == "/clock" else msg.header.stamp
             if source.sec * 1_000_000_000 + source.nanosec != ns:
                 raise ValueError(f"bag_header_mismatch: {topic}")
-            timestamps[topic].append(ns)
-        clock = timestamps["/clock"]
-        if len(clock) != frames or not clock or any(b <= a for a, b in zip(clock, clock[1:])):
-            raise ValueError("bag_clock_mismatch")
-        if any(stamps != clock for stamps in timestamps.values()):
+            if stamp is not None and ns != stamp:
+                if ns <= stamp or group.keys() != topics.keys():
+                    raise ValueError("bag_sensor_coverage_mismatch")
+                yield stamp, group
+                group = {}
+            if topic in group:
+                raise ValueError("bag_duplicate_topic_in_frame")
+            stamp = ns
+            group[topic] = msg
+        if group.keys() != topics.keys():
             raise ValueError("bag_sensor_coverage_mismatch")
-        return {topic: len(stamps) for topic, stamps in timestamps.items()}
+        yield stamp, group
     finally:
         reader.close()
+
+
+def audit_bag(path: Path, frames: int) -> dict[str, int]:
+    """只计完整且每路恰好一条、时间严格递增的采样组。"""
+    count = sum(1 for _ in sensor_frames(path))
+    if count != frames:
+        raise ValueError("bag_clock_mismatch")
+    return {topic: count for topic in _topics()}

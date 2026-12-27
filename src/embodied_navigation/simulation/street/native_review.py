@@ -1,0 +1,67 @@
+"""离线读取原生接触、姿态与到达记录。只供评测使用，不能作为导航端口。"""
+
+from pathlib import Path
+
+import numpy as np
+
+from embodied_navigation.common.geometry import quaternion_matrix
+from embodied_navigation.common.runtime_io import load_json
+from .rtx_audit import source_rows
+
+
+def contacts_without_floor(summary):
+    """按非地面场景碰撞体归组，不把每个物理步或每条腿计为一次新事故。"""
+    contacts = {}
+    for pair in summary["pairs"]:
+        scene = [path for path in pair["colliders"] if not path.startswith("/World/Go2/")]
+        for path in scene:
+            if path == "/Root/GroundPlane/CollisionPlane":
+                continue
+            row = contacts.setdefault(path, dict(headers=0, first_s=pair["first_physics_s"],
+                                                 last_s=pair["last_physics_s"], max_impulse=0.0, pairs=0))
+            row["pairs"] += 1
+            row["headers"] += pair["header_count"]
+            row["first_s"] = min(row["first_s"], pair["first_physics_s"])
+            row["last_s"] = max(row["last_s"], pair["last_physics_s"])
+            row["max_impulse"] = max(row["max_impulse"], pair["max_point_impulse_norm"])
+    return contacts
+
+
+def review_native_motion(native: Path):
+    """分别列出传感器估计、仅在离线评分可见的基座运动以及不可混用的业务结果。"""
+    capture = native / "capture"
+    result = load_json(capture / "result.json")
+    backend = load_json(native / "backend_status.json")
+    receipt = list(source_rows(capture / "interactive/receipts.jsonl"))
+    submitted = [x["seq"] for x in receipt if x["event"] == "waypoint_accepted"]
+    reached = [x["seq"] for x in receipt if x["event"] == "waypoint_reached"]
+    failed = {x["seq"]: x.get("reason") for x in receipt if x["event"] == "waypoint_failed"}
+    frames = list(source_rows(capture / "policy_frames.jsonl"))
+    state = np.array([row["native_state64"] for row in frames])
+    command = np.array([row["actual_command"] for row in frames])
+    # 基座速度在本体系。实际平面速度投影到水平面，以免误用竖向落地速度。
+    rot = np.array([quaternion_matrix(*q / np.linalg.norm(q)) for q in state[:, 4:8]])
+    velocity = np.einsum("ijk,ik->ij", rot, state[:, 8:11])
+    speed = np.linalg.norm(velocity[:, :2], axis=1)
+    tilt = np.rad2deg(np.arccos(np.clip(rot[:, 2, 2], -1, 1)))
+    moved = np.linalg.norm(np.diff(state[:, 1:3], axis=0), axis=1)
+    last = None
+    for row in source_rows(capture / "interactive_waypoint_control.jsonl"):
+        if row.get("distinct_measurement") and row.get("aligned_position_xyz_m") is not None:
+            last = dict(position_xyz_m=row["aligned_position_xyz_m"], yaw_rad=row["aligned_yaw_rad"],
+                        source_s=row["odom_stamp_s"], frame=row["frame_id"])
+    pairs = result["contact_pair_summary"]
+    return dict(end_reason=result["end_reason"], transport_receipts="native/capture/interactive/receipts.jsonl",
+                simulation_s=result["last_imu_clock_check"]["physics_s"], wall_loop_s=result["loop_wall_seconds"],
+                accepted=submitted, reached=reached, failed=failed, delivery_proof=None,
+                pose_sources=sorted({row["navigation_pose_source"] for row in frames}),
+                stop_ack=any(x["event"] == "stop_accepted" for x in receipt),
+                backend=dict(adopted=backend["adopted"], loops=backend["loops"], keyframes=backend["keyframes"],
+                             travel_m=backend["stats"]["travel_m"], last_error=backend.get("last_error")),
+                last_estimate=last, physics=dict(
+                    measured_horizontal_peak_mps=float(speed.max()), forward_command_peak_mps=float(abs(command[:, 0]).max()),
+                    base_xy_path_m=float(moved.sum()), max_tilt_deg=float(tilt.max()),
+                    min_base_z_m=float(state[:, 3].min()), max_abs_yaw_rate_rad_s=float(abs(state[:, 13]).max()),
+                    pair_evictions=pairs["pair_evictions"], non_floor_colliders=contacts_without_floor(pairs),
+                    contact_contract_validated=result["contact_contract_validated"],
+                    report_only=result["contact_observation"]["body_contact_report_only"]))

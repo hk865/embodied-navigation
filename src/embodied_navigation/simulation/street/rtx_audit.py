@@ -34,16 +34,16 @@ def compare_stamps(recorded, expected, period_ns):
                 exact=bool(expected) and expected == recorded and gaps == 0)
 
 
-def _records(path):
+def source_rows(path):
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             yield json.loads(line)
 
 
 def _source(capture):
-    imu = [round(item["time"] * 1e9) for item in _records(capture / "imu_stream.jsonl")]
-    camera = [round(item["published_time"] * 1e9) for item in _records(capture / "camera_frames.jsonl")]
-    lidar = list(_records(capture / "rtx_lidar_frames.jsonl"))
+    imu = [round(item["time"] * 1e9) for item in source_rows(capture / "imu_stream.jsonl")]
+    camera = [round(item["published_time"] * 1e9) for item in source_rows(capture / "camera_frames.jsonl")]
+    lidar = list(source_rows(capture / "rtx_lidar_frames.jsonl"))
     stamps = [row["stamp_ns"] for row in lidar]
     return {IMU: imu, CLOCK: imu, RGB: camera, INFO: camera, LIDAR: stamps, SCAN: stamps}, dict(zip(stamps, lidar))
 
