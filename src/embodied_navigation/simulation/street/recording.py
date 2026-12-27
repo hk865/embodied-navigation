@@ -163,6 +163,28 @@ class SensorBag:
         }
 
 
+def exact_groups(messages, topics, stamp_of):
+    """原生包索引为接收墙钟。允许不同话题交错，逐话题递增，且按消息头纳秒严格交集。"""
+    previous = {name: -1 for name in topics}
+    pending = {}
+    for name, msg, _ in messages:
+        stamp = stamp_of(name, msg)
+        if name not in previous or stamp <= previous[name]:
+            raise ValueError("非许可话题、重复或逆序的消息")
+        previous[name] = stamp
+        group = pending.setdefault(stamp, {})
+        group[name] = msg
+        first = min(pending)
+        if any(t > first and topic not in pending[first] for topic, t in previous.items()):
+            raise ValueError(f"同步观测缺帧 {first}")
+        if len(pending) > 32:
+            raise ValueError("观测中断，配对积压超过三秒")
+        if group.keys() == previous.keys():
+            yield stamp, pending.pop(stamp)
+    if pending:
+        raise ValueError("录制结束时有未配齐的观测")
+
+
 def read_whitelist(path: Path, topics):
     """先核对整包话题、类型与序列化格式，再按存储顺序读取。"""
     import rosbag2_py as bag

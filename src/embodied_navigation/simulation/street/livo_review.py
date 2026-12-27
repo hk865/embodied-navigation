@@ -1,0 +1,140 @@
+"""离线核对前端实际配对、视觉更新与同一时戳的三路观测。"""
+
+import json
+import re
+
+import numpy as np
+
+from embodied_navigation.common.runtime_io import load_json, sha256_file
+from .recording import _topic_type, exact_groups, read_whitelist
+from .rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS, SCAN, message_stamp_ns
+
+
+def sync_samples(log):
+    """记录前端实际采纳的图像时刻和每次同步用掉的惯导条数，不比较接收墙钟的先后。"""
+    rows = []
+    pattern = re.compile(r"\[DEMO_SYNC\] camera=(\S+).*?imu_count=(\d+) complete=(\d+)")
+    with log.open(errors="replace") as stream:
+        for line in stream:
+            match = pattern.search(line)
+            if match:
+                stamp, count, complete = match.groups()
+                rows.append((round(float(stamp) * 1e9), int(count), int(complete)))
+    return rows
+
+def pose_status(msg):
+    """后视觉状态为独立文本消息，禁止把单纯发布位姿计为视觉更新。"""
+    state = json.loads(msg.data)
+    if (state["state_stage"] != "post_vio" or state["pose_source"] != "livo_post_vio"
+            or type(state["image_stamp_ns"]) is not int or type(state["visual_update_applied"]) is not bool):
+        raise ValueError("后视觉状态缺失原始图像时刻、阶段或视觉更新标记")
+    return state
+
+
+def _stamp(name, msg):
+    return pose_status(msg)["image_stamp_ns"] if name == POST_STATUS else message_stamp_ns(msg)
+
+
+def _images(bag):
+    """MCAP 中只解码前视图，不向视图侧转发其他传感器。"""
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import Image
+
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"), rosbag2_py.ConverterOptions())
+    try:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=[RGB]))
+        while reader.has_next():
+            _, data, _ = reader.read_next()
+            yield message_stamp_ns(deserialize_message(data, Image)), data
+    finally:
+        reader.close()
+
+
+def paired_observations(images, estimates, sync_ticks, count):
+    """按原采集同步序列验收完整尾段，禁止取交集隐去开头以外的丢帧。"""
+    estimates = iter(estimates)
+    if not 0 < count <= len(sync_ticks):
+        raise ValueError("缺少原生前端的有效输出")
+    rgb_ticks = []
+    for stamp, rgb in images:
+        rgb_ticks.append(stamp)
+        if len(rgb_ticks) <= len(sync_ticks) + 1 - count:
+            continue
+        expected, group = next(estimates, (None, None))
+        if expected != stamp:
+            raise ValueError("前视图、去畸变点与前端位姿无法同戳匹配")
+        yield stamp, rgb, group
+    if rgb_ticks[1:] != sync_ticks or next(estimates, None) is not None:
+        raise ValueError("前端同步与源相机覆盖范围不符")
+
+
+def _make_views(source, folder, ticks, count):
+    import rosbag2_py
+    from nav_msgs.msg import Odometry
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import Image, PointCloud2
+    from std_msgs.msg import String
+
+    names = {LIO_CLOUD: PointCloud2, LIO_ODOMETRY: Odometry, POST_VIO: Odometry, POST_STATUS: String}
+    groups = exact_groups(read_whitelist(folder / "estimates", names), names, _stamp)
+    images = _images(source / "sensors")
+    target = folder / "paired"
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=str(target), storage_id="mcap",
+                                        storage_config_uri=str(folder / "config/recording.yaml")),
+                rosbag2_py.ConverterOptions())
+    applied = 0
+    try:
+        for i, (name, cls) in enumerate(((RGB, Image), (LIO_CLOUD, PointCloud2), (LIO_ODOMETRY, Odometry))):
+            writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=_topic_type(cls),
+                                                         serialization_format="cdr"))
+        for stamp, rgb, group in paired_observations(images, groups, ticks, count):
+            if group[LIO_CLOUD].header.frame_id != "dynanav_lio_map" or not group[LIO_CLOUD].data:
+                raise ValueError("估计云为空或坐标系错误")
+            for name in (LIO_ODOMETRY, POST_VIO):
+                odom = group[name]
+                pos, quat = odom.pose.pose.position, odom.pose.pose.orientation
+                vector = [pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w]
+                if (odom.header.frame_id != "dynanav_lio_map" or odom.child_frame_id != "go2_imu"
+                        or not np.isfinite(vector).all() or abs(np.linalg.norm(vector[3:]) - 1) > 1e-5):
+                    raise ValueError("里程计位姿或坐标系不符")
+            applied += pose_status(group[POST_STATUS])["visual_update_applied"]
+            writer.write(RGB, rgb, stamp)
+            for name in (LIO_CLOUD, LIO_ODOMETRY):
+                writer.write(name, serialize_message(group[name]), stamp)
+    finally:
+        images.close()
+        writer.close()
+    target.rename(folder / "view-input")
+    return applied
+
+
+def review(source, folder, audit):
+    """核对同输入的原生同步与估计日志。调试日志使用有限精度，差值仅作回归诊断。"""
+    online, replay = source / "native/observer", folder / "observer"
+    events = sync_samples(replay / "runner.log")
+    ticks = [t for t, _, _ in events]
+    if (events != sync_samples(online / "runner.log") or len(events) != audit["stamps"][SCAN]["received"]
+            or any(complete != 1 for _, _, complete in events)):
+        raise ValueError("回放与在线的同步时刻、惯导计数或认证扫描不一致")
+    original, current = [d / "fastlivo_debug" for d in (online, replay)]
+    old, new = [np.loadtxt(d / "mat_out.txt", ndmin=2) for d in (original, current)]
+    if (new.shape != old.shape or len(old) % 2 or not np.isfinite(new).all()
+            or not np.array_equal(old[:, 0], new[:, 0]) or not np.array_equal(new[::2, 0], new[1::2, 0])):
+        raise ValueError("在线和回放的双阶段估计日志覆盖不一致")
+    drained = load_json(current / "pipeline_v19_summary.json")
+    if (not drained["normal_completed"] or drained["failure"] or drained["accepted"] != drained["committed"]
+            or drained["rejected_capacity"] or drained["pending"]):
+        raise ValueError("回放前端没有完整排空")
+    count = len(new) // 2
+    applied = _make_views(source, folder, ticks, count)
+    files = {p.relative_to(folder).as_posix(): sha256_file(p) for name in ("estimates", "view-input")
+             for p in (folder / name).glob("*.mcap")}
+    return dict(sync_samples=len(events), sync_and_imu_counts_match=True, imu_count=sum(row[1] for row in events),
+                imu_log_equal=sha256_file(original / "imu.txt") == sha256_file(current / "imu.txt"),
+                log_abs_max_by_column=np.max(np.abs(new - old), axis=0).tolist(), files=files,
+                view_input="view-input/", first_ns=ticks[-count], last_ns=ticks[-1],
+                camera_before_estimates=audit["stamps"][RGB]["received"] - count, paired=count,
+                visual_updates=applied, without_visual_update=count - applied)

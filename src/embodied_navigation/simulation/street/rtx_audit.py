@@ -19,6 +19,11 @@ DEPTH = "/dynanav/depth"
 INFO = "/dynanav/camera_info"
 LIDAR = "/dynanav/lidar_rtx"
 SCAN = LIDAR + "/complete_scan"
+NAMESPACE = "/dynanav/rtx_livo"
+LIO_CLOUD = NAMESPACE + "/cloud_registered_full"
+LIO_ODOMETRY = NAMESPACE + "/aft_mapped_to_init"
+POST_VIO = NAMESPACE + "/post_vio_odometry"
+POST_STATUS = POST_VIO + "_status"
 
 
 def compare_stamps(recorded, expected, period_ns):

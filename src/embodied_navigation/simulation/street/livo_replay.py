@@ -14,15 +14,11 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
 from .native import _available, recorder_environment
-from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR
+from .livo_review import review
+from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS
 
-NAMESPACE = "/dynanav/rtx_livo"
-CLOUD = NAMESPACE + "/cloud_registered_full"
-ODOM = NAMESPACE + "/aft_mapped_to_init"
-POSE = NAMESPACE + "/post_vio_odometry"
-STATUS = POSE + "_status"
 INPUTS = [CLOCK, IMU, RGB, SCAN]
-OUTPUTS = [CLOUD, ODOM, POSE, STATUS]
+OUTPUTS = [LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS]
 
 
 @contextmanager
@@ -102,6 +98,9 @@ def _freeze_input(source, config):
     sensors = old["camera_calibration"]["selected_fields"]
     calibration = {k: sensors[k] for k in ("camera_optical_R_from_IMU", "camera_optical_translation_from_IMU",
                                           "camera_intrinsics", "camera_translation_in_base", "imu_translation_in_base")}
+    installed = load_json(native / "capture/result.json")["sensor_installation"]
+    if any(installed[k] != v for k, v in calibration.items()):
+        raise ValueError("在线前端使用的标定与实际安装有差异")
     atomic_write_json(config / "camera.json", dict(sensor_installation=calibration), allow_nan=False)
     (config / "handoff.yaml").write_text(
         "/**:\n  ros__parameters:\n    common:\n      same_pair_vio_handoff: true\n      complete_scan_watermark: true\n")
@@ -137,7 +136,8 @@ def replay(source: Path, domain: int, prefix: Path):
     try:
         meta["original"] = _freeze_input(source, folder / "config")
         _play(source, folder, domain, prefix.resolve(), meta)
-        meta["status"] = "played"
+        meta["comparison"] = review(source, folder, audit)
+        meta["status"] = "replayed"
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise

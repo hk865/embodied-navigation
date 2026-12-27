@@ -10,34 +10,13 @@ from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
 from embodied_navigation.project import data_root
 from embodied_navigation.simulation.street.launch import check_volume, freeze
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
-from embodied_navigation.simulation.street.recording import read_whitelist, sensor_frames
-from embodied_navigation.simulation.street.rtx_audit import RGB
-
-
-LIO_CLOUD = "/dynanav/rtx_livo/cloud_registered_full"
-LIO_ODOMETRY = "/dynanav/rtx_livo/aft_mapped_to_init"
+from embodied_navigation.simulation.street.recording import exact_groups, read_whitelist, sensor_frames
+from embodied_navigation.simulation.street.rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY
 
 
 def exact_lio_frames(messages):
-    """原生包索引为接收墙钟。允许不同话题交错，逐话题递增，且按消息头纳秒严格交集。"""
-    previous = {name: -1 for name in (RGB, LIO_CLOUD, LIO_ODOMETRY)}
-    pending = {}
-    for name, msg, _ in messages:
-        stamp = message_stamp_ns(msg)
-        if name not in previous or stamp <= previous[name]:
-            raise ValueError("非许可话题、重复或逆序的消息")
-        previous[name] = stamp
-        group = pending.setdefault(stamp, {})
-        group[name] = msg
-        first = min(pending)
-        if any(t > first and topic not in pending[first] for topic, t in previous.items()):
-            raise ValueError(f"三路观测缺帧 {first}")
-        if len(pending) > 32:
-            raise ValueError("相机或里程计中断，配对积压超过三秒")
-        if group.keys() == previous.keys():
-            yield stamp, pending.pop(stamp)
-    if pending:
-        raise ValueError("录制结束时有未配齐的观测")
+    """只用原图、同阶段云与位姿的精确交集，拒绝录包边界缺帧。"""
+    return exact_groups(messages, (RGB, LIO_CLOUD, LIO_ODOMETRY), lambda _, msg: message_stamp_ns(msg))
 
 
 def native_frames(bag):
