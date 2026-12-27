@@ -90,7 +90,47 @@ def select_stage(root, urbanverse):
     return "urbanverse", scene
 
 
-def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path, urbanverse=None):
+def add_cast(root, folder, street, take):
+    """只挂接已验收的动作层，不把真值表或回放相机载入机器人舞台。"""
+    take = take.resolve()
+    runs = root / "runs/street-game-simulation"
+    take.relative_to(runs)
+    meta = load_json(take / "manifest.json")
+    cast = take / "private/cast.usdc"
+    summary = load_json(take / "private/summary.json")
+    if (meta["status"] != "rendered" or meta["kit_exit"] != 0 or meta["fps"] != 30
+            or meta["scene"] != str(street.relative_to(root)) or meta["scene_sha256"] != sha256_file(street)
+            or summary["cast_sha256"] != sha256_file(cast)
+            or sha256_file(take / "private/fascia.png") != summary["sign"]["sha256"]):
+        raise ValueError("动作、纹理或出生街区与先前验收的不符")
+    # 先让原生惯导与定位初始化。仅平移采样时间，不伸缩片段或循环重置人物。
+    delay_s = 10
+    names = [os.path.relpath(path, folder) for path in (cast, street)]
+    if any(set("@\r\n").intersection(name) for name in names):
+        raise ValueError("无法编码舞台层路径")
+    scene = folder / "actors.usda"
+    end = delay_s * meta["fps"] + meta["rendered"] - 1
+    scene.write_text(f"""#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = {end}
+    framesPerSecond = 30
+    metersPerUnit = 1
+    subLayers = [
+        @{names[0]}@ (offset = {delay_s * 30}),
+        @{names[1]}@
+    ]
+    timeCodesPerSecond = 30
+    upAxis = "Z"
+)
+""", encoding="utf-8")
+    return scene, dict(take=str(take.relative_to(root)), episode=meta["episode"],
+                       requested_offset_s=delay_s, cast_sha256=summary["cast_sha256"],
+                       motion_verified=None, street=str(street.relative_to(root)))
+
+
+def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
+            urbanverse=None, storefront=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -113,6 +153,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
               "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
     meta = freeze(folder)
+    if storefront:
+        scene, meta["actors"] = add_cast(root, folder, scene, storefront)
+        launch_env["SIMULATION_SCENE"] = str(scene)
     manifest = folder / "manifest.json"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
                 stage=kind, profile=profile,
@@ -124,7 +167,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
-        if urbanverse and sha256_file(folder / profile) != sha256_file(scene.parent / profile):
+        if urbanverse and sha256_file(folder / profile) != sha256_file(urbanverse / profile):
             raise ValueError("街区出生位或场景配置已变更，请重新检查支撑")
         _run_pair(folder, launch, launch_env, record_env)
         private = folder / "private"
