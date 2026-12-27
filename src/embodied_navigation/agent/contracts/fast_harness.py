@@ -31,7 +31,7 @@ DIRECTION_ACTIONS: tuple[str, ...] = (
 )
 
 VALID_S1_SIGNALS: tuple[str, ...] = ("NONE", "SUBGOAL_DONE", "NEED_INSPECT", "ANOMALY")
-VALID_MISSION_MODES: tuple[str, ...] = ("NAVIGATE", "SCAN_ROOM", "APPROACH", "AVOID_ONLY", "FOLLOW")
+VALID_MISSION_MODES: tuple[str, ...] = ("NAVIGATE", "SCAN_ROOM", "APPROACH", "AVOID_ONLY", "FOLLOW", "PATROL_WATCH")
 
 DIRECTION_ANGLES_DEG: dict[str, float] = {
     "FWD": 0.0,
@@ -83,6 +83,10 @@ class S1IntentContext:
         mode = str(self.mission_mode or "NAVIGATE").strip().upper()
         if not mode:
             mode = "NAVIGATE"
+        if mode not in VALID_MISSION_MODES:
+            raise ValueError(
+                f"mission_mode 必须属于 {VALID_MISSION_MODES}，实际为 {self.mission_mode!r}"
+            )
         object.__setattr__(self, "mission_mode", mode)
         object.__setattr__(self, "intent_brief", str(self.intent_brief or "").strip()[:240])
         if self.goal_rel_m is not None:

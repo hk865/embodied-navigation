@@ -28,6 +28,7 @@ from embodied_navigation.common.llm_config import LlmClientConfig
 _INVALID_REASONS = (
     "empty_response",
     "malformed_json",
+    "mixed_protocol",
     "unknown_playbook:",
     "invalid_escalate_type",
     "invalid_pace:",
@@ -177,9 +178,9 @@ class KeepAliveHttpsSlot:
                             if content:
                                 parts.append(str(content))
                     if aborted or not saw_done:
-                        # 仅当完整收到 [DONE] 且未被取消时才复用长连接，否则立即重置防污染
+                        # 仅当完整收到 [DONE] 且未被取消时才复用长连接，否则立即重置并丢弃半包
                         self._reset_unlocked()
-                        return "" if aborted else "".join(parts)
+                        return ""
                     try:
                         resp.read()
                     except Exception:
@@ -305,15 +306,15 @@ class HedgedFastDispatcher:
         self._last_executed_obs_seq = 0
         self.total_dropped_stale = 0
 
-        # 非阻塞异步派发状态：仅保留单个受控后台工作线程串行推进最新 epoch
-        self._async_lock = threading.Lock()
+        # 非阻塞异步派发状态：与主状态锁统一协调，实现同代际合并与跨代际原子取消
         self._async_wakeup = threading.Event()
         self._async_stop = False
         self._async_worker_thread: threading.Thread | None = None
         self._next_async_epoch_id = 0
+        self._active_action_epoch: int | None = None
         self._active_cancel_event: threading.Event | None = None
         self._active_wake_event: threading.Event | None = None
-        self._pending_async_job: tuple[int, dict[str, Any], threading.Event, threading.Event] | None = None
+        self._pending_async_spec: tuple[int, dict[str, Any]] | None = None
         self._latest_async_outcome: HedgedDispatchOutcome | None = None
 
     @property
@@ -338,9 +339,11 @@ class HedgedFastDispatcher:
 
     def close(self) -> None:
         """释放底层连接池与受控异步工作线程资源。"""
-        with self._async_lock:
+        with self._state_lock:
             self._async_stop = True
-            self._pending_async_job = None
+            self._pending_async_spec = None
+            self._latest_async_outcome = None
+            self._active_action_epoch = None
             if self._active_cancel_event is not None:
                 self._active_cancel_event.set()
             if self._active_wake_event is not None:
@@ -372,7 +375,7 @@ class HedgedFastDispatcher:
         state_epoch: int = 0,
         base_frame_seq: int | None = None,
         capture_time_s: float | None = None,
-        reject_equal_seq: bool = False,
+        reject_equal_seq: bool = True,
         _external_cancel: threading.Event | None = None,
         _wake_event: threading.Event | None = None,
     ) -> HedgedDispatchOutcome:
@@ -398,6 +401,7 @@ class HedgedFastDispatcher:
 
         max_hedges = self.config.max_hedges
         stagger_s = self.config.stagger_ms / 1000.0
+        deadline = epoch_t0 + self.config.timeout_s + (max_hedges - 1) * stagger_s + 0.5
 
         winner_data: dict[str, Any] = {
             "verdict": None,
@@ -427,24 +431,19 @@ class HedgedFastDispatcher:
                                 }
                             )
                             diag_appended = True
-                            completed_count += 1
-                            if completed_count >= max_hedges:
-                                all_done.set()
                         return
 
                 if winner_found.is_set():
                     with state_lock:
                         diagnostics.append({"slot": slot_idx, "status": "skipped_after_win"})
                         diag_appended = True
-                        completed_count += 1
-                        if completed_count >= max_hedges:
-                            all_done.set()
                     return
 
                 if frame_supplier is not None:
                     messages, raw_obs_seq, raw_cap_s = frame_supplier(slot_idx)
                     obs_frame_seq = int(raw_obs_seq)
                     obs_capture_time_s = float(raw_cap_s)
+                    eff_state_epoch = obs_frame_seq
                     with state_lock:
                         if obs_frame_seq > self._next_obs_seq:
                             self._next_obs_seq = obs_frame_seq
@@ -452,6 +451,7 @@ class HedgedFastDispatcher:
                     assert build_messages_fn is not None
                     obs_frame_seq = shared_obs_seq
                     obs_capture_time_s = shared_capture_s
+                    eff_state_epoch = int(state_epoch)
                     messages = build_messages_fn(slot_idx, obs_frame_seq)
 
                 req_t0 = time.perf_counter()
@@ -484,7 +484,7 @@ class HedgedFastDispatcher:
                     playbooks=self.playbooks,
                     latency_ms=req_ms,
                     action_epoch=action_epoch,
-                    state_epoch=state_epoch,
+                    state_epoch=eff_state_epoch,
                     frame_seq=obs_frame_seq,
                     capture_time_s=obs_capture_time_s,
                 )
@@ -492,8 +492,11 @@ class HedgedFastDispatcher:
                     diag["status"] = f"invalid:{verdict.reason_code}"
                     return
 
-                # 单锁原子临界区：闭环检查 + 过期水位判定 + 采纳更新 + 写入诊断后才唤醒胜出事件
+                # 单锁原子临界区：硬超时检查 + 闭环/取消检查 + 过期水位判定 + 采纳更新
                 with state_lock:
+                    if time.perf_counter() > deadline:
+                        diag["status"] = "expired_deadline"
+                        return
                     if (
                         epoch_closed
                         or winner_found.is_set()
@@ -540,8 +543,11 @@ class HedgedFastDispatcher:
             th.start()
 
         # 一旦胜出或被取消立即返回；若全部未胜出则最多等到超时完成
-        deadline = epoch_t0 + self.config.timeout_s + (max_hedges - 1) * stagger_s + 0.5
-        while not winner_found.is_set() and not all_done.is_set():
+        while (
+            not winner_found.is_set()
+            and not all_done.is_set()
+            and not (_external_cancel is not None and _external_cancel.is_set())
+        ):
             rem = deadline - time.perf_counter()
             if rem <= 0.0:
                 break
@@ -568,29 +574,39 @@ class HedgedFastDispatcher:
     def _async_worker_loop(self) -> None:
         """受控单后台线程主循环：串行执行最新挂起 epoch，确保同时至多 1 个活跃 epoch。"""
         while True:
-            with self._async_lock:
+            with self._state_lock:
                 if self._async_stop:
                     return
-                job = self._pending_async_job
-                self._pending_async_job = None
-                if job is None:
+                spec = self._pending_async_spec
+                self._pending_async_spec = None
+                if spec is None:
+                    self._active_cancel_event = None
+                    self._active_wake_event = None
                     self._async_wakeup.clear()
-            if job is None:
+                else:
+                    _epoch_id, kwargs = spec
+                    cancel_ev = threading.Event()
+                    wake_ev = threading.Event()
+                    self._active_cancel_event = cancel_ev
+                    self._active_wake_event = wake_ev
+            if spec is None:
                 self._async_wakeup.wait(timeout=0.2)
                 continue
 
-            _epoch_id, kwargs, cancel_ev, wake_ev = job
-            if cancel_ev.is_set():
-                continue
             outcome = self.dispatch_epoch(
                 _external_cancel=cancel_ev,
                 _wake_event=wake_ev,
                 **kwargs,
             )
-            if cancel_ev.is_set():
-                continue
-            with self._async_lock:
-                if not cancel_ev.is_set() and not self._async_stop:
+            with self._state_lock:
+                if self._active_cancel_event is cancel_ev:
+                    self._active_cancel_event = None
+                    self._active_wake_event = None
+                if (
+                    not cancel_ev.is_set()
+                    and not self._async_stop
+                    and outcome.verdict is not None
+                ):
                     self._latest_async_outcome = outcome
 
     def submit_epoch_async(
@@ -602,34 +618,35 @@ class HedgedFastDispatcher:
         state_epoch: int = 0,
         base_frame_seq: int | None = None,
         capture_time_s: float | None = None,
-        reject_equal_seq: bool = False,
+        reject_equal_seq: bool = True,
     ) -> int:
-        """非阻塞提交一轮对冲派发并立即返回 `epoch_id`；自动取消前一在途 epoch。"""
+        """非阻塞提交一轮对冲派发并立即返回 `epoch_id`；同代际合并挂起，跨代际取消在途请求。"""
         if frame_supplier is None and build_messages_fn is None:
             raise ValueError("必须提供 frame_supplier 或 build_messages_fn")
 
+        norm_action_epoch = int(action_epoch)
         job_kwargs: dict[str, Any] = {
             "build_messages_fn": build_messages_fn,
             "frame_supplier": frame_supplier,
-            "action_epoch": action_epoch,
+            "action_epoch": norm_action_epoch,
             "state_epoch": state_epoch,
             "base_frame_seq": base_frame_seq,
             "capture_time_s": capture_time_s,
             "reject_equal_seq": reject_equal_seq,
         }
-        with self._async_lock:
+        with self._state_lock:
             self._async_stop = False
-            if self._active_cancel_event is not None:
-                self._active_cancel_event.set()
-            if self._active_wake_event is not None:
-                self._active_wake_event.set()
-            cancel_ev = threading.Event()
-            wake_ev = threading.Event()
-            self._active_cancel_event = cancel_ev
-            self._active_wake_event = wake_ev
+            if self._active_action_epoch != norm_action_epoch:
+                # 仅在 action_epoch 切换时取消在途请求并清空旧代际未消费结果，避免高频提交饿死
+                if self._active_cancel_event is not None:
+                    self._active_cancel_event.set()
+                if self._active_wake_event is not None:
+                    self._active_wake_event.set()
+                self._latest_async_outcome = None
+                self._active_action_epoch = norm_action_epoch
             self._next_async_epoch_id += 1
             epoch_id = self._next_async_epoch_id
-            self._pending_async_job = (epoch_id, job_kwargs, cancel_ev, wake_ev)
+            self._pending_async_spec = (epoch_id, job_kwargs)
             if self._async_worker_thread is None or not self._async_worker_thread.is_alive():
                 self._async_worker_thread = threading.Thread(
                     target=self._async_worker_loop,
@@ -642,7 +659,7 @@ class HedgedFastDispatcher:
 
     def poll_latest_outcome(self) -> HedgedDispatchOutcome | None:
         """原子弹出并返回最近一次已完成的异步对冲结果；若无就绪结果则返回 None。"""
-        with self._async_lock:
+        with self._state_lock:
             outcome = self._latest_async_outcome
             self._latest_async_outcome = None
             return outcome

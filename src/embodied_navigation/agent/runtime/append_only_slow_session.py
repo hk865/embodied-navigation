@@ -28,9 +28,9 @@ class AppendOnlySlowBrainSession:
         self._lock = threading.Lock()
         self.system_prompt = str(system_prompt or "")
         self.compaction_threshold_tokens = max(1024, int(compaction_threshold_tokens))
-        self.messages: list[dict[str, Any]] = []
+        self._messages: list[dict[str, Any]] = []
         if self.system_prompt:
-            self.messages.append({"role": "system", "content": self.system_prompt})
+            self._messages.append({"role": "system", "content": self.system_prompt})
         self.last_prompt_tokens: int = 0
         self.last_cache_hit_tokens: int = 0
         self.turn_count: int = 0
@@ -38,6 +38,12 @@ class AppendOnlySlowBrainSession:
         self._intent_context: S1IntentContext = (
             initial_intent if initial_intent is not None else S1IntentContext()
         )
+
+    @property
+    def messages(self) -> list[dict[str, Any]]:
+        """返回已提交消息历史的只读深拷贝快照，防止外部就地篡改破坏 KV-Cache 前缀。"""
+        with self._lock:
+            return copy.deepcopy(self._messages)
 
     def append_user_turn(
         self,
@@ -53,7 +59,7 @@ class AppendOnlySlowBrainSession:
             content = clean_text
         msg: dict[str, Any] = {"role": "user", "content": content}
         with self._lock:
-            self.messages.append(msg)
+            self._messages.append(msg)
             self.turn_count += 1
             return copy.deepcopy(msg)
 
@@ -64,9 +70,9 @@ class AppendOnlySlowBrainSession:
     ) -> None:
         """按 OpenAI Function-Calling 顺序追加 assistant 与 tool 回执消息。"""
         with self._lock:
-            self.messages.append(copy.deepcopy(dict(assistant_msg)))
+            self._messages.append(copy.deepcopy(dict(assistant_msg)))
             for tr in tool_results:
-                self.messages.append(copy.deepcopy(dict(tr)))
+                self._messages.append(copy.deepcopy(dict(tr)))
 
     def record_usage(
         self,
@@ -104,7 +110,7 @@ class AppendOnlySlowBrainSession:
                     "content": '{"ack":"checkpoint_loaded"}',
                 }
             )
-            self.messages = rebuilt
+            self._messages = rebuilt
             self.compaction_count += 1
             self.last_prompt_tokens = 0
             self.last_cache_hit_tokens = 0
@@ -113,7 +119,7 @@ class AppendOnlySlowBrainSession:
     def export_forkable_prefix_messages(self) -> list[dict[str, Any]]:
         """导出当前已提交前缀的深拷贝快照列表，供 S1 对冲请求只读 Fork。"""
         with self._lock:
-            return copy.deepcopy(self.messages)
+            return copy.deepcopy(self._messages)
 
     def update_intent_context(
         self,
@@ -197,7 +203,7 @@ class AppendOnlySlowBrainSession:
                 else 0.0
             )
             return {
-                "message_count": len(self.messages),
+                "message_count": len(self._messages),
                 "turn_count": self.turn_count,
                 "compaction_count": self.compaction_count,
                 "last_prompt_tokens": self.last_prompt_tokens,

@@ -128,6 +128,7 @@ class Phase5LiveRunnerTests(unittest.TestCase):
             def __init__(self) -> None:
                 self._fired = False
                 self._polls = 0
+                self.runner_ref: Phase5EmbodiedLiveRunner | None = None
 
             def submit(self, *_args, **_kw) -> bool:
                 return True
@@ -136,11 +137,16 @@ class Phase5LiveRunnerTests(unittest.TestCase):
                 self._polls += 1
                 if not self._fired and self._polls >= 2:
                     self._fired = True
+                    cur_epoch = (
+                        self.runner_ref._action_epoch
+                        if self.runner_ref is not None
+                        else 1
+                    )
                     return FastSelectorVerdict(
                         playbook_id="YIELD_LEFT",
                         risk=2,
                         reason_code="ped_ahead",
-                        action_epoch=1,
+                        action_epoch=cur_epoch,
                         frame_seq=3,
                         latency_ms=42.0,
                     )
@@ -216,7 +222,9 @@ class Phase5LiveRunnerTests(unittest.TestCase):
                     enable_fast_preemption=True,
                     preemption_cooldown_s=0.0,
                 )
-                runner._fast_runner = _PreemptStubRunner()  # type: ignore[assignment]
+                stub = _PreemptStubRunner()
+                stub.runner_ref = runner
+                runner._fast_runner = stub  # type: ignore[assignment]
                 report = runner.run(max_steps=2)
             finally:
                 stop_evt.set()

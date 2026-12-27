@@ -41,6 +41,7 @@ VALID_GHOST_KINDS: tuple[str, ...] = (
 )
 
 VALID_SEVERITIES: tuple[str, ...] = ("info", "warning", "critical")
+_SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "critical": 2}
 
 
 def _parse_xyz3(raw: Any) -> tuple[float, float, float] | None:
@@ -259,17 +260,45 @@ class FourDCurationLedger:
                 raw_sup = self._recent_lidar_support_fn(parsed_xyz, rad)
                 if isinstance(raw_sup, Mapping):
                     support_info = dict(raw_sup)
-                    checked = support_info.get("checked") is True
-                    close_hits = int(support_info.get("recent_close_hits", 0) or 0)
-                    strong_static = bool(support_info.get("is_strong_static_support", False))
-                    if not checked:
+                    grid_stale = bool(support_info.get("grid_stale", False))
+                    has_checked = isinstance(support_info.get("checked"), bool)
+                    close_hits_val = support_info.get("recent_close_hits")
+                    has_close_hits = (
+                        "recent_close_hits" in support_info
+                        and type(close_hits_val) is int
+                        and close_hits_val >= 0
+                    )
+                    strong_val = support_info.get("is_strong_static_support")
+                    has_strong = (
+                        "is_strong_static_support" in support_info
+                        and isinstance(strong_val, bool)
+                    )
+                    free_val = support_info.get("observed_free_cells")
+                    has_free_int = (
+                        "observed_free_cells" in support_info
+                        and type(free_val) is int
+                        and free_val >= 0
+                    )
+                    if grid_stale:
                         allowed = False
-                        status = "rejected_by_lidar_gate"
-                        gate_reason = "lidar_support_not_checked"
-                    elif close_hits != 0 or strong_static:
+                        status = "rejected_incomplete_support_check"
+                        gate_reason = "stale_lidar_support"
+                    elif not (has_checked and has_close_hits and has_strong and has_free_int):
+                        allowed = False
+                        status = "rejected_incomplete_support_check"
+                        gate_reason = "incomplete_support_check"
+                    elif support_info["checked"] is not True:
+                        allowed = False
+                        status = "rejected_incomplete_support_check"
+                        gate_reason = "incomplete_support_check"
+                    elif close_hits_val > 0 or strong_val:
                         allowed = False
                         status = "rejected_by_lidar_gate"
                         gate_reason = "blocked_by_recent_lidar_support"
+                    elif free_val <= 0:
+                        allowed = False
+                        status = "rejected_incomplete_support_check"
+                        gate_reason = "incomplete_support_check"
                     else:
                         allowed = True
                         status = "approved_soft_retire"
@@ -358,17 +387,21 @@ class FourDCurationLedger:
         clean_kf = _clean_opt_str(kf_id)
         clean_ev_ref = _clean_opt_str(evidence_ref)
 
-        dedup_hit = False
         with self._lock:
             matched_prev: dict[str, Any] | None = None
             if dedup_win >= 0.0:
                 room_key = (clean_room or "").lower()
+                floor_key = (clean_floor or "").lower()
                 for prev in reversed(self.events):
                     if prev["event_type"] != ev_type:
                         continue
                     if (prev.get("room_id") or "").lower() != room_key:
                         continue
+                    if (prev.get("floor_id") or "").lower() != floor_key:
+                        continue
                     if prev.get("track_id") != clean_track:
+                        continue
+                    if prev.get("time_source") != time_source:
                         continue
                     # 无 track_id 时要求摘要也一致，避免同一房间不同事件被误折叠
                     if clean_track is None and prev.get("summary") != ev_sum:
@@ -379,43 +412,53 @@ class FourDCurationLedger:
 
             if matched_prev is not None:
                 matched_prev["repeat_count"] = int(matched_prev.get("repeat_count", 1)) + 1
-                matched_prev["last_seen_s"] = eff_ts
+                prev_last = float(matched_prev.get("last_seen_s", matched_prev["stamp_s"]))
+                matched_prev["last_seen_s"] = max(prev_last, eff_ts)
+                # 去重命中时按 info < warning < critical 单调提升严重度
+                prev_sev = str(matched_prev.get("severity") or "info").strip().lower()
+                if _SEVERITY_RANK.get(sev, 0) > _SEVERITY_RANK.get(prev_sev, 0):
+                    matched_prev["severity"] = sev
                 if matched_prev.get("kf_id") is None and clean_kf is not None:
                     matched_prev["kf_id"] = clean_kf
                 if matched_prev.get("evidence_ref") is None and clean_ev_ref is not None:
                     matched_prev["evidence_ref"] = clean_ev_ref
-                target_rec = matched_prev
-                dedup_hit = True
-            else:
-                target_rec = {
-                    "event_id": self._next_id("ev"),
-                    "event_type": ev_type,
-                    "summary": ev_sum,
-                    "xyz_m": list(parsed_xyz) if parsed_xyz is not None else None,
-                    "floor_id": clean_floor,
-                    "room_id": clean_room,
-                    "track_id": clean_track,
-                    "kf_id": clean_kf,
-                    "evidence_ref": clean_ev_ref,
-                    "severity": sev,
-                    "sim_time_s": clean_sim_time,
-                    "time_source": time_source,
-                    "stamp_s": eff_ts,
-                    "last_seen_s": eff_ts,
-                    "repeat_count": 1,
-                }
-                self.events.append(target_rec)
+                out = dict(matched_prev)
+                out["deduplicated"] = True
+                out["sink_ok"] = True
+                out["sink_error"] = None
+                out["sink_skipped_dedup"] = True
+                return out
+
+            target_rec = {
+                "event_id": self._next_id("ev"),
+                "event_type": ev_type,
+                "summary": ev_sum,
+                "xyz_m": list(parsed_xyz) if parsed_xyz is not None else None,
+                "floor_id": clean_floor,
+                "room_id": clean_room,
+                "track_id": clean_track,
+                "kf_id": clean_kf,
+                "evidence_ref": clean_ev_ref,
+                "severity": sev,
+                "sim_time_s": clean_sim_time,
+                "time_source": time_source,
+                "stamp_s": eff_ts,
+                "last_seen_s": eff_ts,
+                "repeat_count": 1,
+            }
+            self.events.append(target_rec)
             sink_payload = dict(target_rec)
-            sink_payload["deduplicated"] = dedup_hit
+            sink_payload["deduplicated"] = False
 
         sink_ok, sink_error = self._emit_sink("event", sink_payload)
         with self._lock:
             target_rec["sink_ok"] = sink_ok
             target_rec["sink_error"] = sink_error
             out = dict(target_rec)
-        out["deduplicated"] = dedup_hit
+        out["deduplicated"] = False
         out["sink_ok"] = sink_ok
         out["sink_error"] = sink_error
+        out["sink_skipped_dedup"] = False
         return out
 
     def query_events(
@@ -439,8 +482,13 @@ class FourDCurationLedger:
         def _match_time(rec: Mapping[str, Any], *, require_stamp: bool = True) -> bool:
             if t_min is None:
                 return True
-            ts = rec.get("last_seen_s", rec.get("stamp_s", rec.get("timestamp_s")))
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            ts: Any = None
+            for key in ("last_seen_s", "stamp_s", "timestamp_s"):
+                val = rec.get(key)
+                if val is not None:
+                    ts = val
+                    break
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(float(ts)):
                 return float(ts) >= t_min
             return not require_stamp
 
@@ -511,7 +559,7 @@ class FourDCurationLedger:
                                 continue
                             if et and str(item.get("event_type") or item.get("state") or "").strip().lower() != et:
                                 continue
-                            if not _match_time(item, require_stamp=False):
+                            if not _match_time(item, require_stamp=True):
                                 continue
                             if not _match_scope(item):
                                 continue
@@ -681,6 +729,7 @@ def handle_log_4d_event(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
             "deduplicated": rec["deduplicated"],
             "sink_ok": rec["sink_ok"],
             "sink_error": rec["sink_error"],
+            "sink_skipped_dedup": rec["sink_skipped_dedup"],
         },
     )
 

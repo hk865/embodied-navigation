@@ -232,6 +232,16 @@ def build_request(
             raise ValueError("reverse must be boolean")
         if reverse:
             payload["reverse"] = True
+        if "pace" in extra and extra["pace"] is not None:
+            pace_val = str(extra["pace"]).strip().lower()
+            if pace_val not in ("cautious", "normal", "urgent"):
+                raise ValueError("pace must be cautious, normal, or urgent")
+            payload["pace"] = pace_val
+        if "speed_limit_mps" in extra and extra["speed_limit_mps"] is not None:
+            speed_limit = _number(extra["speed_limit_mps"], "speed_limit_mps")
+            if not 0.0 < speed_limit <= 1.0:
+                raise ValueError("speed_limit_mps must be within (0, 1.0] m/s")
+            payload["speed_limit_mps"] = speed_limit
         payload["goal_xyz_m"] = xyz
         payload["pose_source"] = pose_source
         payload["map_frame_note"] = "live estimator map frame; operator-selected"

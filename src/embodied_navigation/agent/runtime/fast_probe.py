@@ -254,7 +254,7 @@ class LocalFastProbe:
         else:
             stuck_duration_s = max(0.0, (cur_ns - self._stuck_anchor_ns) * 1e-9)
 
-        # 动态 Track 与 8 方向净空/动作可行性扫描（绝不把 None/unknown 视作无穷大安全逃逸）
+        # 动态 Track 与 8 方向径向净空/动作可行性扫描（eff_clearance 仅保留纯径向净空，不混入方向投影障碍距）
         eff_clearance = _finite_opt(min_clearance_m)
         best_escape_dir: str | None = None
         if action_feasibility is not None:
@@ -263,9 +263,6 @@ class LocalFastProbe:
                 entry = action_feasibility.get(sec_name)
                 if not isinstance(entry, Mapping):
                     continue
-                occ_dist = _finite_opt(entry.get("static_occ_dist_m"))
-                if occ_dist is not None and (eff_clearance is None or occ_dist < eff_clearance):
-                    eff_clearance = occ_dist
                 status = str(entry.get("status", "unknown"))
                 safe_step = _finite_opt(entry.get("safe_step_m"))
                 if status == "observed_free" and safe_step is not None and safe_step >= 0.45:

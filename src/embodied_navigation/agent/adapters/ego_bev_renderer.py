@@ -477,58 +477,87 @@ def _compute_overlay_corridor_ttc(
     ux: float,
     uy: float,
     *,
-    corridor_half_w: float,
     robot_radius_m: float,
+    wall_guard_m: float = 0.15,
 ) -> float | None:
-    """计算给定方向膨胀走廊内未来 1.5s 线性预测的最小动态碰撞时间（TTC）。"""
+    """求解动作坐标系下 2.5s 时域内 2D 相对运动圆-圆二次型的最小动态碰撞时间（TTC）。"""
     if not ov_body:
         return None
-    v_nom = float(PACE_PROFILES["normal"]["speed_mps"])
-    horizon_s = 1.5
+    v_ego = max(float(p["speed_mps"]) for p in PACE_PROFILES.values())
+    horizon_s = 2.5
     min_ttc: float | None = None
     for ox_b, oy_b, vx_b, vy_b, ov_rad in ov_body:
-        a0 = ox_b * ux + oy_b * uy
-        c0 = -ox_b * uy + oy_b * ux
-        va = vx_b * ux + vy_b * uy
-        vc = -vx_b * uy + vy_b * ux
-        eff_half_w = corridor_half_w + ov_rad
+        along = ox_b * ux + oy_b * uy
+        cross = -ox_b * uy + oy_b * ux
+        v_along = vx_b * ux + vy_b * uy
+        v_cross = -vx_b * uy + vy_b * ux
+        rad_sum = float(robot_radius_m) + float(ov_rad) + float(wall_guard_m)
 
-        # 求解 t in [0, 1.5] 内满足 |c0 + vc * t| <= eff_half_w 的时间区间
-        if abs(vc) < 1e-6:
-            if abs(c0) > eff_half_w:
-                continue
-            t_lo, t_hi = 0.0, horizon_s
-        else:
-            t1 = (-eff_half_w - c0) / vc
-            t2 = (eff_half_w - c0) / vc
-            t_lo = max(0.0, min(t1, t2))
-            t_hi = min(horizon_s, max(t1, t2))
-            if t_lo > t_hi:
-                continue
+        # 以最坏情况自车速度求解 ||p_rel + v_rel * t||^2 <= rad_sum^2
+        v_rel_x = v_along - v_ego
+        v_rel_y = v_cross
+        a = v_rel_x * v_rel_x + v_rel_y * v_rel_y
+        b = 2.0 * (along * v_rel_x + cross * v_rel_y)
+        c = along * along + cross * cross - rad_sum * rad_sum
 
-        # 确认该时间窗内是否存在沿目标方向前方的部分（along > 0）
-        a_lo = a0 + va * t_lo
-        a_hi = a0 + va * t_hi
-        if a_lo <= 0.0 and a_hi <= 0.0:
-            continue
-        if a_lo <= 0.0 < a_hi and va > 1e-6:
-            t_lo = max(t_lo, -a0 / va)
-            if t_lo > t_hi:
-                continue
-
-        # 计算沿该方向推进时的相对闭合时间
-        eff_dist_0 = max(0.0, a0 - robot_radius_m - ov_rad)
-        if a0 > 0.0 and abs(c0) <= eff_half_w and eff_dist_0 <= 0.0:
+        ttc: float | None = None
+        if c <= 0.0:
             ttc = 0.0
-        else:
-            v_close = v_nom - va
-            if v_close <= 0.05:
-                continue
-            ttc_raw = eff_dist_0 / v_close
-            ttc = max(t_lo, ttc_raw)
-        if min_ttc is None or ttc < min_ttc:
+        elif a > 1e-9:
+            disc = b * b - 4.0 * a * c
+            if disc >= 0.0:
+                sqrt_d = math.sqrt(disc)
+                t_enter = (-b - sqrt_d) / (2.0 * a)
+                t_exit = (-b + sqrt_d) / (2.0 * a)
+                if t_exit >= 0.0 and t_enter <= horizon_s:
+                    ttc = max(0.0, t_enter)
+
+        if ttc is not None and (min_ttc is None or ttc < min_ttc):
             min_ttc = ttc
     return min_ttc
+
+
+def _mark_corridor_coverage(
+    along_arr: np.ndarray,
+    cross_arr: np.ndarray,
+    *,
+    n_bins: int,
+    n_lanes: int,
+    bin_len: float,
+    lane_w: float,
+    corridor_half_w: float,
+    half_cell: float,
+) -> np.ndarray:
+    """将带半格膨胀尺寸的栅格单元映射到二维 `(纵向格, 横向车道)` 覆盖矩阵。"""
+    covered = np.zeros((n_bins, n_lanes), dtype=bool)
+    if along_arr.size == 0:
+        return covered
+    # 用微小容差避免仅端点相切（零宽度重叠）被误计为已覆盖相邻格或车道
+    eps = min(1e-9, 0.01 * half_cell) if half_cell > 0.0 else 0.0
+    b_lo = np.maximum(0, np.floor((along_arr - half_cell + eps) / bin_len).astype(np.int32))
+    b_hi = np.minimum(n_bins - 1, np.floor((along_arr + half_cell - eps) / bin_len).astype(np.int32))
+    l_lo = np.maximum(
+        0, np.floor((cross_arr - half_cell + corridor_half_w + eps) / lane_w).astype(np.int32)
+    )
+    l_hi = np.minimum(
+        n_lanes - 1, np.floor((cross_arr + half_cell + corridor_half_w - eps) / lane_w).astype(np.int32)
+    )
+    valid = (b_lo <= b_hi) & (l_lo <= l_hi)
+    if not np.any(valid):
+        return covered
+    b_lo, b_hi = b_lo[valid], b_hi[valid]
+    l_lo, l_hi = l_lo[valid], l_hi[valid]
+    max_db = int(np.max(b_hi - b_lo))
+    max_dl = int(np.max(l_hi - l_lo))
+    for db in range(max_db + 1):
+        b_idx = b_lo + db
+        b_ok = b_idx <= b_hi
+        for dl in range(max_dl + 1):
+            l_idx = l_lo + dl
+            ok = b_ok & (l_idx <= l_hi)
+            if np.any(ok):
+                covered[b_idx[ok], l_idx[ok]] = True
+    return covered
 
 
 def _action_feasibility_from_body(
@@ -546,7 +575,8 @@ def _action_feasibility_from_body(
     turning_circle_safe: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """基于已投影的机体系静态栅格与动态轨迹一次性评估 12 个动作的几何可行性。"""
-    corridor_half_w = float(robot_radius_m) + float(wall_guard_m)
+    front_env = float(robot_radius_m) + float(wall_guard_m)
+    corridor_half_w = front_env
     rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
     ov_body: list[tuple[float, float, float, float, float]] = []
     for ov in overlays:
@@ -555,8 +585,12 @@ def _action_feasibility_from_body(
         ov_body.append((ox_b, oy_b, vx_b, vy_b, max(0.0, float(ov.radius_m))))
 
     has_grid = grid is not None and fwd.size > 0
-    bin_w = max(0.10, float(grid.resolution_m) * 2.0) if grid is not None else 0.10
-    n_bins = max(1, int(math.ceil(float(radius_m) / bin_w)))
+    res_m = float(grid.resolution_m) if grid is not None else 0.05
+    half_cell = 0.5 * res_m
+    bin_len = max(0.10, res_m * 2.0)
+    n_bins = max(1, int(math.ceil(float(radius_m) / bin_len)))
+    n_lanes = max(3, int(math.ceil((2.0 * corridor_half_w) / max(0.15, res_m * 2.0))))
+    lane_w = (2.0 * corridor_half_w) / n_lanes
     free_mask_all = (codes == 0) if has_grid else np.zeros(0, dtype=bool)
     occ_mask_all = (codes == 1) if has_grid else np.zeros(0, dtype=bool)
 
@@ -569,8 +603,8 @@ def _action_feasibility_from_body(
             ov_body,
             ux,
             uy,
-            corridor_half_w=corridor_half_w,
             robot_radius_m=float(robot_radius_m),
+            wall_guard_m=float(wall_guard_m),
         )
 
         obs_free_depth_m = 0.0
@@ -578,40 +612,63 @@ def _action_feasibility_from_body(
         if has_grid:
             along = fwd * ux + left * uy
             cross = -fwd * uy + left * ux
-            in_corridor = (along >= 0.0) & (along <= float(radius_m)) & (np.abs(cross) <= corridor_half_w)
-            occ_along = along[in_corridor & occ_mask_all]
+            in_corridor = (
+                (along + half_cell >= 0.0)
+                & (along - half_cell <= float(radius_m))
+                & (np.abs(cross) <= corridor_half_w + half_cell)
+            )
+            occ_sel = in_corridor & occ_mask_all
+            occ_along = along[occ_sel]
+            occ_cross = cross[occ_sel]
             if occ_along.size > 0:
-                static_occ_dist_m = float(np.min(occ_along))
-            free_along = along[in_corridor & free_mask_all]
+                static_occ_dist_m = float(np.min(np.maximum(0.0, occ_along - half_cell)))
+            free_sel = in_corridor & free_mask_all
+            free_along = along[free_sel]
+            free_cross = cross[free_sel]
             if free_along.size > 0:
-                free_bins = np.clip(np.floor(free_along / bin_w).astype(np.int32), 0, n_bins - 1)
-                free_counts = np.bincount(free_bins, minlength=n_bins)
-                if occ_along.size > 0:
-                    occ_bins = np.clip(np.floor(occ_along / bin_w).astype(np.int32), 0, n_bins - 1)
-                    occ_counts = np.bincount(occ_bins, minlength=n_bins)
-                else:
-                    occ_counts = np.zeros(n_bins, dtype=np.int64)
+                free_grid = _mark_corridor_coverage(
+                    free_along,
+                    free_cross,
+                    n_bins=n_bins,
+                    n_lanes=n_lanes,
+                    bin_len=bin_len,
+                    lane_w=lane_w,
+                    corridor_half_w=corridor_half_w,
+                    half_cell=half_cell,
+                )
+                occ_grid = _mark_corridor_coverage(
+                    occ_along,
+                    occ_cross,
+                    n_bins=n_bins,
+                    n_lanes=n_lanes,
+                    bin_len=bin_len,
+                    lane_w=lane_w,
+                    corridor_half_w=corridor_half_w,
+                    half_cell=half_cell,
+                )
+                bin_all_lanes_free = np.all(free_grid, axis=1) & (~np.any(occ_grid, axis=1))
                 for b_idx in range(n_bins):
-                    if occ_counts[b_idx] > 0 or free_counts[b_idx] == 0:
+                    if not bin_all_lanes_free[b_idx]:
                         break
-                    obs_free_depth_m = min(float(radius_m), (b_idx + 1) * bin_w)
+                    obs_free_depth_m = min(float(radius_m), (b_idx + 1) * bin_len)
 
-        static_cap = (
-            max(0.0, static_occ_dist_m - (float(robot_radius_m) + float(wall_guard_m)))
-            if static_occ_dist_m is not None
-            else obs_free_depth_m
-        )
-        raw_step = min(obs_free_depth_m, static_cap) if static_occ_dist_m is not None else obs_free_depth_m
+        # 扣除机器人前向安全包络，确保到达步长终点时车体前缘不探入未知区或墙体缓冲带
+        free_step_cap = max(0.0, obs_free_depth_m - front_env)
+        if static_occ_dist_m is not None:
+            static_cap = max(0.0, static_occ_dist_m - front_env)
+            raw_step = min(free_step_cap, static_cap)
+        else:
+            raw_step = free_step_cap
         if min_ttc_s is not None and min_ttc_s < 1.5:
             raw_step = 0.0 if min_ttc_s < 0.8 else min(raw_step, 0.4)
 
         blocked_by: str | None
-        wall_block_dist = float(robot_radius_m) + float(wall_guard_m) + 0.15
+        wall_block_dist = front_env + 0.15
         if static_occ_dist_m is not None and static_occ_dist_m <= wall_block_dist + 1e-6:
             status = "occupied"
             blocked_by = "wall"
             safe_step_m = 0.0
-        elif grid is None or obs_free_depth_m < 0.20:
+        elif grid is None or obs_free_depth_m < 0.20 or round(free_step_cap, 2) <= 0.15:
             status = "unknown"
             blocked_by = "unknown"
             safe_step_m = 0.0
@@ -637,7 +694,14 @@ def _action_feasibility_from_body(
             "blocked_by": blocked_by,
         }
 
-    result["CONT"] = {"status": "observed_free", "ok": True}
+    fwd_entry = result["FWD"]
+    result["CONT"] = {
+        "status": fwd_entry["status"],
+        "ok": fwd_entry["status"] == "observed_free",
+        "safe_step_m": fwd_entry["safe_step_m"],
+        "min_ttc_s": fwd_entry["min_ttc_s"],
+        "blocked_by": fwd_entry["blocked_by"],
+    }
     result["HOLD"] = {"status": "observed_free", "ok": True}
     result["TURN_LEFT"] = {
         "status": "observed_free" if turning_circle_safe else "occupied",
@@ -856,6 +920,7 @@ def clamp_direction_action_to_safe_goal(
     eff_dir = dir_act
     redirected_from: str | None = None
     clear_m: float | None = None
+    legacy_sector_only = action_feasibility is None
 
     if action_feasibility is not None:
         entry = action_feasibility.get(dir_act) or {}
@@ -936,8 +1001,13 @@ def clamp_direction_action_to_safe_goal(
         }
 
     if eff_dir == "BACK":
-        forward_mps = -0.20
-        duration_s = round(min(0.8, clamped_step / 0.25), 3)
+        back_speed_by_pace = {
+            "cautious": -0.15,
+            "normal": -0.22,
+            "urgent": -0.30,
+        }
+        forward_mps = back_speed_by_pace.get(pace_norm, -0.22)
+        duration_s = round(min(0.8, clamped_step / abs(forward_mps)), 3)
         actual_step_m = round(abs(forward_mps) * duration_s, 3)
         out: dict[str, Any] = {
             "mode": "maneuver",
@@ -947,8 +1017,10 @@ def clamp_direction_action_to_safe_goal(
             "yaw_rate_rps": 0.0,
             "duration_s": duration_s,
             "step_m": actual_step_m,
-            "speed_limit_mps": min(profile["speed_mps"], 0.25),
+            "speed_limit_mps": min(profile["speed_mps"], abs(forward_mps)),
         }
+        if legacy_sector_only:
+            out["status"] = "legacy_sector_only"
         if redirected_from is not None:
             out["redirected_from"] = redirected_from
         return out
@@ -966,6 +1038,8 @@ def clamp_direction_action_to_safe_goal(
         "speed_limit_mps": profile["speed_mps"],
         "clearance_m": round(clear_m, 2) if clear_m is not None else None,
     }
+    if legacy_sector_only:
+        out["status"] = "legacy_sector_only"
     if redirected_from is not None:
         out["redirected_from"] = redirected_from
     return out

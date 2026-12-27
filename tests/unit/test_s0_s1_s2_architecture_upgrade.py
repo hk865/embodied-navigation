@@ -5,6 +5,7 @@
 2. S1 三段式 direction12 上下文（省略冗余 4/8 扇区）、严格字段解析、4 态信号与多槽位对冲并发/非阻塞异步派发。
 3. S2 4D 策展严格门控、事件去重与 sink 错误透传、统一预算查询、builder 转发与只追加会话深拷贝隔离。
 4. Phase5EmbodiedLiveRunner 实机级集成：P0-3 HOLD_WAIT 仲裁、P1-11 静态栅格支撑门、S1 信号冷却消费与异步对冲泵。
+5. 恢复的 7 项历史回归断言与 13 项 Astra 最小反例测试。
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -47,6 +49,7 @@ from embodied_navigation.agent.runtime.fast_probe import LocalFastProbe
 from embodied_navigation.agent.runtime.hedged_fast_dispatch import (
     HedgedDispatchConfig,
     HedgedFastDispatcher,
+    KeepAliveHttpsSlot,
 )
 from embodied_navigation.agent.tools.embodied_tools.builder import build_agent_tools
 from embodied_navigation.agent.tools.embodied_tools.four_d_curation import FourDCurationLedger
@@ -447,13 +450,25 @@ class TestS2FourDCurationAndAppendOnlySession(unittest.TestCase):
             self.assertFalse(r_queued.payload["allowed"])
             self.assertEqual(r_queued.payload["status"], "queued_pending_lidar_gate")
 
-            # 3. 空字典 {} 返回值同样必须拒绝；仅 checked=True 且零支撑才放行
+            # 3. 空字典 {} 返回值同样必须拒绝；仅 checked=True、observed_free_cells>0、未过期且零支撑才放行
             def _checker(xyz: tuple[float, float, float], _rad: float) -> dict:
                 if xyz[0] < 0.0:
                     return {}
                 if xyz[0] > 5.0:
-                    return {"checked": True, "recent_close_hits": 4, "is_strong_static_support": True}
-                return {"checked": True, "recent_close_hits": 0, "is_strong_static_support": False}
+                    return {
+                        "checked": True,
+                        "recent_close_hits": 4,
+                        "is_strong_static_support": True,
+                        "observed_free_cells": 5,
+                        "grid_stale": False,
+                    }
+                return {
+                    "checked": True,
+                    "recent_close_hits": 0,
+                    "is_strong_static_support": False,
+                    "observed_free_cells": 5,
+                    "grid_stale": False,
+                }
 
             def _failing_sink(_payload: dict) -> None:
                 raise RuntimeError("sink_io_down")
@@ -492,7 +507,7 @@ class TestS2FourDCurationAndAppendOnlySession(unittest.TestCase):
             )
             self.assertTrue(r_2d.is_error)
 
-            # 空字典 {} support checker -> allowed=False
+            # 空字典 {} support checker -> allowed=False & rejected_incomplete_support_check
             r_empty_sup = by_name["flag_map_ghost"](
                 ToolCall(
                     call_id="g_empty",
@@ -501,7 +516,7 @@ class TestS2FourDCurationAndAppendOnlySession(unittest.TestCase):
                 )
             )
             self.assertFalse(r_empty_sup.payload["allowed"])
-            self.assertEqual(r_empty_sup.payload["status"], "rejected_by_lidar_gate")
+            self.assertEqual(r_empty_sup.payload["status"], "rejected_incomplete_support_check")
 
             # checked=True 且 0 近距支撑 -> 放行
             r_ok = by_name["flag_map_ghost"](
@@ -555,6 +570,7 @@ class TestS2FourDCurationAndAppendOnlySession(unittest.TestCase):
             )
             self.assertTrue(ev2.payload["deduplicated"])
             self.assertEqual(ev2.payload["event"]["repeat_count"], 2)
+            self.assertTrue(ev2.payload["sink_skipped_dedup"])
 
             # 增加更多记录并测试 room_id / floor_id 与统一 max_results 总预算上限
             by_name["label_4d_entity"](
@@ -803,6 +819,8 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
             self.assertTrue(res_free["allowed"])
             self.assertEqual(res_free["status"], "approved_soft_retire")
             self.assertEqual(res_free["support_check"]["recent_close_hits"], 0)
+            self.assertGreater(res_free["support_check"]["observed_free_cells"], 0)
+            self.assertFalse(res_free["support_check"]["grid_stale"])
 
     def test_runner_s1_signal_cooldown_and_async_hedged_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -867,20 +885,24 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
                         }
                     },
                 )
-                # 先验证 _record_s1_signal 2.5s 冷却去重
+                # 先验证 _record_s1_signal 按 (signal, signal_note[:16]) 执行 2.5s 冷却去重
                 v1 = FastSelectorVerdict(
                     playbook_id="CONT", risk=0, direction_act="CONT", signal="NEED_INSPECT", signal_note="n1", frame_seq=1
                 )
-                v2 = FastSelectorVerdict(
-                    playbook_id="CONT", risk=0, direction_act="CONT", signal="NEED_INSPECT", signal_note="n2", frame_seq=2
+                v1_dup = FastSelectorVerdict(
+                    playbook_id="CONT", risk=0, direction_act="CONT", signal="NEED_INSPECT", signal_note="n1", frame_seq=2
+                )
+                v2_distinct = FastSelectorVerdict(
+                    playbook_id="CONT", risk=0, direction_act="CONT", signal="NEED_INSPECT", signal_note="n2", frame_seq=3
                 )
                 v3 = FastSelectorVerdict(
-                    playbook_id="HOLD_WAIT", risk=2, direction_act="HOLD", signal="ANOMALY", signal_note="blocked", frame_seq=3
+                    playbook_id="HOLD_WAIT", risk=2, direction_act="HOLD", signal="ANOMALY", signal_note="blocked", frame_seq=4
                 )
                 self.assertTrue(runner._record_s1_signal(v1))
-                self.assertFalse(runner._record_s1_signal(v2))
+                self.assertFalse(runner._record_s1_signal(v1_dup))
+                self.assertTrue(runner._record_s1_signal(v2_distinct))
                 self.assertTrue(runner._record_s1_signal(v3))
-                self.assertEqual(len(runner._pending_s1_signals), 2)
+                self.assertEqual(len(runner._pending_s1_signals), 3)
 
                 report = runner.run(max_steps=3)
             finally:
@@ -896,6 +918,769 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
             self.assertGreaterEqual(report["fast_selector"]["submitted_frames"], 1)
             self.assertIsNotNone(runner._latest_fast_bundle_snapshot)
             self.assertTrue(runner._latest_action_feasibility)
+
+
+class TestRestoredRegressions(unittest.TestCase):
+    """恢复 7 项历史回归断言，防止架构重构期间静默回退。"""
+
+    def test_reg_hedged_slow_slot0_overtaken_by_fast_slot1(self) -> None:
+        # 1. 慢槽位 slot-0 被快槽位 slot-1 超车且快速返回
+        def _slow_slot0(_msgs, slot, _seq, cancel_ev):
+            if slot == 0:
+                cancel_ev.wait(timeout=1.5)
+                return '{"act":"CONT","pace":"normal","escalate":false,"reason":"late_s0"}'
+            return '{"act":"DIAG_RIGHT","pace":"urgent","escalate":false,"reason":"fast_s1"}'
+
+        disp = HedgedFastDispatcher(
+            config=HedgedDispatchConfig(stagger_ms=40.0, max_hedges=3, timeout_s=2.0),
+            request_fn=_slow_slot0,
+        )
+        try:
+            t0 = time.perf_counter()
+            out = disp.dispatch_epoch(lambda slot, seq: [{"role": "user", "content": f"s{slot}:{seq}"}])
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsNotNone(out.verdict)
+            assert out.verdict is not None
+            self.assertTrue(out.overtook_slot0)
+            self.assertEqual(out.winner_slot, 1)
+            self.assertEqual(out.verdict.direction_act, "DIAG_RIGHT")
+            self.assertLess(elapsed_ms, 800.0)
+        finally:
+            disp.close()
+
+    def test_reg_hedged_malformed_json_slot0_failover_to_slot1(self) -> None:
+        # 2. slot-0 返回坏 JSON 时自动由 slot-1 无感接管
+        def _bad_slot0(_msgs, slot, _seq, _cancel):
+            if slot == 0:
+                return "{not valid json!!!"
+            return '{"act":"HOLD","pace":"cautious","escalate":true,"reason":"fallback_s1"}'
+
+        disp = HedgedFastDispatcher(
+            config=HedgedDispatchConfig(stagger_ms=20.0, max_hedges=2, timeout_s=1.0),
+            request_fn=_bad_slot0,
+        )
+        try:
+            out = disp.dispatch_epoch(lambda _s, _q: [])
+            self.assertIsNotNone(out.verdict)
+            assert out.verdict is not None
+            self.assertEqual(out.winner_slot, 1)
+            self.assertEqual(out.verdict.direction_act, "HOLD")
+            self.assertTrue(out.verdict.escalate)
+        finally:
+            disp.close()
+
+    def test_reg_hedged_real_stale_frame_seq_rejected(self) -> None:
+        # 3. 真实过期 obs_frame_seq（<= 已采纳水位）必须被丢弃
+        disp = HedgedFastDispatcher(
+            config=HedgedDispatchConfig(stagger_ms=0.0, max_hedges=1, timeout_s=1.0),
+            request_fn=lambda _m, _s, _q, _c: '{"act":"FWD","pace":"normal","escalate":false}',
+        )
+        try:
+            ok_first = disp.dispatch_epoch(lambda _s, _q: [], base_frame_seq=10)
+            self.assertIsNotNone(ok_first.verdict)
+            stale_out = disp.dispatch_epoch(lambda _s, _q: [], base_frame_seq=9)
+            self.assertIsNone(stale_out.verdict)
+            self.assertGreaterEqual(stale_out.dropped_stale_count, 1)
+            equal_out = disp.dispatch_epoch(lambda _s, _q: [], base_frame_seq=10)
+            self.assertIsNone(equal_out.verdict)
+            self.assertGreaterEqual(equal_out.dropped_stale_count, 1)
+        finally:
+            disp.close()
+
+    def test_reg_prefix_b_byte_identical_across_frames(self) -> None:
+        # 4. 跨帧 Prefix B 字节完全一致
+        builder = ThreeSegmentContextBuilder(action_schema="direction12")
+        intent = S1IntentContext(
+            mission_mode="PATROL_WATCH",
+            intent_brief="留意摔倒与危险品倾倒",
+            watch_rules=("fall=>escalate",),
+        )
+        b1 = builder.build_bundle(
+            topology_summary={"floors": ["F1"]},
+            submap_summary={"pose_revision": 3, "dynamic_track_count": 1},
+            intent_context=intent,
+            sector8_clearance_m={"FWD": 1.8, "DIAG_LEFT": 2.2},
+            stamp_ns=100,
+        )
+        b2 = builder.build_bundle(
+            topology_summary={"floors": ["F1"]},
+            submap_summary={"pose_revision": 3, "dynamic_track_count": 1},
+            intent_context=intent,
+            sector8_clearance_m={"FWD": 1.5, "DIAG_LEFT": 2.1},
+            stamp_ns=200,
+        )
+        self.assertEqual(b1.prefix_a_frozen, b2.prefix_a_frozen)
+        self.assertEqual(b1.prefix_b_warm, b2.prefix_b_warm)
+        self.assertIn("PATROL_WATCH", b1.prefix_b_warm)
+
+    def test_reg_legacy_playbook_and_new_act_dual_parse(self) -> None:
+        # 5. 旧 playbook_id 与新 act 双协议各自正常解析
+        v_new = parse_fast_selector_verdict(
+            '{"act":"DIAG_LEFT","pace":"cautious","escalate":true,"reason":"ped_close"}',
+            frame_seq=7,
+        )
+        self.assertEqual(v_new.direction_act, "DIAG_LEFT")
+        self.assertEqual(v_new.pace, "cautious")
+        self.assertTrue(v_new.escalate)
+        self.assertEqual(v_new.playbook_id, "YIELD_LEFT")
+
+        v_old = parse_fast_selector_verdict(
+            '{"playbook_id":"HOLD_WAIT","risk":2,"reason_code":"legacy_ok"}',
+            frame_seq=8,
+        )
+        self.assertEqual(v_old.playbook_id, "HOLD_WAIT")
+        self.assertEqual(v_old.risk, 2)
+        self.assertIsNone(v_old.direction_act)
+
+    def test_reg_append_only_history_prefix_identity(self) -> None:
+        # 6. 严格只追加会话历史前缀字节级一致
+        session = AppendOnlySlowBrainSession("SYS_FROZEN", compaction_threshold_tokens=10_000)
+        session.append_user_turn("turn 1 text")
+        snap1 = session.export_forkable_prefix_messages()
+        session.append_assistant_and_tool_results(
+            {"role": "assistant", "content": "calling query_world"},
+            [{"role": "tool", "tool_call_id": "tc1", "content": '{"ok":true}'}],
+        )
+        snap2 = session.export_forkable_prefix_messages()
+        self.assertEqual(snap2[: len(snap1)], snap1)
+        self.assertGreater(len(snap2), len(snap1))
+
+        intent = session.update_intent_context(mission_mode="FOLLOW", follow_track_id="T2")
+        self.assertEqual(intent.mission_mode, "FOLLOW")
+        self.assertEqual(session.export_forkable_prefix_messages(), snap2)
+
+    def test_reg_append_only_compaction_threshold_and_checkpoint(self) -> None:
+        # 7. 未达阈值不压缩；达到阈值后创建检查点并保留 frozen system prompt
+        session = AppendOnlySlowBrainSession("SYS_FROZEN", compaction_threshold_tokens=10_000)
+        session.append_user_turn("turn 1 text")
+        session.record_usage(prompt_tokens=5_000, cache_hit_tokens=4_500)
+        self.assertFalse(session.maybe_compact("summary_too_early"))
+        self.assertEqual(session.compaction_count, 0)
+        session.record_usage(prompt_tokens=12_000, cache_hit_tokens=11_500)
+        self.assertTrue(session.maybe_compact("checkpoint summary"))
+        self.assertEqual(session.compaction_count, 1)
+        self.assertEqual(len(session.messages), 3)
+        self.assertEqual(session.messages[0]["content"], "SYS_FROZEN")
+
+
+class TestAstraMinimalCounterexamples(unittest.TestCase):
+    """13 项 Astra 最小反例测试，逐条锁定几何、并发、仲裁、门控与时序边界。"""
+
+    @staticmethod
+    def _init_mailbox(run_dir: Path) -> tuple[Path, str]:
+        mailbox = waypoint_mailbox.mailbox_for(run_dir / "capture")
+        mailbox.mkdir(parents=True, exist_ok=True)
+        run_id = waypoint_mailbox.run_id_for(mailbox)
+        (mailbox / "observation.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "poses": {"backend_corrected": {"position_xyz_m": [0.0, 0.0, 0.3], "yaw_rad": 0.0}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return mailbox, run_id
+
+    def test_ce01_narrow_free_strip_unknown_and_full_corridor_deducts_front_env(self) -> None:
+        # 0.90m 走廊内仅有单列 0.10m 空地条带 -> 必须判 unknown 且 safe_step_m=0.0
+        ix_strip = np.arange(0, 20, dtype=np.int32)
+        iy_strip = np.zeros(20, dtype=np.int32)
+        strip_grid = StaticFloorGrid(
+            ix=ix_strip, iy=iy_strip, code=np.zeros(20, dtype=np.int32), resolution_m=0.10, level_z_m=0.0
+        )
+        feas_strip = compute_action_feasibility(strip_grid, (), (0.0, 0.0, 0.0), 0.0, radius_m=2.0)
+        self.assertEqual(feas_strip["FWD"]["status"], "unknown")
+        self.assertEqual(feas_strip["FWD"]["safe_step_m"], 0.0)
+
+        # 完整 1.0m × 2.0m 空地栅格（x∈[0.0, 2.0], y∈[-0.5, 0.5]）扣除 0.45m 前向包络 -> safe_step_m=1.55
+        xs, ys = np.meshgrid(np.arange(0, 20, dtype=np.int32), np.arange(-5, 5, dtype=np.int32))
+        full_grid = StaticFloorGrid(
+            ix=xs.ravel(),
+            iy=ys.ravel(),
+            code=np.zeros(xs.size, dtype=np.int32),
+            resolution_m=0.10,
+            level_z_m=0.0,
+        )
+        feas_full = compute_action_feasibility(full_grid, (), (0.0, 0.0, 0.0), 0.0, radius_m=2.0)
+        self.assertEqual(feas_full["FWD"]["status"], "observed_free")
+        self.assertEqual(feas_full["FWD"]["safe_step_m"], 1.55)
+
+    def test_ce02_urgent_chase_dynamic_ttc_and_exited_crossing_none(self) -> None:
+        open_grid = _make_open_floor_grid(half_cells=35, res=0.10)
+        # 自车 urgent=0.90m/s 追击前方 0.72m、速度 0.75m/s 的同向动态物体 -> 检出 TTC<=0.8s 并阻断
+        chased = EgoDynamicOverlay(
+            track_id="T_CHASE",
+            xyz_m=(0.72, 0.0, 0.0),
+            vel_xyz_mps=(0.75, 0.0, 0.0),
+            radius_m=0.30,
+        )
+        feas_chase = compute_action_feasibility(open_grid, [chased], (0.0, 0.0, 0.0), 0.0, radius_m=3.0)
+        self.assertIsNotNone(feas_chase["FWD"]["min_ttc_s"])
+        self.assertLessEqual(feas_chase["FWD"]["min_ttc_s"], 0.8)
+        self.assertEqual(feas_chase["FWD"]["status"], "occupied")
+        self.assertEqual(feas_chase["FWD"]["blocked_by"], "dynamic")
+        self.assertEqual(feas_chase["FWD"]["safe_step_m"], 0.0)
+
+        # 横穿并已离开走廊向远离方向移动的物体 -> min_ttc_s 为 None
+        exited = EgoDynamicOverlay(
+            track_id="T_EXIT",
+            xyz_m=(0.80, 0.90, 0.0),
+            vel_xyz_mps=(0.0, 0.80, 0.0),
+            radius_m=0.30,
+        )
+        feas_exit = compute_action_feasibility(open_grid, [exited], (0.0, 0.0, 0.0), 0.0, radius_m=3.0)
+        self.assertIsNone(feas_exit["FWD"]["min_ttc_s"])
+
+    def test_ce03_real_feasibility_fields_survive_bundle_and_mixed_protocol_rejected(self) -> None:
+        open_grid = _make_open_floor_grid(half_cells=30, res=0.10)
+        dyn = EgoDynamicOverlay(
+            track_id="T_DYN",
+            xyz_m=(1.2, 0.0, 0.0),
+            vel_xyz_mps=(-0.3, 0.0, 0.0),
+            radius_m=0.30,
+        )
+        real_feas = compute_action_feasibility(open_grid, [dyn], (0.0, 0.0, 0.0), 0.0, radius_m=2.5)
+        builder = ThreeSegmentContextBuilder(action_schema="direction12")
+        bundle = builder.build_bundle(
+            topology_summary={"floors": ["F1"]},
+            submap_summary={"pose_revision": 1},
+            action_feasibility=real_feas,
+            stamp_ns=123,
+        )
+        delta_obj = json.loads(bundle.delta_tail_text)
+        fwd_delta = delta_obj["action_feasibility"]["FWD"]
+        self.assertIn("safe_m", fwd_delta)
+        self.assertIn("ttc", fwd_delta)
+        self.assertIn("blk", fwd_delta)
+        self.assertEqual(fwd_delta["safe_m"], real_feas["FWD"]["safe_step_m"])
+        self.assertEqual(fwd_delta["ttc"], real_feas["FWD"]["min_ttc_s"])
+        self.assertEqual(fwd_delta["blk"], real_feas["FWD"]["blocked_by"])
+
+        mixed = parse_fast_selector_verdict('{"playbook_id":"HOLD_WAIT","act":"FWD","pace":"normal"}')
+        self.assertEqual(mixed.reason_code, "mixed_protocol")
+        self.assertIsNone(mixed.direction_act)
+
+    def test_ce04_submit_epoch_async_30ms_cadence_no_starvation(self) -> None:
+        # 每 30ms 重复提交同一 action_epoch，而单次 RTT 为 100ms -> 同代际合并不得饿死，必须产出有效结果
+        def _rtt_100ms(_msgs, _slot, _seq, cancel_ev):
+            if cancel_ev.wait(timeout=0.10):
+                return ""
+            return '{"act":"CONT","pace":"normal","signal":"NONE","reason":"ok"}'
+
+        disp = HedgedFastDispatcher(
+            config=HedgedDispatchConfig(stagger_ms=10.0, max_hedges=1, timeout_s=0.6),
+            request_fn=_rtt_100ms,
+        )
+        outcomes = []
+        try:
+            for seq in range(1, 16):
+                disp.submit_epoch_async(
+                    frame_supplier=lambda _slot, s=seq: ([{"role": "user", "content": f"f{s}"}], s, time.monotonic()),
+                    action_epoch=7,
+                    state_epoch=seq,
+                    base_frame_seq=seq,
+                )
+                time.sleep(0.03)
+                got = disp.poll_latest_outcome()
+                if got is not None and got.verdict is not None:
+                    outcomes.append(got)
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and not outcomes:
+                got = disp.poll_latest_outcome()
+                if got is not None and got.verdict is not None:
+                    outcomes.append(got)
+                else:
+                    time.sleep(0.01)
+            self.assertGreaterEqual(len(outcomes), 1)
+            self.assertEqual(outcomes[-1].verdict.direction_act, "CONT")  # type: ignore[union-attr]
+        finally:
+            disp.close()
+
+    def test_ce05_sse_chunk_without_done_fails_and_never_wins(self) -> None:
+        class _FakeResp:
+            status = 200
+
+            def __iter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"{\\"act\\":\\"FWD\\",\\"pace\\":\\"normal\\"}"}}]}\n'
+                yield b"\n"
+
+            def read(self):
+                return b""
+
+            def close(self):
+                return None
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.sock = object()
+                self.closed = False
+
+            def request(self, *_args, **_kwargs) -> None:
+                return None
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp()
+
+            def close(self) -> None:
+                self.closed = True
+
+        slot = KeepAliveHttpsSlot("127.0.0.1", 443, timeout_s=1.0)
+        fake_conn = _FakeConn()
+        slot._conn = fake_conn  # type: ignore[assignment]
+        text = slot.post_sse_text("/v1/chat/completions", {}, b"{}", threading.Event())
+        self.assertEqual(text, "")
+        self.assertTrue(fake_conn.closed)
+        self.assertIsNone(slot._conn)
+
+        disp = HedgedFastDispatcher(
+            config=HedgedDispatchConfig(stagger_ms=0.0, max_hedges=1, timeout_s=0.5),
+            request_fn=lambda _m, _s, _q, _c: text,
+        )
+        try:
+            out = disp.dispatch_epoch(lambda _s, _q: [], base_frame_seq=1)
+            self.assertIsNone(out.verdict)
+            self.assertIsNone(out.winner_slot)
+        finally:
+            disp.close()
+
+    def test_ce06_upstream_hold_wait_overrides_cont_and_turn_and_pose_none_forces_hold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = self._init_mailbox(run_dir)
+            receipts_path = mailbox / "receipts.jsonl"
+            stop_evt = threading.Event()
+            seen_actions: list[str] = []
+
+            def _responder() -> None:
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.01)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            seen_actions.append(str(req.get("action")))
+                            with receipts_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"run_id": run_id, "seq": seq, "event": "cancel_accepted"}) + "\n")
+                    time.sleep(0.01)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Test CE-06",
+                    planner=_StubSlowPlanner(),  # type: ignore[arg-type]
+                    run_yield_drill=False,
+                    stop_on_exit=False,
+                    fast_action_schema="direction12",
+                )
+                runner._last_turning_circle_safe = True
+                runner._latest_sector_clearance = {"front": 0.25, "left": 0.25, "right": 0.25, "back": 0.25}
+
+                # 1. 上游收紧为 HOLD_WAIT 时覆盖 CONT，绝不能在 cancel 后返回 no_preempt_continue
+                v_cont = FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT", risk=2, direction_act="CONT", pace="normal", frame_seq=1
+                )
+                res_cont = runner._execute_preemption(run_id, v_cont, active_goto=True)
+                self.assertEqual(res_cont["status"], "preempted")
+                self.assertEqual(res_cont["playbook_id"], "HOLD_WAIT")
+                self.assertEqual(runner._preemption_events[-1]["clamped_goal"]["mode"], "hold")
+
+                # 2. 上游收紧为 HOLD_WAIT 时覆盖 TURN_LEFT，绝不能发出 yaw
+                v_turn = FastSelectorVerdict(
+                    playbook_id="YIELD_RIGHT", risk=2, direction_act="TURN_LEFT", pace="normal", frame_seq=2
+                )
+                res_turn = runner._execute_preemption(run_id, v_turn, active_goto=False)
+                self.assertEqual(res_turn["playbook_id"], "HOLD_WAIT")
+                self.assertEqual(runner._preemption_events[-1]["clamped_goal"]["mode"], "hold")
+                self.assertNotIn("yaw", seen_actions)
+
+                # 3. before is None 时即使旧预案未收紧也必须强制 hold（不得回退旧机动）
+                runner._latest_sector_clearance = {"front": 2.0, "left": 2.0, "right": 2.0, "back": 2.0}
+                v_legacy = FastSelectorVerdict(playbook_id="YIELD_LEFT", risk=2, direction_act=None, frame_seq=3)
+                with mock.patch.object(runner, "_wait_for_pose", return_value=None):
+                    res_none = runner._execute_preemption(run_id, v_legacy, active_goto=False)
+                self.assertEqual(res_none["status"], "preempted")
+                self.assertEqual(runner._preemption_events[-1]["clamped_goal"]["mode"], "hold")
+                self.assertEqual(runner._preemption_events[-1]["clamped_goal"]["reason"], "pose_unavailable_hold")
+                self.assertNotIn("maneuver", seen_actions)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+    def test_ce07_cross_action_epoch_and_stale_capture_verdict_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = self._init_mailbox(run_dir)
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Test CE-07",
+                planner=_StubSlowPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                enable_fast_preemption=True,
+                preemption_cooldown_s=0.0,
+            )
+            runner._action_epoch = 5
+
+            class _StubPoller:
+                def __init__(self, verdict: FastSelectorVerdict) -> None:
+                    self._verdict = verdict
+
+                def poll_latest(self) -> FastSelectorVerdict:
+                    return self._verdict
+
+            # 跨代际旧 verdict（epoch=4 != 5）必须被丢弃
+            runner._fast_runner = _StubPoller(  # type: ignore[assignment]
+                FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    action_epoch=4,
+                    frame_seq=10,
+                    capture_time_s=time.monotonic(),
+                )
+            )
+            self.assertIsNone(runner._poll_and_preempt_if_needed(run_id, active_goto=True))
+            self.assertEqual(runner._last_preempt_verdict_seq, -1)
+            self.assertEqual(runner._preemption_events, [])
+            self.assertFalse((mailbox / "request.json").exists())
+
+            # 同代际但采样超过 2.0s 的过期 verdict 同样必须被丢弃
+            runner._fast_runner = _StubPoller(  # type: ignore[assignment]
+                FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    action_epoch=5,
+                    frame_seq=11,
+                    capture_time_s=time.monotonic() - 3.0,
+                )
+            )
+            self.assertIsNone(runner._poll_and_preempt_if_needed(run_id, active_goto=True))
+            self.assertEqual(runner._last_preempt_verdict_seq, -1)
+            self.assertEqual(runner._preemption_events, [])
+
+    def test_ce08_short_hop_timeout_sends_cancel_and_does_not_commit_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = self._init_mailbox(run_dir)
+            disp = HedgedFastDispatcher(
+                config=HedgedDispatchConfig(stagger_ms=0.0, max_hedges=1, timeout_s=0.5),
+                request_fn=lambda _m, _s, _q, _c: '{"act":"CONT","pace":"normal"}',
+            )
+            submitted: list[dict] = []
+
+            def _fake_submit(_mb, **kwargs):
+                seq = len(submitted) + 1
+                submitted.append({"seq": seq, **kwargs})
+                return {"seq": seq, **kwargs}
+
+            def _fake_wait(seq, _rid, **_kwargs):
+                # 短跳 goto 返回 timeout，后续 cancel 返回 completed
+                if seq == 1:
+                    return {"seq": seq, "status": "timeout", "success": False, "event": "timeout"}
+                return {"seq": seq, "status": "completed", "success": True, "event": "cancel_accepted"}
+
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Test CE-08",
+                    planner=_StubSlowPlanner(),  # type: ignore[arg-type]
+                    run_yield_drill=False,
+                    stop_on_exit=False,
+                    hedged_dispatcher=disp,
+                    fast_action_schema="direction12",
+                )
+                grid = _make_open_floor_grid(half_cells=35, res=0.10, level_z_m=0.3)
+                runner._latest_action_feasibility = compute_action_feasibility(
+                    grid, (), (0.0, 0.0, 0.3), 0.0, turning_circle_safe=True
+                )
+                verdict = FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="normal", frame_seq=21
+                )
+                with (
+                    mock.patch.object(waypoint_mailbox, "submit", side_effect=_fake_submit),
+                    mock.patch.object(runner, "_wait_for_action", side_effect=_fake_wait),
+                ):
+                    runner._execute_preemption(run_id, verdict, active_goto=False)
+
+                self.assertEqual([s["action"] for s in submitted], ["goto", "cancel"])
+                self.assertEqual(submitted[0]["ttl_s"], 4.5)
+                self.assertEqual(submitted[1]["ttl_s"], 2.0)
+                self.assertEqual(submitted[1]["extra"]["action_epoch"], runner._action_epoch)
+                self.assertEqual(disp.last_executed_seq, 0)
+            finally:
+                disp.close()
+
+    def test_ce09_speed_limit_mps_asserted_on_submitted_payload_extra(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = self._init_mailbox(run_dir)
+            receipts_path = mailbox / "receipts.jsonl"
+            stop_evt = threading.Event()
+            submitted_payloads: list[dict] = []
+            real_submit = waypoint_mailbox.submit
+
+            def _capturing_submit(*args, **kwargs):
+                submitted_payloads.append(dict(kwargs))
+                return real_submit(*args, **kwargs)
+
+            def _responder() -> None:
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.01)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            with receipts_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"run_id": run_id, "seq": seq, "event": "waypoint_reached"}) + "\n")
+                    time.sleep(0.01)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Test CE-09",
+                    planner=_StubSlowPlanner(),  # type: ignore[arg-type]
+                    run_yield_drill=False,
+                    stop_on_exit=False,
+                    fast_action_schema="direction12",
+                )
+                grid = _make_open_floor_grid(half_cells=35, res=0.10, level_z_m=0.3)
+                runner._latest_action_feasibility = compute_action_feasibility(
+                    grid, (), (0.0, 0.0, 0.3), 0.0, turning_circle_safe=True
+                )
+                verdict = FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="urgent", frame_seq=11
+                )
+                with mock.patch.object(waypoint_mailbox, "submit", side_effect=_capturing_submit):
+                    runner._execute_preemption(run_id, verdict, active_goto=False)
+                self.assertEqual(submitted_payloads[-1]["action"], "goto")
+                self.assertEqual(submitted_payloads[-1]["extra"]["speed_limit_mps"], 0.90)
+                self.assertEqual(submitted_payloads[-1]["ttl_s"], 4.5)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+    def test_ce10_incomplete_float_empty_and_stale_support_checks_reject_ghost_removal(self) -> None:
+        # 1. {"checked": True} 不完整字典 -> 拒绝
+        l_incomplete = FourDCurationLedger(recent_lidar_support_fn=lambda _xyz, _r: {"checked": True})
+        r_inc = l_incomplete.propose_ghost_removal(xyz_m=(1.0, 1.0, 0.3), reason="incomplete")
+        self.assertFalse(r_inc["allowed"])
+        self.assertEqual(r_inc["status"], "rejected_incomplete_support_check")
+
+        # 2. recent_close_hits=0.9（浮点数而非 int）-> 拒绝
+        l_float = FourDCurationLedger(
+            recent_lidar_support_fn=lambda _xyz, _r: {
+                "checked": True,
+                "recent_close_hits": 0.9,
+                "is_strong_static_support": False,
+                "observed_free_cells": 5,
+                "grid_stale": False,
+            }
+        )
+        r_flt = l_float.propose_ghost_removal(xyz_m=(1.0, 1.0, 0.3), reason="float_hits")
+        self.assertFalse(r_flt["allowed"])
+        self.assertEqual(r_flt["status"], "rejected_incomplete_support_check")
+
+        # 3. 通过 Phase5 运行器校验空/未观测栅格与过期栅格均必须拒绝
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            self._init_mailbox(run_dir)
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Test CE-10",
+                planner=_StubSlowPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+            )
+            unk_grid = _make_open_floor_grid(
+                half_cells=10,
+                res=0.10,
+                level_z_m=0.3,
+                unknown_cells=tuple((x, y) for x in range(-10, 11) for y in range(-10, 11)),
+            )
+            runner._latest_static_grid = unk_grid
+            r_unobs = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="unobserved")
+            self.assertFalse(r_unobs["allowed"])
+            self.assertEqual(r_unobs["support_check"]["observed_free_cells"], 0)
+            self.assertFalse(r_unobs["support_check"]["checked"])
+
+            fresh_grid = _make_open_floor_grid(half_cells=15, res=0.10, level_z_m=0.3)
+            runner._latest_static_grid = fresh_grid
+            runner._latest_static_grid_mono = time.monotonic() - 30.0
+            r_stale = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="stale_grid")
+            self.assertFalse(r_stale["allowed"])
+            self.assertTrue(r_stale["support_check"]["grid_stale"])
+            self.assertEqual(r_stale["gate_reason"], "stale_lidar_support")
+
+    def test_ce11_cross_floor_and_ooo_event_dedup_promotes_severity_and_skips_sink(self) -> None:
+        class _StubTracker:
+            def query_recent(self) -> list[dict]:
+                return [
+                    {"track_id": "T_NO_TS", "event_type": "fall"},
+                    {"track_id": "T_HAS_TS", "event_type": "fall", "stamp_s": 21.0},
+                ]
+
+        sink_calls: list[dict] = []
+        ledger = FourDCurationLedger(
+            four_d_tracker=_StubTracker(),
+            event_sink_fn=lambda payload: sink_calls.append(payload),
+        )
+
+        # F1 先写入 t=20 info，再乱序写入 t=18 critical -> 单调保留 last_seen_s=20，严重度升至 critical，跳过重复 sink
+        e1 = ledger.record_event(
+            event_type="fall",
+            summary="person fell",
+            floor_id="F1",
+            room_id="lobby",
+            track_id="T9",
+            severity="info",
+            sim_time_s=20.0,
+        )
+        e2 = ledger.record_event(
+            event_type="fall",
+            summary="person fell",
+            floor_id="F1",
+            room_id="lobby",
+            track_id="T9",
+            severity="critical",
+            sim_time_s=18.0,
+        )
+        # 不同楼层 F2 同房间/轨迹不得折叠
+        e3 = ledger.record_event(
+            event_type="fall",
+            summary="person fell",
+            floor_id="F2",
+            room_id="lobby",
+            track_id="T9",
+            severity="warning",
+            sim_time_s=20.0,
+        )
+        self.assertFalse(e1["deduplicated"])
+        self.assertTrue(e2["deduplicated"])
+        self.assertTrue(e2["sink_skipped_dedup"])
+        self.assertEqual(e2["last_seen_s"], 20.0)
+        self.assertEqual(e2["severity"], "critical")
+        self.assertFalse(e3["deduplicated"])
+        self.assertEqual(len(sink_calls), 2)
+
+        # 带 since_time_s 查询时必须丢弃无时间戳的 tracker 记录，保留有效时间戳记录
+        queried = ledger.query_events(since_time_s=19.0)
+        tracker_ids = [it.get("track_id") for it in queried["tracker_records"]]
+        self.assertNotIn("T_NO_TS", tracker_ids)
+        self.assertIn("T_HAS_TS", tracker_ids)
+
+    def test_ce12_zero_preinjection_async_signal_reaches_s2_dynamic_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = self._init_mailbox(run_dir)
+            rgb_path = run_dir / "rgb.jpg"
+            Image.new("RGB", (64, 48), (100, 120, 140)).save(rgb_path)
+            receipts_path = mailbox / "receipts.jsonl"
+            stop_evt = threading.Event()
+
+            def _responder() -> None:
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.01)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            act = str(req.get("action"))
+                            # 挂起 goto 等待异步对冲返回 ANOMALY 并触发 S1 唤醒
+                            if act == "goto":
+                                continue
+                            ev = "stop_accepted" if act == "stop" else "cancel_accepted"
+                            with receipts_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"run_id": run_id, "seq": seq, "event": ev}) + "\n")
+                    time.sleep(0.01)
+
+            disp = HedgedFastDispatcher(
+                config=HedgedDispatchConfig(stagger_ms=5.0, max_hedges=1, timeout_s=0.8),
+                request_fn=lambda _m, _s, _q, _c: (
+                    '{"act":"CONT","pace":"normal","signal":"ANOMALY","signal_note":"spill_found"}'
+                ),
+            )
+            planner = _StubSlowPlanner()
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Test CE-12",
+                    planner=planner,  # type: ignore[arg-type]
+                    run_yield_drill=False,
+                    stop_on_exit=True,
+                    enable_fast_preemption=True,
+                    hedged_dispatcher=disp,
+                    fast_action_schema="direction12",
+                    fast_selector_hz=5.0,
+                    snapshot_fn=lambda _tag: {
+                        "products": {
+                            "rgb": str(rgb_path),
+                            "height_charts": [{"z_center_m": 0.3, "candidates": [{"id": "F1", "xy": [1.5, 0.0], "z": 0.3}]}],
+                        }
+                    },
+                )
+                # 零预注入：运行前 _pending_s1_signals 必须为空
+                self.assertEqual(runner._pending_s1_signals, [])
+                report = runner.run(max_steps=3)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+                disp.close()
+
+            self.assertEqual(report["terminal_status"], "stop_claim")
+            self.assertGreaterEqual(len(planner.calls), 2)
+            self.assertFalse(any(ev.get("kind") == "s1_signal" for ev in planner.calls[0]["dynamic_events"]))
+            self.assertTrue(
+                any(
+                    ev.get("kind") == "s1_signal"
+                    and ev.get("signal") == "ANOMALY"
+                    and ev.get("signal_note") == "spill_found"
+                    for ev in planner.calls[1]["dynamic_events"]
+                )
+            )
+            self.assertEqual(runner._pending_s1_signals, [])
+
+    def test_ce13_oscillating_yaw_caps_scanned_coverage_at_90_deg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            self._init_mailbox(run_dir)
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Test CE-13",
+                planner=_StubSlowPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+            )
+            runner.slow_session.update_intent_context(mission_mode="SCAN_ROOM", clear_goal=True)
+            prog = {}
+            for deg in (0.0, 60.0, 0.0, 60.0, 0.0, 60.0, 0.0, 60.0):
+                prog = runner._update_mode_progress(math.radians(deg))
+            self.assertEqual(prog["mission_mode"], "SCAN_ROOM")
+            self.assertEqual(prog["scanned_yaw_deg"], 90.0)
+            self.assertEqual(runner._scanned_yaw_bins, {0, 1})
 
 
 if __name__ == "__main__":

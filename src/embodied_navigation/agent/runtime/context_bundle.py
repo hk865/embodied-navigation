@@ -37,7 +37,14 @@ _DIRECTION_TO_LEGACY_PLAYBOOK: dict[str, str] = {
     "TURN_RIGHT": "HOLD_WAIT",
 }
 
-_COMPACT_FEASIBILITY_FIELDS: tuple[str, ...] = ("status", "safe_m", "ttc", "blk", "ok")
+# 原始字段到紧凑字段的显式映射：(紧凑键, 主源键列表)
+_COMPACT_FEASIBILITY_MAPPINGS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("status", ("status",)),
+    ("safe_m", ("safe_step_m", "safe_m")),
+    ("ttc", ("min_ttc_s", "ttc")),
+    ("blk", ("blocked_by", "blk")),
+    ("ok", ("ok",)),
+)
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -118,16 +125,23 @@ def _normalize_track_delta(
 
 
 def _compact_action_feasibility(feasibility: Mapping[str, Any]) -> dict[str, Any]:
-    """压缩各动作可行性摘要，仅保留关键安全字段以节省 Delta Tail Token。"""
+    """压缩各动作可行性摘要，显式映射上游安全字段并保留关键约束信息。"""
     compact: dict[str, Any] = {}
     for act_key, entry in feasibility.items():
         key_str = str(act_key)
         if isinstance(entry, Mapping):
             item: dict[str, Any] = {}
-            for field in _COMPACT_FEASIBILITY_FIELDS:
-                if field in entry and entry[field] is not None:
-                    val = entry[field]
-                    item[field] = round(val, 2) if isinstance(val, float) else val
+            for out_key, src_keys in _COMPACT_FEASIBILITY_MAPPINGS:
+                present = False
+                chosen: Any = None
+                for src_key in src_keys:
+                    if src_key in entry:
+                        present = True
+                        chosen = entry[src_key]
+                        if chosen is not None:
+                            break
+                if present:
+                    item[out_key] = round(chosen, 2) if isinstance(chosen, float) else chosen
             compact[key_str] = item
         elif entry is not None:
             compact[key_str] = round(entry, 2) if isinstance(entry, float) else entry
@@ -449,45 +463,48 @@ def parse_fast_selector_verdict(
     if obj is None:
         return _fallback("malformed_json")
 
+    if ("playbook_id" in obj or "playbook" in obj) and "act" in obj:
+        return _fallback("mixed_protocol")
+
     raw_id = obj.get("playbook_id")
     if raw_id is None:
         raw_id = obj.get("playbook")
     raw_dir = obj.get("act")
 
-    # 严格校验显式提供的 escalate 字段类型（仅允许原生布尔值）
+    # 跨协议公共字段严格校验：escalate / pace / signal 在新旧两种协议中均须合法
     parsed_escalate = False
     if "escalate" in obj:
         esc_ok, parsed_escalate = _parse_strict_bool(obj["escalate"])
         if not esc_ok:
             return _fallback("invalid_escalate_type")
 
+    pace_norm = "normal"
+    if "pace" in obj:
+        raw_pace = obj["pace"]
+        if not isinstance(raw_pace, str):
+            return _fallback(f"invalid_pace:{raw_pace}")
+        pace_cand = raw_pace.strip().lower()
+        if pace_cand not in VALID_PACES:
+            return _fallback(f"invalid_pace:{raw_pace}")
+        pace_norm = pace_cand
+
+    sig_norm = "NONE"
+    if "signal" in obj:
+        raw_sig = obj["signal"]
+        if not isinstance(raw_sig, str):
+            return _fallback(f"invalid_signal:{raw_sig}")
+        sig_cand = raw_sig.strip().upper()
+        if sig_cand not in VALID_S1_SIGNALS:
+            return _fallback(f"invalid_signal:{raw_sig}")
+        sig_norm = sig_cand
+
+    raw_sig_note = obj.get("signal_note")
+    sig_note = str(raw_sig_note).strip()[:32] if raw_sig_note is not None else ""
+
     # 新版 12 动作 + 节奏 + 4 态信号协议优先判定（当不含 playbook_id 且 act 命中 DIRECTION_ACTIONS）
     if raw_id is None and raw_dir is not None:
         dir_cand = str(raw_dir or "").strip().upper()
         if dir_cand in DIRECTION_ACTIONS:
-            pace_norm = "normal"
-            if "pace" in obj:
-                raw_pace = obj["pace"]
-                if not isinstance(raw_pace, str):
-                    return _fallback(f"invalid_pace:{raw_pace}")
-                pace_cand = raw_pace.strip().lower()
-                if pace_cand not in VALID_PACES:
-                    return _fallback(f"invalid_pace:{raw_pace}")
-                pace_norm = pace_cand
-
-            sig_norm = "NONE"
-            if "signal" in obj:
-                raw_sig = obj["signal"]
-                if not isinstance(raw_sig, str):
-                    return _fallback(f"invalid_signal:{raw_sig}")
-                sig_cand = raw_sig.strip().upper()
-                if sig_cand not in VALID_S1_SIGNALS:
-                    return _fallback(f"invalid_signal:{raw_sig}")
-                sig_norm = sig_cand
-
-            raw_sig_note = obj.get("signal_note")
-            sig_note = str(raw_sig_note).strip()[:32] if raw_sig_note is not None else ""
-
             escalate = bool(parsed_escalate or sig_norm != "NONE")
             mapped_pb = _DIRECTION_TO_LEGACY_PLAYBOOK.get(dir_cand, "HOLD_WAIT")
             if mapped_pb not in playbooks:
@@ -524,9 +541,6 @@ def parse_fast_selector_verdict(
             )
         raw_id = raw_dir
 
-    raw_pace_legacy = str(obj.get("pace") or "normal").strip().lower()
-    pace_norm_legacy = raw_pace_legacy if raw_pace_legacy in VALID_PACES else "normal"
-
     pb_id = str(raw_id or "").strip().upper()
     if pb_id == "ESCALATE_SLOW_BRAIN" and "ESCALATE_SLOW" in playbooks and pb_id not in playbooks:
         pb_id = "ESCALATE_SLOW"
@@ -547,7 +561,7 @@ def parse_fast_selector_verdict(
         else None
     )
     reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:64]
-    escalate = (pb_id == "ESCALATE_SLOW") or parsed_escalate
+    escalate = (pb_id == "ESCALATE_SLOW") or parsed_escalate or (sig_norm != "NONE")
 
     return FastSelectorVerdict(
         playbook_id=pb_id,
@@ -560,7 +574,9 @@ def parse_fast_selector_verdict(
         capture_time_s=eff_capture,
         latency_ms=eff_latency,
         escalate=escalate,
-        pace=pace_norm_legacy,
+        pace=pace_norm,
+        signal=sig_norm,
+        signal_note=sig_note,
     )
 
 
