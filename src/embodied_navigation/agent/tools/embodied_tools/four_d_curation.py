@@ -260,8 +260,14 @@ class FourDCurationLedger:
                 raw_sup = self._recent_lidar_support_fn(parsed_xyz, rad)
                 if isinstance(raw_sup, Mapping):
                     support_info = dict(raw_sup)
-                    grid_stale = bool(support_info.get("grid_stale", False))
-                    has_checked = isinstance(support_info.get("checked"), bool)
+                    stale_val = support_info.get("grid_stale")
+                    has_grid_stale = (
+                        "grid_stale" in support_info and isinstance(stale_val, bool)
+                    )
+                    has_checked = (
+                        "checked" in support_info
+                        and isinstance(support_info.get("checked"), bool)
+                    )
                     close_hits_val = support_info.get("recent_close_hits")
                     has_close_hits = (
                         "recent_close_hits" in support_info
@@ -279,7 +285,11 @@ class FourDCurationLedger:
                         and type(free_val) is int
                         and free_val >= 0
                     )
-                    if grid_stale:
+                    if not has_grid_stale:
+                        allowed = False
+                        status = "rejected_incomplete_support_check"
+                        gate_reason = "incomplete_support_check"
+                    elif stale_val is True:
                         allowed = False
                         status = "rejected_incomplete_support_check"
                         gate_reason = "stale_lidar_support"
@@ -424,8 +434,8 @@ class FourDCurationLedger:
                     matched_prev["evidence_ref"] = clean_ev_ref
                 out = dict(matched_prev)
                 out["deduplicated"] = True
-                out["sink_ok"] = True
-                out["sink_error"] = None
+                out["sink_ok"] = matched_prev.get("sink_ok", True)
+                out["sink_error"] = matched_prev.get("sink_error")
                 out["sink_skipped_dedup"] = True
                 return out
 

@@ -689,6 +689,7 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
                     pace="urgent",
                     reason_code="adversarial_fwd",
                     frame_seq=9,
+                    capture_time_s=time.monotonic(),
                 )
                 res = runner._execute_preemption(run_id, verdict, active_goto=False)
                 self.assertEqual(res["playbook_id"], "HOLD_WAIT")
@@ -756,7 +757,8 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
 
                 # 1. local_waypoint（DIAG_LEFT urgent）
                 v_diag = FastSelectorVerdict(
-                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="urgent", frame_seq=11
+                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="urgent", frame_seq=11,
+                    capture_time_s=time.monotonic(),
                 )
                 runner._execute_preemption(run_id, v_diag, active_goto=False)
                 self.assertEqual(disp.last_executed_seq, 11)
@@ -765,7 +767,8 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
 
                 # 2. turn（TURN_LEFT）
                 v_turn = FastSelectorVerdict(
-                    playbook_id="HOLD_WAIT", risk=2, direction_act="TURN_LEFT", pace="normal", frame_seq=12
+                    playbook_id="HOLD_WAIT", risk=2, direction_act="TURN_LEFT", pace="normal", frame_seq=12,
+                    capture_time_s=time.monotonic(),
                 )
                 runner._execute_preemption(run_id, v_turn, active_goto=False)
                 self.assertEqual(disp.last_executed_seq, 12)
@@ -773,7 +776,8 @@ class TestPhase5RunnerIntegrationUpgrades(unittest.TestCase):
 
                 # 3. maneuver（BACK）
                 v_back = FastSelectorVerdict(
-                    playbook_id="STEP_BACK", risk=2, direction_act="BACK", pace="cautious", frame_seq=13
+                    playbook_id="STEP_BACK", risk=2, direction_act="BACK", pace="cautious", frame_seq=13,
+                    capture_time_s=time.monotonic(),
                 )
                 runner._execute_preemption(run_id, v_back, active_goto=False)
                 self.assertEqual(disp.last_executed_seq, 13)
@@ -1108,15 +1112,16 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
 
     def test_ce02_urgent_chase_dynamic_ttc_and_exited_crossing_none(self) -> None:
         open_grid = _make_open_floor_grid(half_cells=35, res=0.10)
-        # 自车 urgent=0.90m/s 追击前方 0.72m、速度 0.75m/s 的同向动态物体 -> 检出 TTC<=0.8s 并阻断
+        # 自车 urgent=0.90m/s 追击前方 0.84m、速度 0.75m/s 的同向动态物体（c>0 真实二次方程根 TTC≈0.60s）
         chased = EgoDynamicOverlay(
             track_id="T_CHASE",
-            xyz_m=(0.72, 0.0, 0.0),
+            xyz_m=(0.84, 0.0, 0.0),
             vel_xyz_mps=(0.75, 0.0, 0.0),
             radius_m=0.30,
         )
         feas_chase = compute_action_feasibility(open_grid, [chased], (0.0, 0.0, 0.0), 0.0, radius_m=3.0)
         self.assertIsNotNone(feas_chase["FWD"]["min_ttc_s"])
+        self.assertAlmostEqual(feas_chase["FWD"]["min_ttc_s"], 0.60, delta=0.05)
         self.assertLessEqual(feas_chase["FWD"]["min_ttc_s"], 0.8)
         self.assertEqual(feas_chase["FWD"]["status"], "occupied")
         self.assertEqual(feas_chase["FWD"]["blocked_by"], "dynamic")
@@ -1185,13 +1190,7 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
                 got = disp.poll_latest_outcome()
                 if got is not None and got.verdict is not None:
                     outcomes.append(got)
-            deadline = time.monotonic() + 0.5
-            while time.monotonic() < deadline and not outcomes:
-                got = disp.poll_latest_outcome()
-                if got is not None and got.verdict is not None:
-                    outcomes.append(got)
-                else:
-                    time.sleep(0.01)
+            # 必须在停止持续提交之前就已产出至少 1 个有效胜出结果
             self.assertGreaterEqual(len(outcomes), 1)
             self.assertEqual(outcomes[-1].verdict.direction_act, "CONT")  # type: ignore[union-attr]
         finally:
@@ -1402,7 +1401,8 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
                     grid, (), (0.0, 0.0, 0.3), 0.0, turning_circle_safe=True
                 )
                 verdict = FastSelectorVerdict(
-                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="normal", frame_seq=21
+                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="normal", frame_seq=21,
+                    capture_time_s=time.monotonic(),
                 )
                 with (
                     mock.patch.object(waypoint_mailbox, "submit", side_effect=_fake_submit),
@@ -1424,12 +1424,6 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
             mailbox, run_id = self._init_mailbox(run_dir)
             receipts_path = mailbox / "receipts.jsonl"
             stop_evt = threading.Event()
-            submitted_payloads: list[dict] = []
-            real_submit = waypoint_mailbox.submit
-
-            def _capturing_submit(*args, **kwargs):
-                submitted_payloads.append(dict(kwargs))
-                return real_submit(*args, **kwargs)
 
             def _responder() -> None:
                 handled: set[int] = set()
@@ -1464,13 +1458,19 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
                     grid, (), (0.0, 0.0, 0.3), 0.0, turning_circle_safe=True
                 )
                 verdict = FastSelectorVerdict(
-                    playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", pace="urgent", frame_seq=11
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    direction_act="DIAG_LEFT",
+                    pace="urgent",
+                    frame_seq=11,
+                    capture_time_s=time.monotonic(),
                 )
-                with mock.patch.object(waypoint_mailbox, "submit", side_effect=_capturing_submit):
-                    runner._execute_preemption(run_id, verdict, active_goto=False)
-                self.assertEqual(submitted_payloads[-1]["action"], "goto")
-                self.assertEqual(submitted_payloads[-1]["extra"]["speed_limit_mps"], 0.90)
-                self.assertEqual(submitted_payloads[-1]["ttl_s"], 4.5)
+                runner._execute_preemption(run_id, verdict, active_goto=False)
+                req = json.loads((mailbox / "request.json").read_text(encoding="utf-8"))
+                self.assertEqual(req["action"], "goto")
+                self.assertEqual(req["pace"], "urgent")
+                self.assertEqual(req["speed_limit_mps"], 0.90)
+                self.assertEqual(req["ttl_s"], 4.5)
             finally:
                 stop_evt.set()
                 th.join(timeout=2.0)

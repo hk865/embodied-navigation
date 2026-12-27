@@ -128,25 +128,21 @@ class Phase5LiveRunnerTests(unittest.TestCase):
             def __init__(self) -> None:
                 self._fired = False
                 self._polls = 0
-                self.runner_ref: Phase5EmbodiedLiveRunner | None = None
+                self._captured_epoch = 0
 
-            def submit(self, *_args, **_kw) -> bool:
+            def submit(self, _payload, *, action_epoch=0, frame_seq=0) -> bool:
+                self._captured_epoch = int(action_epoch)
                 return True
 
             def poll_latest(self) -> FastSelectorVerdict | None:
                 self._polls += 1
                 if not self._fired and self._polls >= 2:
                     self._fired = True
-                    cur_epoch = (
-                        self.runner_ref._action_epoch
-                        if self.runner_ref is not None
-                        else 1
-                    )
                     return FastSelectorVerdict(
                         playbook_id="YIELD_LEFT",
                         risk=2,
                         reason_code="ped_ahead",
-                        action_epoch=cur_epoch,
+                        action_epoch=self._captured_epoch,
                         frame_seq=3,
                         latency_ms=42.0,
                     )
@@ -223,7 +219,6 @@ class Phase5LiveRunnerTests(unittest.TestCase):
                     preemption_cooldown_s=0.0,
                 )
                 stub = _PreemptStubRunner()
-                stub.runner_ref = runner
                 runner._fast_runner = stub  # type: ignore[assignment]
                 report = runner.run(max_steps=2)
             finally:

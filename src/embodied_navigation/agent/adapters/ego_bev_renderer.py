@@ -46,6 +46,7 @@ class StaticFloorGrid:
     resolution_m: float
     level_z_m: float
     source: str = "operator_grid"
+    mtime_wall_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,11 @@ def _load_chart_npz(npz_path: Path, *, source: str) -> StaticFloorGrid | None:
         return None
     if ix.size == 0 or ix.shape != iy.shape or ix.shape != code.shape:
         return None
+    mtime_wall_s: float | None = None
+    try:
+        mtime_wall_s = float(npz_path.stat().st_mtime)
+    except OSError:
+        mtime_wall_s = None
     return StaticFloorGrid(
         ix=ix,
         iy=iy,
@@ -105,6 +111,7 @@ def _load_chart_npz(npz_path: Path, *, source: str) -> StaticFloorGrid | None:
         resolution_m=resolution_m,
         level_z_m=level_z_m,
         source=source,
+        mtime_wall_s=mtime_wall_s,
     )
 
 
@@ -472,6 +479,11 @@ def _sector8_from_body(
     return sectors, min_overall
 
 
+# 覆盖驻停、倒车三档（0.15/0.22/0.30）与前向/斜向各档步速包络
+_CANDIDATE_EGO_SPEEDS: tuple[float, ...] = (0.0, 0.15, 0.22, 0.30, 0.35, 0.50, 0.62, 0.75, 0.90)
+_MAX_DENSE_SUBGRID_PAD: int = 200
+
+
 def _compute_overlay_corridor_ttc(
     ov_body: Sequence[tuple[float, float, float, float, float]],
     ux: float,
@@ -480,10 +492,9 @@ def _compute_overlay_corridor_ttc(
     robot_radius_m: float,
     wall_guard_m: float = 0.15,
 ) -> float | None:
-    """求解动作坐标系下 2.5s 时域内 2D 相对运动圆-圆二次型的最小动态碰撞时间（TTC）。"""
+    """在动作坐标系 2.5s 时域内跨多档自车速度包络求解 2D 圆-圆二次型最小动态碰撞时间（TTC）。"""
     if not ov_body:
         return None
-    v_ego = max(float(p["speed_mps"]) for p in PACE_PROFILES.values())
     horizon_s = 2.5
     min_ttc: float | None = None
     for ox_b, oy_b, vx_b, vy_b, ov_rad in ov_body:
@@ -492,117 +503,124 @@ def _compute_overlay_corridor_ttc(
         v_along = vx_b * ux + vy_b * uy
         v_cross = -vx_b * uy + vy_b * ux
         rad_sum = float(robot_radius_m) + float(ov_rad) + float(wall_guard_m)
-
-        # 以最坏情况自车速度求解 ||p_rel + v_rel * t||^2 <= rad_sum^2
-        v_rel_x = v_along - v_ego
-        v_rel_y = v_cross
-        a = v_rel_x * v_rel_x + v_rel_y * v_rel_y
-        b = 2.0 * (along * v_rel_x + cross * v_rel_y)
         c = along * along + cross * cross - rad_sum * rad_sum
-
-        ttc: float | None = None
         if c <= 0.0:
-            ttc = 0.0
-        elif a > 1e-9:
-            disc = b * b - 4.0 * a * c
-            if disc >= 0.0:
-                sqrt_d = math.sqrt(disc)
-                t_enter = (-b - sqrt_d) / (2.0 * a)
-                t_exit = (-b + sqrt_d) / (2.0 * a)
-                if t_exit >= 0.0 and t_enter <= horizon_s:
-                    ttc = max(0.0, t_enter)
+            return 0.0
 
-        if ttc is not None and (min_ttc is None or ttc < min_ttc):
-            min_ttc = ttc
+        # 枚举全包络候选自车速度，避免单一高速假定漏检低速/驻停工况下的迎面或横穿碰撞
+        for v_ego in _CANDIDATE_EGO_SPEEDS:
+            v_rel_x = v_along - v_ego
+            v_rel_y = v_cross
+            a = v_rel_x * v_rel_x + v_rel_y * v_rel_y
+            if a <= 1e-9:
+                continue
+            b = 2.0 * (along * v_rel_x + cross * v_rel_y)
+            disc = b * b - 4.0 * a * c
+            if disc < 0.0:
+                continue
+            sqrt_d = math.sqrt(disc)
+            t_enter = (-b - sqrt_d) / (2.0 * a)
+            t_exit = (-b + sqrt_d) / (2.0 * a)
+            if t_exit >= 0.0 and t_enter <= horizon_s:
+                ttc = max(0.0, t_enter)
+                if min_ttc is None or ttc < min_ttc:
+                    min_ttc = ttc
     return min_ttc
 
 
-def _mark_corridor_coverage(
-    along_arr: np.ndarray,
-    cross_arr: np.ndarray,
+def _build_local_dense_subgrid(
+    grid: StaticFloorGrid,
+    rx: float,
+    ry: float,
     *,
-    n_bins: int,
-    n_lanes: int,
-    bin_len: float,
-    lane_w: float,
+    radius_m: float,
     corridor_half_w: float,
-    half_cell: float,
-) -> np.ndarray:
-    """将带半格膨胀尺寸的栅格单元映射到二维 `(纵向格, 横向车道)` 覆盖矩阵。"""
-    covered = np.zeros((n_bins, n_lanes), dtype=bool)
-    if along_arr.size == 0:
-        return covered
-    # 用微小容差避免仅端点相切（零宽度重叠）被误计为已覆盖相邻格或车道
-    eps = min(1e-9, 0.01 * half_cell) if half_cell > 0.0 else 0.0
-    b_lo = np.maximum(0, np.floor((along_arr - half_cell + eps) / bin_len).astype(np.int32))
-    b_hi = np.minimum(n_bins - 1, np.floor((along_arr + half_cell - eps) / bin_len).astype(np.int32))
-    l_lo = np.maximum(
-        0, np.floor((cross_arr - half_cell + corridor_half_w + eps) / lane_w).astype(np.int32)
-    )
-    l_hi = np.minimum(
-        n_lanes - 1, np.floor((cross_arr + half_cell + corridor_half_w - eps) / lane_w).astype(np.int32)
-    )
-    valid = (b_lo <= b_hi) & (l_lo <= l_hi)
-    if not np.any(valid):
-        return covered
-    b_lo, b_hi = b_lo[valid], b_hi[valid]
-    l_lo, l_hi = l_lo[valid], l_hi[valid]
-    max_db = int(np.max(b_hi - b_lo))
-    max_dl = int(np.max(l_hi - l_lo))
-    for db in range(max_db + 1):
-        b_idx = b_lo + db
-        b_ok = b_idx <= b_hi
-        for dl in range(max_dl + 1):
-            l_idx = l_lo + dl
-            ok = b_ok & (l_idx <= l_hi)
-            if np.any(ok):
-                covered[b_idx[ok], l_idx[ok]] = True
-    return covered
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """在机器人局部窗口构造稠密 `int8` 源栅格切片（-1=未知，0=空地，1=障碍，障碍优先覆盖）。"""
+    res = float(grid.resolution_m)
+    pad_needed = int(math.ceil((float(radius_m) + corridor_half_w + res) / res)) + 1
+    pad = min(pad_needed, _MAX_DENSE_SUBGRID_PAD)
+    ix0 = int(math.floor(rx / res))
+    iy0 = int(math.floor(ry / res))
+    side = 2 * pad + 1
+    dense = np.full((side, side), -1, dtype=np.int8)
+
+    # 仅填充内层单元以保留外圈 1 格未知边界，防止高分辨率截断时越界误判空地
+    lo_x = ix0 - pad + 1
+    hi_x = ix0 + pad - 1
+    lo_y = iy0 - pad + 1
+    hi_y = iy0 + pad - 1
+    gix = grid.ix
+    giy = grid.iy
+    in_box = (gix >= lo_x) & (gix <= hi_x) & (giy >= lo_y) & (giy <= hi_y)
+    if np.any(in_box):
+        sx = (gix[in_box] - (ix0 - pad)).astype(np.intp)
+        sy = (giy[in_box] - (iy0 - pad)).astype(np.intp)
+        sc = grid.code[in_box]
+        free_sel = sc == 0
+        if np.any(free_sel):
+            dense[sy[free_sel], sx[free_sel]] = 0
+        occ_sel = sc == 1
+        if np.any(occ_sel):
+            dense[sy[occ_sel], sx[occ_sel]] = 1
+
+    xs_1d = (np.arange(ix0 - pad, ix0 + pad + 1, dtype=np.float64) + 0.5) * res - rx
+    ys_1d = (np.arange(iy0 - pad, iy0 + pad + 1, dtype=np.float64) + 0.5) * res - ry
+    dx_grid, dy_grid = np.meshgrid(xs_1d, ys_1d)
+    return dx_grid.ravel(), dy_grid.ravel(), dense.ravel(), res
 
 
 def _action_feasibility_from_body(
     grid: StaticFloorGrid | None,
-    fwd: np.ndarray,
-    left: np.ndarray,
-    codes: np.ndarray,
     overlays: Sequence[EgoDynamicOverlay],
     robot_xyz: Sequence[float],
     yaw_rad: float,
     *,
     radius_m: float = 5.0,
+    self_radius_m: float = 0.22,
     robot_radius_m: float = 0.30,
     wall_guard_m: float = 0.15,
     turning_circle_safe: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """基于已投影的机体系静态栅格与动态轨迹一次性评估 12 个动作的几何可行性。"""
+    """基于精确局部源栅格 Minkowski 扫掠走廊与多速度动态 TTC 一次性评估 12 个动作的几何可行性。"""
     front_env = float(robot_radius_m) + float(wall_guard_m)
     corridor_half_w = front_env
     rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
+    yaw = float(yaw_rad)
     ov_body: list[tuple[float, float, float, float, float]] = []
     for ov in overlays:
-        ox_b, oy_b = _world_to_body_xy(float(ov.xyz_m[0]) - rx, float(ov.xyz_m[1]) - ry, yaw_rad)
-        vx_b, vy_b = _world_to_body_xy(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]), yaw_rad)
+        ox_b, oy_b = _world_to_body_xy(float(ov.xyz_m[0]) - rx, float(ov.xyz_m[1]) - ry, yaw)
+        vx_b, vy_b = _world_to_body_xy(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]), yaw)
         ov_body.append((ox_b, oy_b, vx_b, vy_b, max(0.0, float(ov.radius_m))))
 
-    has_grid = grid is not None and fwd.size > 0
-    res_m = float(grid.resolution_m) if grid is not None else 0.05
-    half_cell = 0.5 * res_m
-    bin_len = max(0.10, res_m * 2.0)
-    n_bins = max(1, int(math.ceil(float(radius_m) / bin_len)))
-    n_lanes = max(3, int(math.ceil((2.0 * corridor_half_w) / max(0.15, res_m * 2.0))))
-    lane_w = (2.0 * corridor_half_w) / n_lanes
-    free_mask_all = (codes == 0) if has_grid else np.zeros(0, dtype=bool)
-    occ_mask_all = (codes == 1) if has_grid else np.zeros(0, dtype=bool)
+    has_grid = (
+        grid is not None
+        and grid.ix.size > 0
+        and math.isfinite(float(grid.resolution_m))
+        and float(grid.resolution_m) > 0.0
+    )
+    if has_grid:
+        dx, dy, vals, res_m = _build_local_dense_subgrid(
+            grid,  # type: ignore[arg-type]
+            rx,
+            ry,
+            radius_m=float(radius_m),
+            corridor_half_w=corridor_half_w,
+        )
+    else:
+        dx = dy = np.zeros(0, dtype=np.float64)
+        vals = np.zeros(0, dtype=np.int8)
+        res_m = 0.0
 
     result: dict[str, dict[str, Any]] = {}
     for dir_name, angle_deg in DIRECTION_ANGLES_DEG.items():
-        theta = math.radians(angle_deg)
-        ux = math.cos(theta)
-        uy = math.sin(theta)
+        theta_b = math.radians(angle_deg)
+        ux_b = math.cos(theta_b)
+        uy_b = math.sin(theta_b)
         min_ttc_s = _compute_overlay_corridor_ttc(
             ov_body,
-            ux,
-            uy,
+            ux_b,
+            uy_b,
             robot_radius_m=float(robot_radius_m),
             wall_guard_m=float(wall_guard_m),
         )
@@ -610,47 +628,38 @@ def _action_feasibility_from_body(
         obs_free_depth_m = 0.0
         static_occ_dist_m: float | None = None
         if has_grid:
-            along = fwd * ux + left * uy
-            cross = -fwd * uy + left * ux
-            in_corridor = (
-                (along + half_cell >= 0.0)
-                & (along - half_cell <= float(radius_m))
-                & (np.abs(cross) <= corridor_half_w + half_cell)
+            theta_world = yaw + theta_b
+            ux = math.cos(theta_world)
+            uy = math.sin(theta_world)
+            vx = -uy
+            vy = ux
+            # 正方形栅格在任意航向角上的精确 Minkowski 投影半宽（0°/90° 为 0.5*res，45° 为 0.7071*res）
+            h_theta = 0.5 * res_m * (abs(ux) + abs(uy))
+            a_c = dx * ux + dy * uy
+            c_c = dx * vx + dy * vy
+            abs_c = np.abs(c_c)
+
+            occ_hit = (
+                (vals == 1)
+                & (abs_c <= corridor_half_w + h_theta + 1e-9)
+                & (a_c + h_theta > float(self_radius_m))
+                & (a_c - h_theta <= float(radius_m))
             )
-            occ_sel = in_corridor & occ_mask_all
-            occ_along = along[occ_sel]
-            occ_cross = cross[occ_sel]
-            if occ_along.size > 0:
-                static_occ_dist_m = float(np.min(np.maximum(0.0, occ_along - half_cell)))
-            free_sel = in_corridor & free_mask_all
-            free_along = along[free_sel]
-            free_cross = cross[free_sel]
-            if free_along.size > 0:
-                free_grid = _mark_corridor_coverage(
-                    free_along,
-                    free_cross,
-                    n_bins=n_bins,
-                    n_lanes=n_lanes,
-                    bin_len=bin_len,
-                    lane_w=lane_w,
-                    corridor_half_w=corridor_half_w,
-                    half_cell=half_cell,
-                )
-                occ_grid = _mark_corridor_coverage(
-                    occ_along,
-                    occ_cross,
-                    n_bins=n_bins,
-                    n_lanes=n_lanes,
-                    bin_len=bin_len,
-                    lane_w=lane_w,
-                    corridor_half_w=corridor_half_w,
-                    half_cell=half_cell,
-                )
-                bin_all_lanes_free = np.all(free_grid, axis=1) & (~np.any(occ_grid, axis=1))
-                for b_idx in range(n_bins):
-                    if not bin_all_lanes_free[b_idx]:
-                        break
-                    obs_free_depth_m = min(float(radius_m), (b_idx + 1) * bin_len)
+            if np.any(occ_hit):
+                static_occ_dist_m = float(np.min(np.maximum(0.0, a_c[occ_hit] - h_theta)))
+
+            corridor_interior = (
+                (abs_c < corridor_half_w + h_theta - 1e-9)
+                & (a_c > 0.0)
+                & (a_c - h_theta <= float(radius_m))
+            )
+            in_free = (vals == 0) & corridor_interior
+            if np.any(in_free):
+                non_free = (vals != 0) & corridor_interior
+                if np.any(non_free):
+                    obs_free_depth_m = float(np.min(np.maximum(0.0, a_c[non_free] - h_theta)))
+                else:
+                    obs_free_depth_m = float(radius_m)
 
         # 扣除机器人前向安全包络，确保到达步长终点时车体前缘不探入未知区或墙体缓冲带
         free_step_cap = max(0.0, obs_free_depth_m - front_env)
@@ -753,13 +762,11 @@ def _analyze_grid_geometry_single_pass(
     sector8, _ = _sector8_from_body(occ_dist, occ_bearing)
     feasibility = _action_feasibility_from_body(
         grid,
-        fwd,
-        left,
-        codes,
         overlays,
         robot_xyz,
         yaw_rad,
         radius_m=radius_m,
+        self_radius_m=self_radius_m,
         robot_radius_m=robot_radius_m,
         wall_guard_m=wall_guard_m,
         turning_circle_safe=turning_circle_safe,
@@ -774,25 +781,19 @@ def compute_action_feasibility(
     yaw_rad: float,
     *,
     radius_m: float = 5.0,
+    self_radius_m: float = 0.22,
     robot_radius_m: float = 0.30,
     wall_guard_m: float = 0.15,
     turning_circle_safe: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """计算 12 个快选动作在机体系膨胀走廊与动态预测下的可行性与安全步长上限。"""
-    corridor_half_w = float(robot_radius_m) + float(wall_guard_m)
-    res_pad = float(grid.resolution_m) if grid is not None else 0.0
-    fwd, left, _dist, codes = _project_grid_to_body_window(
-        grid, robot_xyz, yaw_rad, max_xy_m=float(radius_m) + corridor_half_w + res_pad
-    )
+    """计算 12 个快选动作在精确源栅格膨胀走廊与多速度动态 TTC 下的可行性与安全步长上限。"""
     return _action_feasibility_from_body(
         grid,
-        fwd,
-        left,
-        codes,
         overlays,
         robot_xyz,
         yaw_rad,
         radius_m=radius_m,
+        self_radius_m=self_radius_m,
         robot_radius_m=robot_radius_m,
         wall_guard_m=wall_guard_m,
         turning_circle_safe=turning_circle_safe,
