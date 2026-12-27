@@ -11,16 +11,22 @@ from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, git
 
 
-def _row(tracks, i, *, ident, kind, anchor, location, evidence, moving="unknown",
-         trust="solid", severity="warning", **detail):
-    x, y, z = map(float, location)
-    stamp = int(tracks["stamp_ns"][i])
-    t = (stamp - int(tracks["stamp_ns"][0])) / 1e9
+def outdoor_event(stamps, i, *, ident, kind, anchor, xyz, evidence, moving="unknown",
+                  trust="solid", severity="warning", **detail):
+    """输入统一为场地右手米制三维坐标。时间相对于传感器首帧。"""
+    x, y, z = map(float, xyz)
+    stamp = int(stamps[i])
+    t = (stamp - int(stamps[0])) / 1e9
     return dict(event_id=ident, kind=kind, movability=moving, optical_trust=trust, ghost_kind=None,
-                xyz_m=[x, -y, z], anchor=anchor, floor_id=0, room_id="outdoor",
+                xyz_m=[x, y, z], anchor=anchor, floor_id=0, room_id="outdoor",
                 sim_time_s=t, physical_effect_s=t, first_visible_s=None, first_reported_s=None,
                 frame_index=int(i), source_stamp_ns=stamp, severity=severity, evidence_ref=evidence,
                 visibility="global" if kind == "rain" else "unverified", visible_evidence_ref=None, **detail)
+
+
+def _row(tracks, i, *, location, **detail):
+    x, y, z = location
+    return outdoor_event(tracks["stamp_ns"], i, xyz=(x, -y, z), **detail)
 
 
 def _contacts(tracks, bindings, callbacks):

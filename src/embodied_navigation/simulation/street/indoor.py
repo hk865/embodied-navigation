@@ -14,7 +14,8 @@ from .indoor_render import render_habitat, render_hospital
 from .launch import check_volume, freeze, interrupt
 
 
-class RoomRecording:
+class RgbdRecording:
+    """室内与街角共用的原始彩深帧、时间和静音预览写入器。"""
     def __init__(self, directory, config):
         self.root = directory
         self.cfg = config
@@ -27,7 +28,7 @@ class RoomRecording:
 
         width, height = self.cfg["image_size"]
         if color.shape != (height, width, 3) or depth.shape != (height, width):
-            raise ValueError("室内彩深分辨率不匹配")
+            raise ValueError("彩深分辨率不匹配")
         valid = np.isfinite(depth) & (depth > 0)
         if not valid.any() or color.std() < 1:
             raise ValueError(f"空图或无有效深度，帧 {index}")
@@ -73,7 +74,7 @@ def run_indoor(name, dataset):
         cfg = load_json(directory / "config/indoor.json")
         room = cfg["rooms"][name]
         record.update(source=room["source"], fps=cfg["fps"], rig_height_m=cfg["rig_height_m"])
-        writer = RoomRecording(directory, cfg)
+        writer = RgbdRecording(directory, cfg)
         if name == "hospital":
             from embodied_navigation.simulation.dynanav.capture.scene import start_simulation_app
 

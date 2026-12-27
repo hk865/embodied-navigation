@@ -18,7 +18,7 @@ class ScenarioSchemaTests(unittest.TestCase):
     def test_real_cases(self):
         schema = load_json(CONFIG / "scenario.schema.json")
         Draft202012Validator.check_schema(schema)
-        for name in ("community", "corner", "district"):
+        for name in ("community", "corner", "district", "errands", "storefront"):
             with self.subTest(name=name):
                 validate_scenario(CONFIG, load_json(CONFIG / (name + ".json")))
 

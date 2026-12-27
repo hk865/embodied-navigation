@@ -3,8 +3,53 @@
   "title": "街道仿真剧本",
   "description": "仅供仿真编排与离线评测。任务指令须单独交付，场景绑定、事件时间、实体和评分目标不得传给智能体。",
   "type": "object",
-  "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}, {"$ref": "#/$defs/errands"}],
+  "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}, {"$ref": "#/$defs/errands"},
+            {"$ref": "#/$defs/storefront"}],
   "$defs": {
+    "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "actor_pose": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+    "camera_track": {
+      "type": "object", "required": ["eye_m", "look_m", "focal_mm", "frames"],
+      "properties": {
+        "eye_m": {"$ref": "#/$defs/position"}, "look_m": {"$ref": "#/$defs/position"},
+        "focal_mm": {"type": "number", "exclusiveMinimum": 0}, "frames": {"$ref": "#/$defs/count"}
+      }
+    },
+    "storefront": {
+      "type": "object", "additionalProperties": false,
+      "required": ["stage", "seed", "fps", "image_size", "sign", "fall", "parcel"],
+      "properties": {
+        "stage": {"const": "storefront"}, "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "fps": {"const": 30}, "image_size": {"const": [1280, 720]},
+        "sign": {
+          "type": "object", "additionalProperties": false, "required": ["name", "number", "xyz_m"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^[A-Z][A-Z ]{2,17}$"},
+            "number": {"type": "string", "pattern": "^[0-9]{2}$"}, "xyz_m": {"$ref": "#/$defs/position"}
+          }
+        },
+        "fall": {
+          "$ref": "#/$defs/camera_track", "unevaluatedProperties": false,
+          "required": ["walker", "staff", "visitor"],
+          "properties": {
+            "frames": {"const": 284}, "walker": {"$ref": "#/$defs/actor_pose"},
+            "staff": {"$ref": "#/$defs/actor_pose"}, "visitor": {"$ref": "#/$defs/actor_pose"}
+          }
+        },
+        "parcel": {
+          "$ref": "#/$defs/camera_track", "unevaluatedProperties": false,
+          "required": ["seat_m", "pavement_m", "pickup_deg", "depart_deg", "scale", "grip_frame",
+                       "join_frame", "turn_frame", "blend_frames"],
+          "properties": {
+            "seat_m": {"$ref": "#/$defs/position"}, "pavement_m": {"type": "number"},
+            "pickup_deg": {"type": "number"}, "depart_deg": {"type": "number"},
+            "scale": {"type": "number", "exclusiveMinimum": 0},
+            "grip_frame": {"$ref": "#/$defs/count"}, "join_frame": {"$ref": "#/$defs/count"},
+            "turn_frame": {"$ref": "#/$defs/count"}, "blend_frames": {"$ref": "#/$defs/count"}
+          }
+        }
+      }
+    },
     "story": {
       "type": "object",
       "additionalProperties": false,

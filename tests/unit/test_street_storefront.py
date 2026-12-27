@@ -1,0 +1,71 @@
+"""检验商铺动作的离线几何和时钟。用反例覆盖遮挡、异步与无事发生。"""
+
+import unittest
+
+import numpy as np
+
+from embodied_navigation.common.geometry.camera import PinholeCamera
+from embodied_navigation.simulation.street.body_collision import surface_hull, verify_motion
+from embodied_navigation.simulation.street.storefront_review import events, observed_surface
+
+
+class StorefrontTests(unittest.TestCase):
+    def test_static_or_missing_colliders_do_not_prove_motion(self):
+        row = dict(first_hit=True, last_hit=True, last_at_initial_site=False,
+                   initial_site_left=2, min_z_m=0.79, max_z_m=1.5)
+        moving = {"Porter": row.copy(), "Parcel": row.copy()}
+        self.assertTrue(verify_motion("parcel", moving, 0.3))
+        self.assertFalse(verify_motion("keep", moving, 0.3))
+        moving["Parcel"].update(last_at_initial_site=True, initial_site_left=0)
+        self.assertFalse(verify_motion("parcel", moving, 0.3))
+        self.assertTrue(verify_motion("keep", moving, 0.3))
+        del moving["Porter"]
+        self.assertFalse(verify_motion("keep", moving, 0.3))
+        humans = {name: row.copy() for name in ("Walker", "Staff", "Visitor")}
+        humans["Visitor"].update(max_z_m=2.0)
+        self.assertTrue(verify_motion("fall", humans, 0.34))
+        humans["Visitor"].update(min_z_m=1.9)
+        self.assertFalse(verify_motion("fall", humans, 0.34))
+
+    def test_deformed_depth_is_occlusion_sensitive(self):
+        cam = PinholeCamera(10, 10, 4, 4)
+        depth = np.full((9, 9), 2.0)
+        p = np.array([[0, 0, -2], [0, 0, -2], [0.2, 0, -2], [0, 0, 2], [3, 0, -2]], dtype=float)
+        self.assertEqual(observed_surface(p, np.eye(4), cam, depth), 2)
+        depth[4, 4] = 1
+        self.assertEqual(observed_surface(p, np.eye(4), cam, depth), 1)
+        depth[4, 5] = np.inf
+        self.assertEqual(observed_surface(p, np.eye(4), cam, depth), 0)
+
+    def test_fall_not_backdated_to_first_animation_frame(self):
+        time = np.arange(5) * 100000000
+        head = np.array([[2, -5, z] for z in (1.9, 1.5, 0.62, 0.65, 1.9)])
+        hip = np.array([[2, -5, z] for z in (1.2, 1.1, 0.43, 0.43, 1.2)])
+        tracks = {"Visitor": hip, "head": head}
+        fall, recovery = events(time, {"visitor": [2, -5, 0.34, -101]}, tracks, [40, 49, 24, 25, 0])
+        self.assertEqual(fall["xyz_m"], [2, -5, 0.43])
+        self.assertEqual(fall["physical_effect_s"], 0.2)
+        self.assertEqual(fall["first_visible_s"], 0.3)
+        self.assertIsNone(fall["first_reported_s"])
+        self.assertIsNone(recovery["first_visible_s"])
+        self.assertEqual(recovery["sim_time_s"], 0.4)
+
+    def test_kept_case_and_no_visibility_before_departure(self):
+        time = np.arange(4) * 100000000
+        bag = np.array([[0, 0, 1], [0, 0, 1.1], [0.8, 0, 1.1], [1.2, 0, 1.2]])
+        self.assertFalse(events(time, {}, {"Parcel": np.ones_like(bag)}, [50] * 4))
+        lift, leave = events(time, {}, {"Parcel": bag}, [100, 0, 30, 12])
+        self.assertIsNone(lift["first_visible_s"])
+        self.assertEqual(leave["first_visible_s"], 0.2)
+        self.assertEqual(leave["anchor"], "parcel_center")
+
+    def test_sampled_convex_surface_normals_face_out(self):
+        cloud = np.random.default_rng(4).normal(size=(1000, 3))
+        cloud /= np.linalg.norm(cloud, axis=1, keepdims=True)
+        vertices, faces, planes = surface_hull(cloud)
+        a, b, c = vertices[faces].transpose(1, 0, 2)
+        self.assertLessEqual(len(vertices), 32)
+        self.assertLessEqual(len(faces), 60)
+        self.assertTrue(np.all(np.sum(np.cross(b-a, c-a) * planes[:, :3], axis=1) > 0))
+        self.assertTrue(np.all(planes[:, 3] < 0))
+        self.assertAlmostEqual(vertices[:, 2].max(), cloud[:, 2].max())

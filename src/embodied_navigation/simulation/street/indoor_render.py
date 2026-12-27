@@ -73,15 +73,14 @@ def render_habitat(dataset, room, cfg, record, output):
     return poses
 
 
-def render_hospital(app, asset, room, cfg, record, output):
-    """在 USD 会话层放置相机，原始医院及其引用的资源保持只读。"""
-    import omni.replicator.core as rep
+def open_metric_stage(app, asset):
+    """挂载米制舞台。相机和物理检查只写会话层。"""
     import omni.usd
-    from pxr import Gf, UsdGeom
+    from pxr import UsdGeom
 
     ctx = omni.usd.get_context()
     if not ctx.open_stage(str(asset)):
-        raise RuntimeError("无法打开医院场景")
+        raise RuntimeError("无法打开场景")
     for _ in range(240):
         app.update()
         if not ctx.get_stage_loading_status()[2]:
@@ -91,10 +90,17 @@ def render_hospital(app, asset, room, cfg, record, output):
             or UsdGeom.GetStageMetersPerUnit(stage) != 1 or str(UsdGeom.GetStageUpAxis(stage)) != "Z"):
         raise RuntimeError("舞台载入未完成、组合有误或坐标约定发生变化")
     stage.SetEditTarget(stage.GetSessionLayer())
+    return stage
+
+
+def attach_rgbd(stage, cfg, focal_mm):
+    import omni.replicator.core as rep
+    from pxr import Gf, UsdGeom
+
     camera = UsdGeom.Camera.Define(stage, "/DeliveryCamera")
     transform = camera.AddTransformOp()
     w, h = cfg["image_size"]
-    camera.GetFocalLengthAttr().Set(18)
+    camera.GetFocalLengthAttr().Set(focal_mm)
     camera.GetHorizontalApertureAttr().Set(36)
     camera.GetVerticalApertureAttr().Set(36*h/w)
     camera.GetClippingRangeAttr().Set(Gf.Vec2f(0.05, 350))
@@ -104,6 +110,16 @@ def render_hospital(app, asset, room, cfg, record, output):
     depth = rep.AnnotatorRegistry.get_annotator("distance_to_image_plane")
     rgb.attach([product])
     depth.attach([product])
+    return product, transform, rgb, depth
+
+
+def render_hospital(app, asset, room, cfg, record, output):
+    """在 USD 会话层放置相机，原始医院及其引用的资源保持只读。"""
+    import omni.replicator.core as rep
+    from pxr import Gf
+
+    stage = open_metric_stage(app, asset)
+    product, transform, rgb, depth = attach_rgbd(stage, cfg, 18)
     poses = np.array(list(indoor_poses(room["at"], np.asarray(room["look"]), cfg)))
     record.update(asset_sha256=sha256_file(asset), engine="Isaac Sim", connected=None)
     for i, pose in enumerate(poses):
