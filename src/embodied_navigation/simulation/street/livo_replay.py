@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -45,71 +44,15 @@ def _live(*children):
         raise RuntimeError("录包或前端提前退出，请检查进程日志")
 
 
-def packet_order(messages):
-    """保留全部 CDR、消息头、时钟与原有次序，只在接收墙钟索引上把相邻大包分开。"""
-    previous = last_large = 0
-    for topic, data, received in messages:
-        stamp = max(previous, received)
-        if topic in (SCAN, RGB):
-            stamp = max(stamp, last_large + 15_000_000)
-            last_large = stamp
-        yield topic, data, stamp, stamp - received
-        previous = stamp + 1
-
-
-def _indexed(source, folder, audit):
-    """原生一批可能连续吐出两次完整扫描。回放前只调整副本的调度索引，逐条复查字节与次序。"""
-    import rosbag2_py as bag
-
-    def rows(reader):
-        while reader.has_next():
-            yield reader.read_next()
-
-    def open_bag(path):
-        reader = bag.SequentialReader()
-        reader.open(bag.StorageOptions(uri=str(path), storage_id="mcap"), bag.ConverterOptions())
-        reader.set_filter(bag.StorageFilter(topics=INPUTS))
-        return reader
-
-    target = folder / "inputs"
-    reader = open_bag(source / "sensors")
-    writer = bag.SequentialWriter()
-    writer.open(bag.StorageOptions(uri=str(target), storage_id="mcap",
-                                  storage_config_uri=str(folder / "config/recording.yaml")), bag.ConverterOptions())
-    counts = dict.fromkeys(INPUTS, 0)
-    max_delay = 0
-    checks = []
-    try:
-        for item in reader.get_all_topics_and_types():
-            if item.name in counts:
-                writer.create_topic(item)
-        for name, data, stamp, delay in packet_order(rows(reader)):
-            writer.write(name, data, stamp)
-            max_delay = max(max_delay, delay)
-            counts[name] += 1
-            checks.append((name, stamp, sha256(data).digest()))
-    finally:
-        reader.close()
-        writer.close()
-    back = open_bag(target)
-    try:
-        if (counts != {k: audit["stamps"][k]["received"] for k in counts} or
-                checks != [(key, t, sha256(data).digest()) for key, data, t in rows(back)]):
-            raise RuntimeError("回放索引与源消息字节或顺序不符")
-    finally:
-        back.close()
-    return dict(counts=counts, max_receive_delay_ns=max_delay, same_order_and_bytes=True)
-
-
-def _play(folder, domain, prefix, meta):
-    local = dict(ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST", ROS_LOG_DIR=str(folder / "ros_logs"))
+def _play(source, folder, domain, prefix, meta):
+    # 本机发现模式会隐式加回默认共享内存传输。显式用冻结的本机回环配置，不改变系统或原生在线配置。
+    local = dict(ROS_AUTOMATIC_DISCOVERY_RANGE="SYSTEM_DEFAULT", ROS_LOG_DIR=str(folder / "ros_logs"),
+                 FASTRTPS_DEFAULT_PROFILES_FILE=str(folder / "config/replay_local.xml"))
     clock = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                  FASTDDS_BUILTIN_TRANSPORTS="UDPv4", **local)
     env = dict(recorder_environment(domain, prefix), **local)
-    player = dict(env)
-    player.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
     # 播放器遇到未注册的自定义消息只警告并跳过。提前核对包路径，避免缺扫描时图像队列溢出。
-    package = subprocess.check_output(["ros2", "pkg", "prefix", "dynanav_sensor_msgs"], env=player, text=True)
+    package = subprocess.check_output(["ros2", "pkg", "prefix", "dynanav_sensor_msgs"], env=env, text=True)
     if Path(package.strip()).resolve() != (prefix / "install/ros").resolve():
         raise RuntimeError("播放进程没有使用指定的完整扫描消息包")
     observer = folder / "observer"
@@ -120,7 +63,7 @@ def _play(folder, domain, prefix, meta):
     record = ["ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "134217728",
               "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
               "-o", str(folder / "estimates"), "--topics", *OUTPUTS]
-    play = ["ros2", "bag", "play", str(folder / "inputs"), "--disable-keyboard-controls",
+    play = ["ros2", "bag", "play", str(source / "sensors"), "--disable-keyboard-controls",
             "--delay", "2", "--read-ahead-queue-size", "256", "--topics", *INPUTS]
     meta.update(commands=[frontend, record, play])
     with _child(frontend, folder / "observer.log", clock, signal.SIGTERM) as mapper:
@@ -135,7 +78,7 @@ def _play(folder, domain, prefix, meta):
                 or {launch["clock_input"], *launch["sensor_inputs"]} != set(INPUTS)):
             raise ValueError("原生前端订阅与只读回放不符")
         with _child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
-            with _child(play, folder / "player.log", player, signal.SIGINT) as reader:
+            with _child(play, folder / "player.log", env, signal.SIGINT) as reader:
                 while reader.poll() is None:
                     _live(mapper, writer)
                     time.sleep(0.1)
@@ -188,13 +131,12 @@ def replay(source: Path, domain: int, prefix: Path):
     meta = freeze(folder)
     meta.update(source_bag=source.name + "/sensors", source_commit=ref["commit"], files=files,
                 calibration="config/camera.json", ground_truth=None, ros_domain_id=domain, sensors=INPUTS,
-                estimates="estimates/", clock="仅调整副本的接收墙钟间隔，消息头和时钟保留原生仿真纳秒",
+                estimates="estimates/", clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
                 frames="原生 LIO 同戳云和位姿，后视觉位姿与状态只作独立核查")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         meta["original"] = _freeze_input(source, folder / "config")
-        meta["index"] = _indexed(source, folder, audit)
-        _play(folder, domain, prefix.resolve(), meta)
+        _play(source, folder, domain, prefix.resolve(), meta)
         meta["status"] = "played"
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
