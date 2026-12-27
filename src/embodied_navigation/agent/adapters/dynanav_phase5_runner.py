@@ -267,8 +267,11 @@ class Phase5EmbodiedLiveRunner:
         self.__latest_static_grid: StaticFloorGrid | None = None
         self._latest_static_grid_mono: float | None = None
         self._last_static_grid_sig: tuple[Any, ...] | None = None
+        self._static_grid_history_mono: dict[tuple[Any, ...], float] = {}
+        self._static_grid_invalid_sigs: set[tuple[Any, ...]] = set()
         self._last_obs_source_mono: float | None = None
         self._last_obs_sig: tuple[Any, ...] | None = None
+        self._obs_file_mono_by_sig: dict[tuple[int, str], float] = {}
         self._latest_sector_clearance: dict[str, float | None] = {}
         self._latest_sector8_clearance: dict[str, float | None] = {}
         self._latest_action_feasibility: dict[str, dict[str, Any]] = {}
@@ -539,6 +542,15 @@ class Phase5EmbodiedLiveRunner:
             digest,
         )
         mtime = getattr(grid, "mtime_wall_s", None)
+        # 在查表前先把当前栅格上可能发生的外部老化同步进历史表，防止经由 None/未来值切换后重置年龄。
+        hist_mono = self._static_grid_history_mono.get(content_sig)
+        if content_sig == self._last_static_grid_sig and self._latest_static_grid_mono is not None:
+            hist_mono = (
+                self._latest_static_grid_mono
+                if hist_mono is None
+                else min(hist_mono, self._latest_static_grid_mono)
+            )
+            self._static_grid_history_mono[content_sig] = hist_mono
         if mtime is not None:
             now_wall = time.time()
             if (
@@ -548,18 +560,30 @@ class Phase5EmbodiedLiveRunner:
                 or float(mtime) <= 0.0
                 or float(mtime) > now_wall
             ):
+                # 仅标记该内容摘要当前处于无效时间源状态，保留历史单调时间戳。
+                self._static_grid_invalid_sigs.add(content_sig)
                 self._latest_static_grid_mono = None
                 self._last_static_grid_sig = content_sig
                 return
+            self._static_grid_invalid_sigs.discard(content_sig)
             derived_mono = time.monotonic() - (now_wall - float(mtime))
-            if content_sig == self._last_static_grid_sig and self._latest_static_grid_mono is not None:
-                self._latest_static_grid_mono = min(self._latest_static_grid_mono, derived_mono)
-            else:
-                self._latest_static_grid_mono = derived_mono
+            eff_mono = derived_mono if hist_mono is None else min(hist_mono, derived_mono)
+            if content_sig not in self._static_grid_history_mono and len(self._static_grid_history_mono) >= 64:
+                self._static_grid_history_mono.pop(next(iter(self._static_grid_history_mono)))
+            self._static_grid_history_mono[content_sig] = eff_mono
+            self._latest_static_grid_mono = eff_mono
             self._last_static_grid_sig = content_sig
             return
-        if content_sig != self._last_static_grid_sig:
-            self._latest_static_grid_mono = time.monotonic()
+        if content_sig in self._static_grid_invalid_sigs:
+            self._latest_static_grid_mono = None
+        elif hist_mono is not None:
+            self._latest_static_grid_mono = hist_mono
+        else:
+            now_m = time.monotonic()
+            if len(self._static_grid_history_mono) >= 64:
+                self._static_grid_history_mono.pop(next(iter(self._static_grid_history_mono)))
+            self._static_grid_history_mono[content_sig] = now_m
+            self._latest_static_grid_mono = now_m
         self._last_static_grid_sig = content_sig
 
     def _resolve_observation_capture_mono(self, obs: dict[str, Any] | None) -> float | None:
@@ -577,6 +601,7 @@ class Phase5EmbodiedLiveRunner:
                     return None
                 mono = time.monotonic() - (now_wall - val)
                 self._last_obs_source_mono = mono
+                self._last_obs_sig = None
                 return mono
         obs_path = self.mailbox / "observation.json"
         try:
@@ -587,11 +612,17 @@ class Phase5EmbodiedLiveRunner:
         if int(st.st_mtime_ns) <= 0 or int(st.st_mtime_ns) > now_wall_ns:
             return None
         sig = (int(st.st_mtime_ns), json.dumps(obs, sort_keys=True, separators=(",", ":")))
-        if sig != self._last_obs_sig:
+        # 按文件签名跨显式时间戳切换复用既有单调时间戳，避免回切旧文件时刷新年龄。
+        cached_mono = self._obs_file_mono_by_sig.get(sig)
+        if cached_mono is None:
             age_s = (now_wall_ns - int(st.st_mtime_ns)) / 1e9
-            self._last_obs_source_mono = time.monotonic() - age_s
-            self._last_obs_sig = sig
-        return self._last_obs_source_mono
+            cached_mono = time.monotonic() - age_s
+            if len(self._obs_file_mono_by_sig) >= 64:
+                self._obs_file_mono_by_sig.pop(next(iter(self._obs_file_mono_by_sig)))
+            self._obs_file_mono_by_sig[sig] = cached_mono
+        self._last_obs_sig = sig
+        self._last_obs_source_mono = cached_mono
+        return cached_mono
 
     def _is_verdict_time_fresh(self, verdict: FastSelectorVerdict, *, max_age_s: float = 2.0) -> bool:
         """核验快选结论采样时间与源观测年龄（无条件拒绝 NaN/零/负值/未来值与过期帧）。"""

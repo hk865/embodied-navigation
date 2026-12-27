@@ -322,6 +322,63 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
             finally:
                 disp2.close()
 
+    def test_r2_05b_file_to_explicit_to_same_file_preserves_stale_age(self) -> None:
+        """文件 mtime -> 显式墙钟 -> 回切同一旧文件时，必须复用旧单调时间戳并拒绝新鲜度校验。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, _run_id = _init_mailbox(run_dir)
+            obs_path = mailbox / "observation.json"
+            old_wall = time.time() - 3.2
+            os.utime(obs_path, (old_wall, old_wall))
+
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Test R2-05b",
+                planner=_DummyPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                enable_fast_preemption=True,
+                preemption_cooldown_s=0.0,
+            )
+            obs_a = waypoint_mailbox.read_observation(mailbox)
+            assert obs_a is not None
+            # 第 1 步：无显式墙钟键，按旧文件 mtime 建立缓存时间戳
+            m_a1 = runner._resolve_observation_capture_mono(obs_a)
+            self.assertIsNotNone(m_a1)
+            assert m_a1 is not None
+            self.assertGreaterEqual(time.monotonic() - m_a1, 3.0)
+
+            # 第 2 步：切到带新鲜显式墙钟键的观测
+            obs_b = {**obs_a, "updated_wall_s": time.time()}
+            m_b = runner._resolve_observation_capture_mono(obs_b)
+            self.assertIsNotNone(m_b)
+            assert m_b is not None
+            self.assertLess(time.monotonic() - m_b, 0.5)
+
+            # 第 3 步：回切未变化的旧文件，必须命中原单调时间戳并拒绝两类 verdict
+            m_a2 = runner._resolve_observation_capture_mono(obs_a)
+            self.assertEqual(m_a2, m_a1)
+            self.assertEqual(runner._last_obs_source_mono, m_a1)
+            assert m_a2 is not None
+            self.assertGreaterEqual(time.monotonic() - m_a2, 3.0)
+
+            v_old = FastSelectorVerdict(
+                playbook_id="HOLD_WAIT",
+                risk=2,
+                action_epoch=runner._action_epoch,
+                frame_seq=1,
+                capture_time_s=m_a2,
+            )
+            v_now = FastSelectorVerdict(
+                playbook_id="HOLD_WAIT",
+                risk=2,
+                action_epoch=runner._action_epoch,
+                frame_seq=2,
+                capture_time_s=time.monotonic(),
+            )
+            self.assertFalse(runner._is_verdict_time_fresh(v_old))
+            self.assertFalse(runner._is_verdict_time_fresh(v_now))
+
     def test_r2_06_cancel_failure_completed_false_and_safe_cont_no_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
@@ -646,6 +703,59 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
             self.assertNotEqual(runner._last_static_grid_sig, sig_a)
             assert runner._latest_static_grid_mono is not None
             self.assertGreater(runner._latest_static_grid_mono, aged_perm)
+
+    def test_r2_09b_stale_to_invalid_future_to_fresh_mtime_cannot_rejuvenate_identical_grid(self) -> None:
+        """同内容栅格经陈旧 -> 未来 -> 无 mtime -> 当下 mtime 切换后，不得洗白陈旧年龄。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            _init_mailbox(run_dir)
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Test R2-09b",
+                planner=_DummyPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+            )
+            base_grid = _make_open_grid(half_cells=15, res=0.10, level_z_m=0.3)
+
+            def _clone_with_mtime(mtime_wall_s: float | None) -> StaticFloorGrid:
+                return StaticFloorGrid(
+                    ix=base_grid.ix.copy(),
+                    iy=base_grid.iy.copy(),
+                    code=base_grid.code.copy(),
+                    resolution_m=base_grid.resolution_m,
+                    level_z_m=base_grid.level_z_m,
+                    mtime_wall_s=mtime_wall_s,
+                )
+
+            # 第 1 步：写入陈旧 mtime 栅格并记录单调时间戳
+            runner._latest_static_grid = _clone_with_mtime(time.time() - 25.0)
+            old_mono = runner._latest_static_grid_mono
+            self.assertIsNotNone(old_mono)
+            res_old = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="stale_step1")
+            self.assertFalse(res_old["allowed"])
+            self.assertTrue(res_old["support_check"]["grid_stale"])
+
+            # 第 2 步：写入同内容未来 mtime 栅格，必须置空单调时间戳并拒检
+            runner._latest_static_grid = _clone_with_mtime(time.time() + 60.0)
+            self.assertIsNone(runner._latest_static_grid_mono)
+            res_fut = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="future_step2")
+            self.assertFalse(res_fut["allowed"])
+            self.assertFalse(res_fut["support_check"]["checked"])
+
+            # 第 3 步：写入同内容无 mtime 栅格，因仍处于无效标记态必须继续置空并拒检
+            runner._latest_static_grid = _clone_with_mtime(None)
+            self.assertIsNone(runner._latest_static_grid_mono)
+            res_none = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="none_step3")
+            self.assertFalse(res_none["allowed"])
+            self.assertFalse(res_none["support_check"]["checked"])
+
+            # 第 4 步：写入同内容当下 mtime 栅格，必须沿用第 1 步的陈旧时间戳并继续拦截
+            runner._latest_static_grid = _clone_with_mtime(time.time())
+            self.assertEqual(runner._latest_static_grid_mono, old_mono)
+            res_now = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="fresh_step4")
+            self.assertFalse(res_now["allowed"])
+            self.assertTrue(res_now["support_check"]["grid_stale"])
 
     def test_r2_10_dedup_event_preserves_sink_failure(self) -> None:
         def _boom(_payload: dict) -> None:
