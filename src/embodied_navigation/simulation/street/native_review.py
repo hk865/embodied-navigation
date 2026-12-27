@@ -1,5 +1,6 @@
 """离线读取原生接触、姿态与到达记录。只供评测使用，不能作为导航端口。"""
 
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +40,9 @@ def review_native_motion(native: Path):
     submitted = [x["seq"] for x in receipt if x["event"] == "waypoint_accepted"]
     reached = [x["seq"] for x in receipt if x["event"] == "waypoint_reached"]
     failed = {x["seq"]: x.get("reason") for x in receipt if x["event"] == "waypoint_failed"}
+    turns = [{k: r[k] for k in ("seq", "event", "action_epoch", "reason", "target_yaw_rad",
+                                 "actual_yaw_rad", "yaw_error_rad") if k in r}
+             for r in receipt if r["event"] in {"yaw_accepted", "yaw_complete", "yaw_failed"}]
     frames = list(source_rows(capture / "policy_frames.jsonl"))
     state = np.array([row["native_state64"] for row in frames])
     command = np.array([row["actual_command"] for row in frames])
@@ -49,7 +53,10 @@ def review_native_motion(native: Path):
     tilt = np.rad2deg(np.arccos(np.clip(rot[:, 2, 2], -1, 1)))
     moved = np.linalg.norm(np.diff(state[:, 1:3], axis=0), axis=1)
     first = last = None
+    yaw_holds = Counter()
     for row in source_rows(capture / "interactive_waypoint_control.jsonl"):
+        if row.get("phase") == "yaw" and row.get("status") == "hold":
+            yaw_holds[row["reason"]] += 1
         if row.get("distinct_measurement") and row.get("aligned_position_xyz_m") is not None:
             last = dict(position_xyz_m=row["aligned_position_xyz_m"], yaw_rad=row["aligned_yaw_rad"],
                         source_s=row["odom_stamp_s"], frame=row["frame_id"])
@@ -62,6 +69,7 @@ def review_native_motion(native: Path):
                 transport_receipts="native/capture/interactive/receipts.jsonl" if receipt else None,
                 simulation_s=result["last_imu_clock_check"]["physics_s"], wall_loop_s=result["loop_wall_seconds"],
                 accepted=submitted, reached=reached, failed=failed, delivery_proof=None,
+                yaw_receipts=turns, yaw_hold_ticks=dict(yaw_holds),
                 pose_sources=sorted({row["navigation_pose_source"] for row in frames}),
                 stop_ack=any(x["event"] == "stop_accepted" for x in receipt),
                 backend=dict(adopted=backend["adopted"], loops=backend["loops"], keyframes=backend["keyframes"],
