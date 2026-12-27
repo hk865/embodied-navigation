@@ -81,6 +81,18 @@ class NativeStampTests(unittest.TestCase):
 
 
 class NativeRecordingEnvironmentTests(unittest.TestCase):
+    def test_matching_empty_source_is_not_a_usable_recording(self):
+        from types import SimpleNamespace
+        from embodied_navigation.simulation.street.rtx_audit import RGB, LIDAR, SCAN, payload_problem
+
+        color = SimpleNamespace(step=3, height=1, data=bytes(3))
+        self.assertEqual(payload_problem(RGB, color), "black_rgb")
+        color.data = bytes([0, 1, 2])
+        self.assertIsNone(payload_problem(RGB, color))
+        cloud = SimpleNamespace(width=0, height=1, data=b"", row_step=0)
+        self.assertEqual(payload_problem(LIDAR, cloud), "empty_cloud")
+        self.assertEqual(payload_problem(SCAN, cloud), "empty_scan")
+
     def test_recording_environment_is_private_to_receiver(self):
         import os
         from pathlib import Path

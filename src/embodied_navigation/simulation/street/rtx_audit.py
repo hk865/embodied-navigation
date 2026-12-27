@@ -5,6 +5,8 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+import numpy as np
+
 from embodied_navigation.common.time import float32_sensor_time_tolerance
 from embodied_navigation.common.runtime_io import load_json, sha256_file
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
@@ -48,6 +50,21 @@ def _source(capture):
     return {IMU: imu, CLOCK: imu, RGB: camera, INFO: camera, LIDAR: stamps, SCAN: stamps}, dict(zip(stamps, lidar))
 
 
+def payload_problem(name, payload):
+    """源端与录包可能同为空载。单列全黑图、空扫描与尺寸异常，不把校验和相等当成有效观测。"""
+    if name == RGB:
+        if not payload.data or len(payload.data) != payload.step * payload.height:
+            return "invalid_rgb_size"
+        if not np.frombuffer(payload.data, dtype=np.uint8).any():
+            return "black_rgb"
+    elif name in (SCAN, LIDAR):
+        if not payload.data or not payload.width or not payload.height:
+            return "empty_scan" if name == SCAN else "empty_cloud"
+        if len(payload.data) != payload.row_step * payload.height:
+            return "invalid_cloud_size"
+    return None
+
+
 def audit_native_bag(bag: Path, capture: Path):
     """按消息头与源端逐帧散列核验，MCAP 的写入墙钟仅供诊断。"""
     import rosbag2_py
@@ -73,6 +90,9 @@ def audit_native_bag(bag: Path, capture: Path):
             actual[name].append(msg.clock.sec * 10**9 + msg.clock.nanosec)
             continue
         payload = msg.cloud if name == SCAN else msg
+        issue = payload_problem(name, payload)
+        if issue:
+            bad_data[issue] += 1
         stamp = message_stamp_ns(payload)
         actual[name].append(stamp)
         if name in (SCAN, LIDAR):
@@ -84,8 +104,6 @@ def audit_native_bag(bag: Path, capture: Path):
                 if not cert or not msg.scan_complete or not msg.accumulate_outputs or any(
                         getattr(msg, key) != value for key, value in cert.items()):
                     bad_data["certificate"] += 1
-        elif name == RGB and (len(payload.data) != payload.step * payload.height or not payload.data):
-            bad_data[RGB] += 1
     stats = {name: compare_stamps(actual[name], values, 5_000_000 if name in (CLOCK, IMU) else 100_000_000)
              for name, values in expected.items()}
     files = {file.name: dict(bytes=file.stat().st_size, sha256=sha256_file(file)) for file in sorted(bag.glob("*.mcap"))}
