@@ -93,4 +93,4 @@ def run_indoor(name, dataset):
     finally:
         atomic_write_json(manifest, record, ensure_ascii=False, indent=2, allow_nan=False)
         if app is not None:
-            app.close()
+            app.close(exit_code=int(record["status"] != "rendered"))

@@ -60,7 +60,7 @@ def _samples(spawn):
     for x in (-0.45, 0, 0.45):
         for y in (-0.30, 0, 0.30):
             yield spawn[0] + x, spawn[1] + y, ROAD, 0.30
-    for x in (-6.4, -3.5, 2.5, 6.0):
+    for x in (-6.4, -3.5, 2.5, 4.6, 6.0):
         for y, expected in [(-2.25, LEFT), (-2.55, ROAD), (-6.15, ROAD), (-6.55, RIGHT)]:
             yield x, y, expected, 0.30 if expected == ROAD else 0.34
 
@@ -98,11 +98,17 @@ def preflight(app, scene, spawn):
     query = omni.physx.get_physx_scene_query_interface()
     rays = []
     for x, y, path, z in _samples(spawn):
-        hit = query.raycast_closest(carb.Float3(x, y, 1.0), carb.Float3(0.0, 0.0, -1.0), 1.2)
+        # 首轮在停靠车辆内发射时得到零距离。保留该点，另从车顶以上做车体遮挡反例。
+        car_sample = (x, y) == (-3.5, -6.55)
+        height = 3.0 if car_sample else 1.0
+        hit = query.raycast_closest(carb.Float3(x, y, height), carb.Float3(0.0, 0.0, -1.0), height + 0.2)
         collider = str(hit.get("collision", ""))
         actual = float(hit["position"][2]) if hit["hit"] else None
-        rays.append(dict(x=x, y=y, expected_collider=path, expected_z=z, collider=collider, measured_z=actual,
-                         passed=collider == path and actual is not None and abs(actual - z) < 0.005))
+        exposed = collider == path and actual is not None and abs(actual - z) < 0.005
+        blocked = "/Object_47_car_" in collider and actual is not None and actual > z
+        rays.append(dict(x=x, y=y, origin_z=height, ground_collider=path, ground_z=z, collider=collider,
+                         measured_z=actual, ground_exposed=exposed, expected_occluded=car_sample,
+                         passed=blocked if car_sample else exposed))
     trace = []
     for step in range(300):
         SimulationManager.step(steps=1, update_fabric=False)
@@ -142,6 +148,7 @@ def prepare_urbanverse():
         (folder / "private").mkdir(mode=0o700)
         atomic_write_json(folder / "private/support.json", checks, allow_nan=False, indent=2)
         meta.update(status="verified" if checks["passed"] else "inspect_support",
+                    exposed=sum(x["ground_exposed"] for x in checks["rays"]),
                     rays_passed=sum(x["passed"] for x in checks["rays"]),
                     drops_passed=sum(x["passed"] for x in checks["spheres"]))
         print(meta["status"], meta["rays_passed"], meta["drops_passed"], flush=True)
@@ -152,4 +159,4 @@ def prepare_urbanverse():
     finally:
         atomic_write_json(target, meta, ensure_ascii=False, indent=2)
         if app:
-            app.close()
+            app.close(exit_code=int(meta["status"] != "verified"))
