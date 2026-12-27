@@ -1383,6 +1383,34 @@ def drain_backend_memory_notes_helper(runner: Any, *, floor_id: str) -> list[dic
     return recent
 
 
+def reset_subgoal_anchor_helper(
+    runner: Any,
+    *,
+    s2_epoch: int | None = None,
+    dispatch_rgb: str | Path | None = None,
+    robot_xyz: Sequence[float] | None = None,
+    yaw_rad: float | None = None,
+    sim_s: float | None = None,
+) -> None:
+    """清空 S1 锚点状态并记录 S2 子目标下发瞬间的代际与观测快照。"""
+    runner._subgoal_anchor_image = None
+    runner._subgoal_anchor_epoch = 0
+    runner._subgoal_start_meta = {}
+    runner._subgoal_start_mono = None
+    runner._subgoal_start_xyz = None
+    runner._s2_subgoal_epoch = int(s2_epoch) if s2_epoch is not None else None
+    if dispatch_rgb is not None or robot_xyz is not None:
+        xyz = [float(v) for v in robot_xyz[:3]] if robot_xyz and len(robot_xyz) >= 3 else None
+        runner._subgoal_dispatch_snapshot = {
+            "rgb_path": str(dispatch_rgb) if dispatch_rgb else None,
+            "xyz": xyz,
+            "yaw_rad": float(yaw_rad) if yaw_rad is not None else 0.0,
+            "sim_s": float(sim_s) if sim_s is not None else 0.0,
+        }
+    else:
+        runner._subgoal_dispatch_snapshot = None
+
+
 def freeze_subgoal_anchor_helper(
     runner: Any,
     tail_image: Path,
@@ -1390,32 +1418,60 @@ def freeze_subgoal_anchor_helper(
     sim_s: float,
     robot_xyz: list[float] | tuple[float, ...],
     yaw_rad: float,
+    render_anchor_fn: Callable[[Path, Sequence[float] | None, float, Path], bool] | None = None,
 ) -> None:
-    """在每个子目标 epoch 的首次快选 tick 原子冻结保存 `anchor_ep_*.jpg` 与起点元数据。"""
+    """按 S2 子目标代际原子冻结 `anchor_ep_*.jpg`（抢占不覆盖，优先渲染下发瞬间 RGB）。"""
+    s2_ep = getattr(runner, "_s2_subgoal_epoch", None)
+    target_epoch = int(s2_ep) if s2_ep is not None else int(runner._action_epoch)
     if (
         runner._subgoal_anchor_image is not None
-        and runner._subgoal_anchor_epoch == runner._action_epoch
+        and runner._subgoal_anchor_epoch == target_epoch
         and runner._subgoal_anchor_image.is_file()
     ):
         return
-    anchor_path = runner.frames_dir / f"anchor_ep_{runner._action_epoch:04d}.jpg"
+    snap = getattr(runner, "_subgoal_dispatch_snapshot", None)
+    use_snap = isinstance(snap, Mapping)
+    anchor_path = runner.frames_dir / f"anchor_ep_{target_epoch:04d}.jpg"
+    tmp_path = anchor_path.with_name(f".{anchor_path.stem}.tmp.{anchor_path.suffix.lstrip('.')}")
+    rendered_from_dispatch = False
     try:
         anchor_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = anchor_path.with_name(f".{anchor_path.stem}.tmp.{anchor_path.suffix.lstrip('.')}")
-        shutil.copyfile(tail_image, tmp_path)
+        snap_rgb = snap.get("rgb_path") if use_snap else None
+        if render_anchor_fn is not None and isinstance(snap_rgb, str) and snap_rgb and Path(snap_rgb).is_file():
+            try:
+                rendered_from_dispatch = bool(
+                    render_anchor_fn(
+                        Path(snap_rgb),
+                        snap.get("xyz"),
+                        float(snap.get("yaw_rad", yaw_rad)),
+                        tmp_path,
+                    )
+                ) and tmp_path.is_file()
+            except Exception:
+                rendered_from_dispatch = False
+        if not rendered_from_dispatch:
+            shutil.copyfile(tail_image, tmp_path)
         tmp_path.replace(anchor_path)
     except OSError:
         return
+    eff_xyz = (
+        [float(v) for v in snap["xyz"][:3]]
+        if (use_snap and isinstance(snap.get("xyz"), (list, tuple)) and len(snap["xyz"]) >= 3)
+        else [float(v) for v in robot_xyz[:3]]
+    )
+    eff_sim_s = float(snap.get("sim_s", sim_s)) if use_snap else float(sim_s)
+    eff_yaw_rad = float(snap.get("yaw_rad", yaw_rad)) if use_snap else float(yaw_rad)
     runner._subgoal_anchor_image = anchor_path
-    runner._subgoal_anchor_epoch = int(runner._action_epoch)
+    runner._subgoal_anchor_epoch = target_epoch
     runner._subgoal_start_mono = time.monotonic()
-    runner._subgoal_start_xyz = [float(robot_xyz[0]), float(robot_xyz[1]), float(robot_xyz[2])]
+    runner._subgoal_start_xyz = eff_xyz
     runner._subgoal_start_meta = {
-        "epoch": int(runner._action_epoch),
-        "sim_s": round(float(sim_s), 2),
-        "xyz_m": [round(float(v), 2) for v in robot_xyz[:3]],
-        "yaw_deg": round(math.degrees(yaw_rad), 1),
+        "epoch": target_epoch,
+        "sim_s": round(eff_sim_s, 2),
+        "xyz_m": [round(float(v), 2) for v in eff_xyz],
+        "yaw_deg": round(math.degrees(eff_yaw_rad), 1),
         "robot_state": runner._current_robot_state,
+        **({"source": "s2_dispatch"} if use_snap else {}),
     }
 
 
@@ -1565,5 +1621,6 @@ __all__ = [
     "parse_curator_finding",
     "render_change_strip",
     "render_roi_zoom_strip",
+    "reset_subgoal_anchor_helper",
     "resolve_latest_live_rgb",
 ]

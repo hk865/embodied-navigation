@@ -797,6 +797,133 @@ class BackendChangeCuratorTests(unittest.TestCase):
             self.assertEqual(wake_res["reason"], "urgent_backend_wakeup")
             self.assertTrue(wake_res["preempted"])
 
+    def test_s2_subgoal_anchor_pinned_across_s1_preemption_until_next_s2_subgoal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox = waypoint_mailbox.mailbox_for(run_dir / "capture")
+            mailbox.mkdir(parents=True, exist_ok=True)
+            obs_path = mailbox / "observation.json"
+            rgb_s2_start = _save_solid_with_patch(run_dir / "s2_start.jpg", bg=30)
+            rgb_moving_1 = _save_solid_with_patch(run_dir / "moving_1.jpg", bg=220)
+            rgb_moving_2 = _save_solid_with_patch(run_dir / "moving_2.jpg", bg=200)
+            rgb_s2_next = _save_solid_with_patch(
+                run_dir / "s2_next.jpg", bg=120, patch_box=(20, 20, 100, 80), patch_val=250
+            )
+
+            captured_bundles = []
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol street",
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                enable_fast_preemption=True,
+                fast_action_schema="direction12",
+            )
+            orig_build = runner.context_builder.build_bundle
+
+            def _spy_build(**kwargs):
+                b = orig_build(**kwargs)
+                captured_bundles.append((kwargs, b))
+                return b
+
+            class _CaptureRunner:
+                def submit(self, *_args, **_kw) -> bool:
+                    return True
+
+            runner._fast_runner = _CaptureRunner()  # type: ignore[assignment]
+            runner._current_robot_state = "GOTO_C1"
+
+            with mock.patch.object(runner.context_builder, "build_bundle", side_effect=_spy_build):
+                # 1) S2 在 t=10.0s, xyz=[0,0,0] 下发子目标 1（s2_epoch=10）。
+                runner._action_epoch = 10
+                runner._reset_subgoal_anchor(
+                    s2_epoch=10,
+                    dispatch_rgb=rgb_s2_start,
+                    robot_xyz=[0.0, 0.0, 0.0],
+                    yaw_rad=0.0,
+                    sim_s=10.0,
+                )
+
+                # 2) S1 在 t=12.0s, xyz=[0.8,0,0] 拿到明显不同的实时帧 rgb_moving_1。
+                obs_path.write_text(
+                    json.dumps(
+                        {
+                            "sim_s": 12.0,
+                            "poses": {"backend_corrected": {"position_xyz_m": [0.8, 0.0, 0.0], "yaw_rad": 0.0}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                runner._pump_fast_selector_once(fallback_rgb=rgb_moving_1)
+                anchor_ep10 = run_dir / "phase5_frames" / "anchor_ep_0010.jpg"
+                comp_1 = run_dir / "phase5_frames" / "fast_comp_0001.jpg"
+                self.assertTrue(anchor_ep10.is_file())
+                self.assertTrue(comp_1.is_file())
+                mtime_ep10 = anchor_ep10.stat().st_mtime_ns
+                with Image.open(anchor_ep10) as a_img, Image.open(comp_1) as c_img:
+                    a_arr = np.asarray(a_img)
+                    c_arr = np.asarray(c_img)
+                    # 左半前视 RGB 区域：锚点来自暗帧 rgb_s2_start(30)，实时拼图来自亮帧 rgb_moving_1(220)。
+                    half_w = a_arr.shape[1] // 2
+                    self.assertGreater(float(c_arr[:, :half_w].mean() - a_arr[:, :half_w].mean()), 80.0)
+
+                # 3) 模拟中途 S1 局部避障抢占令 _action_epoch 递增至 11，但 _s2_subgoal_epoch 仍为 10。
+                runner._action_epoch += 1
+                obs_path.write_text(
+                    json.dumps(
+                        {
+                            "sim_s": 13.0,
+                            "poses": {"backend_corrected": {"position_xyz_m": [1.2, 0.0, 0.0], "yaw_rad": 0.0}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                time.sleep(0.02)
+                runner._pump_fast_selector_once(fallback_rgb=rgb_moving_2)
+                self.assertEqual(anchor_ep10.stat().st_mtime_ns, mtime_ep10)
+
+                # 4) S2 在 t=15.0s, xyz=[1.2,0,0] 下发新子目标 2（s2_epoch=12）。
+                runner._action_epoch = 12
+                runner._reset_subgoal_anchor(
+                    s2_epoch=12,
+                    dispatch_rgb=rgb_s2_next,
+                    robot_xyz=[1.2, 0.0, 0.0],
+                    yaw_rad=0.0,
+                    sim_s=15.0,
+                )
+                obs_path.write_text(
+                    json.dumps(
+                        {
+                            "sim_s": 15.5,
+                            "poses": {"backend_corrected": {"position_xyz_m": [1.5, 0.0, 0.0], "yaw_rad": 0.0}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                runner._pump_fast_selector_once(fallback_rgb=rgb_moving_2)
+                anchor_ep12 = run_dir / "phase5_frames" / "anchor_ep_0012.jpg"
+                self.assertTrue(anchor_ep12.is_file())
+
+            kw1 = captured_bundles[0][0]
+            kw2 = captured_bundles[1][0]
+            kw3 = captured_bundles[2][0]
+            self.assertEqual(kw1["prefix_b_images"], (anchor_ep10,))
+            self.assertEqual(kw1["prefix_revision"], 10)
+            self.assertEqual(kw1["submap_summary"]["subgoal_start"]["sim_s"], 10.0)
+            self.assertEqual(kw1["submap_summary"]["subgoal_start"]["source"], "s2_dispatch")
+            self.assertAlmostEqual(kw1["action_progress"]["disp_from_start_m"], 0.8, places=2)
+
+            self.assertEqual(kw2["prefix_b_images"], (anchor_ep10,))
+            self.assertEqual(kw2["prefix_revision"], 10)
+            self.assertEqual(kw2["submap_summary"]["subgoal_start"]["sim_s"], 10.0)
+            self.assertAlmostEqual(kw2["action_progress"]["disp_from_start_m"], 1.2, places=2)
+
+            self.assertEqual(kw3["prefix_b_images"], (anchor_ep12,))
+            self.assertEqual(kw3["prefix_revision"], 12)
+            self.assertEqual(kw3["submap_summary"]["subgoal_start"]["sim_s"], 15.0)
+            self.assertAlmostEqual(kw3["action_progress"]["disp_from_start_m"], 0.3, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

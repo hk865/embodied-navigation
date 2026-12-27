@@ -21,6 +21,7 @@ from embodied_navigation.agent.adapters.backend_change_curator import (
     execute_memory_recall_helper,
     freeze_subgoal_anchor_helper,
     ingest_planner_observations_helper,
+    reset_subgoal_anchor_helper,
     resolve_latest_live_rgb,
 )
 from embodied_navigation.agent.adapters.dynanav_streaming import (
@@ -355,6 +356,8 @@ class Phase5EmbodiedLiveRunner:
                 )
         self._subgoal_anchor_image: Path | None = None
         self._subgoal_anchor_epoch: int = 0
+        self._s2_subgoal_epoch: int | None = None
+        self._subgoal_dispatch_snapshot: dict[str, Any] | None = None
         self._subgoal_start_meta: dict[str, Any] = {}
         self._subgoal_start_mono: float | None = None
         self._subgoal_start_xyz: list[float] | None = None
@@ -696,13 +699,9 @@ class Phase5EmbodiedLiveRunner:
         """委托 `backend_change_curator` 同步后台发现到记忆并返回近期笔记。"""
         return drain_backend_memory_notes_helper(self, floor_id=floor_id)
 
-    def _reset_subgoal_anchor(self) -> None:
-        """在新子目标启动前清空 S1 锚点图状态，待首次快选 tick 冻结。"""
-        self._subgoal_anchor_image = None
-        self._subgoal_anchor_epoch = 0
-        self._subgoal_start_meta = {}
-        self._subgoal_start_mono = None
-        self._subgoal_start_xyz = None
+    def _reset_subgoal_anchor(self, **kwargs: Any) -> None:
+        """委托 `backend_change_curator` 清空并记录 S2 子目标起点快照。"""
+        reset_subgoal_anchor_helper(self, **kwargs)
 
     def _freeze_subgoal_anchor(
         self,
@@ -710,14 +709,17 @@ class Phase5EmbodiedLiveRunner:
         obs: dict[str, Any] | None,
         robot_xyz: Sequence[float],
         yaw_rad: float,
+        *,
+        render_anchor_fn: Callable[[Path, Sequence[float] | None, float, Path], bool] | None = None,
     ) -> None:
-        """委托 `backend_change_curator` 冻结当前 epoch 锚点双联图。"""
+        """委托 `backend_change_curator` 冻结当前 S2 子目标锚点双联图。"""
         freeze_subgoal_anchor_helper(
             self,
             tail_image,
             sim_s=extract_observation_sim_time_s(obs),
             robot_xyz=list(robot_xyz),
             yaw_rad=yaw_rad,
+            render_anchor_fn=render_anchor_fn,
         )
 
     def _record_s1_signal(self, verdict: FastSelectorVerdict) -> bool:
@@ -1330,8 +1332,16 @@ class Phase5EmbodiedLiveRunner:
         goal_rel_m: list[float] | None = None
         if self._current_goal_xyz is not None and len(self._current_goal_xyz) >= 3:
             goal_rel_m = self._relative_goal_body(robot_xyz, yaw_rad, self._current_goal_xyz)
-        # 在每个子目标 epoch 的首次快选 tick 冻结 t_0 锚点双联图，供 Prefix B 与 t_now 对比。
-        self._freeze_subgoal_anchor(tail_image, obs, robot_xyz, yaw_rad)
+        def _render_dispatch_anchor(sr: Path, sx: Sequence[float] | None, sy: float, out_tmp: Path) -> bool:
+            res = render_ego_bev_and_composite(
+                grid=grid, overlays=overlays, robot_xyz=list(sx) if sx is not None else robot_xyz, yaw_rad=sy,
+                bev_out_path=self.frames_dir / ".anchor_bev.tmp.jpg", front_rgb_path=sr, composite_out_path=out_tmp,
+                robot_state=self._current_robot_state, goal_xyz_m=self._current_goal_xyz,
+                turning_circle_safe=self._last_turning_circle_safe,
+            )
+            return res.composite_image_path is not None and Path(res.composite_image_path).is_file()
+
+        self._freeze_subgoal_anchor(tail_image, obs, robot_xyz, yaw_rad, render_anchor_fn=_render_dispatch_anchor)
         has_anchor = (
             self._subgoal_anchor_image is not None and self._subgoal_anchor_image.is_file()
         )
@@ -1774,6 +1784,7 @@ class Phase5EmbodiedLiveRunner:
                         cache_hit_tokens=dec_usage.get("cache_hit_tokens"),
                     )
 
+                s2_sim = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
                 if decision.action == "goto_candidate" and decision.target_id in cand_map:
                     cand = cand_map[decision.target_id]
                     goal_xyz = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
@@ -1786,7 +1797,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
-                    self._reset_subgoal_anchor()
+                    self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(
                         self.mailbox,
@@ -1827,7 +1838,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
-                    self._reset_subgoal_anchor()
+                    self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(
                         self.mailbox,
@@ -1857,7 +1868,8 @@ class Phase5EmbodiedLiveRunner:
                     exec_info = {"seq": req["seq"], "goal_xyz": [round(v, 3) for v in goal_xyz], "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
                     last_feedback = f"goto_xyz {exec_info['goal_xyz']} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
                 elif decision.action == "scan":
-                    self._reset_subgoal_anchor()
+                    self._action_epoch += 1
+                    self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     self.slow_session.update_intent_context(mission_mode="SCAN_ROOM", clear_goal=True)
                     self._update_mode_progress(yaw_rad)
                     ok_cnt = self._run_panoramic_scan(run_id, steps=1, step_deg=60.0)
@@ -1874,7 +1886,8 @@ class Phase5EmbodiedLiveRunner:
                     exec_info = {"status": res.get("status"), "success": bool(res.get("success"))}
                     last_feedback = f"maneuver -> {res.get('status')}"
                 elif decision.action == "self_recover":
-                    self._reset_subgoal_anchor()
+                    self._action_epoch += 1
+                    self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     e = exec_info = execute_patrol_self_recovery(self, run_id, step, decision.recovery_strategy)
                     last_feedback = f"self_recover({e['strategy']},{e['chosen_sector']}) -> {e['status']}"
                 else:
