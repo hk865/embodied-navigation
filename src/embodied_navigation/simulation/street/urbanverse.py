@@ -32,7 +32,8 @@ def compose(original: Path, folder: Path):
     stage = Usd.Stage.CreateNew(str(folder / "street.usda"))
     layer = stage.GetRootLayer()
     layer.subLayerPaths.append("./source/World0.usd")
-    stage.SetDefaultPrim(stage.GetPrimAtPath("/World"))
+    # 原件为 Scope。预先建立原生机器人需要的 Xform，避免在 Fabric 挂接后改换整棵根图元的类型。
+    stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     # 调试射线标记须在任何渲染器挂接前停用。只用原网格，避免隐形无限平面填补缺口。
