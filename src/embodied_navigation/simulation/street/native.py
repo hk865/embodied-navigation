@@ -153,13 +153,14 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     folder.mkdir(parents=True)
     print(folder, flush=True)
     native = folder / "native"
-    profile = "config/" + kind + "_go2.json"
-    launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
-              "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
     meta = freeze(folder)
     if storefront:
         scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds)
         launch_env["SIMULATION_SCENE"] = str(scene)
+    station = "frontage" if storefront and meta["actors"]["episode"] == "fall" else kind
+    profile = "config/" + station + "_go2.json"
+    launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
+              "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
     manifest = folder / "manifest.json"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
                 stage=kind, profile=profile,
@@ -171,8 +172,13 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
-        if urbanverse and sha256_file(folder / profile) != sha256_file(urbanverse / profile):
-            raise ValueError("街区出生位或场景配置已变更，请重新检查支撑")
+        if urbanverse:
+            spawns = load_json(urbanverse / "manifest.json").get("spawn_sha256", {})
+            expected = spawns.get(Path(profile).name)
+            if not spawns and station == "urbanverse":
+                expected = sha256_file(urbanverse / profile)
+            if sha256_file(folder / profile) != expected:
+                raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
         _run_pair(folder, launch, launch_env, record_env)
         private = folder / "private"
         private.mkdir(mode=0o700)

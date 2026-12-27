@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import traceback
 
+from embodied_navigation.common.geometry.rigid import pose_from_xyz_yaw
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root
 from .assets import ISTANBUL, REVISION, URBANVERSE
@@ -82,17 +83,20 @@ def compose(original: Path, folder: Path):
                 dome_intensity=1250.0, renderer="RTX", physics="CPU", texture_alias="SubUSDs/materials/textures")
 
 
-def _samples(spawn):
-    """出生区九点及两侧路缘，分别核实地面、路面与四厘米高差。"""
+def _samples(spawn, frontage):
+    """两处出生区各九点及两侧路缘，分别核实地面、路面与四厘米高差。"""
+    pose = pose_from_xyz_yaw(frontage["spawn"], frontage["spawn_yaw"])
     for x in (-0.45, 0, 0.45):
         for y in (-0.30, 0, 0.30):
             yield spawn[0] + x, spawn[1] + y, ROAD, 0.30
+            q = pose @ [x, y, 0, 1]
+            yield float(q[0]), float(q[1]), RIGHT, 0.34
     for x in (-6.4, -3.5, 2.5, 4.6, 6.0):
         for y, expected in [(-2.25, LEFT), (-2.55, ROAD), (-6.15, ROAD), (-6.55, RIGHT)]:
             yield x, y, expected, 0.30 if expected == ROAD else 0.34
 
 
-def preflight(app, scene, spawn):
+def preflight(app, scene, spawn, frontage):
     """支撑审计使用独立会话，审计用落球不保存到资产或任何机器人录制。"""
     import carb
     import omni.usd
@@ -109,7 +113,8 @@ def preflight(app, scene, spawn):
     if stage.GetPrimAtPath("/Visuals").IsActive() or stage.GetCompositionErrors():
         raise RuntimeError("不得保留调试图元或错误引用")
     balls = []
-    for x, y, z in [(spawn[0], spawn[1], 0.30), (-6.4, -1.80, 0.34), (6.0, -7, 0.34)]:
+    px, py, _ = frontage["spawn"]
+    for x, y, z in [(spawn[0], spawn[1], 0.30), (-6.4, -1.80, 0.34), (6.0, -7, 0.34), (px, py, 0.34)]:
         ball = UsdGeom.Sphere.Define(stage, "/Audit/Drop_" + str(len(balls)))
         ball.CreateRadiusAttr(0.06)
         ball.AddTranslateOp().Set(Gf.Vec3d(x, y, 1.4))
@@ -124,7 +129,7 @@ def preflight(app, scene, spawn):
     app.update()
     query = omni.physx.get_physx_scene_query_interface()
     rays = []
-    for x, y, path, z in _samples(spawn):
+    for x, y, path, z in _samples(spawn, frontage):
         # 首轮在停靠车辆内发射时得到零距离。保留该点，另从车顶以上做车体遮挡反例。
         car_sample = (x, y) == (-3.5, -6.55)
         height = 3.0 if car_sample else 1.0
@@ -171,7 +176,10 @@ def prepare_urbanverse():
         meta.update(compose(source, folder))
         meta["scene_sha256"] = sha256_file(folder / "street.usda")
         config = load_json(folder / "config/urbanverse_go2.json")
-        checks = preflight(app, folder / "street.usda", config["spawn"])
+        frontage = load_json(folder / "config/frontage_go2.json")
+        checks = preflight(app, folder / "street.usda", config["spawn"], frontage)
+        meta["spawn_sha256"] = {name: sha256_file(folder / "config" / name)
+                                for name in ("urbanverse_go2.json", "frontage_go2.json")}
         (folder / "private").mkdir(mode=0o700)
         atomic_write_json(folder / "private/support.json", checks, allow_nan=False, indent=2)
         meta.update(status="verified" if checks["passed"] else "inspect_support",
