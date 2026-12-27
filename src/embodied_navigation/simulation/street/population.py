@@ -125,7 +125,7 @@ class PedestrianPopulation:
         now = np.array([frame.x, frame.y])
         future = np.array([ahead.x, ahead.y])
         route = future - now
-        here = self.positions()
+        here = self.positions()[:, :2]
         for k in np.flatnonzero(np.linalg.norm(here - now, axis=1) < 5.0):
             person = self.people[k]
             if k in self.inactive or t < person.yield_until or person.goal is None:
@@ -151,7 +151,7 @@ class PedestrianPopulation:
 
     def positions(self):
         """独立保留每个出生角色的轨迹列。退场后留空，不在原位复制角色。"""
-        points = np.full((len(self.people), 2), np.nan)
+        points = np.full((len(self.people), 3), np.nan)
         for index, r in enumerate(self.people):
             if index in self.lost:
                 continue
@@ -164,7 +164,7 @@ class PedestrianPopulation:
             if index not in self.inactive and not r.controller.is_alive:
                 self.inactive[index] = dict(frame=self.scene.world.get_snapshot().frame, actor=r.body.id,
                                             x=p.x, y=p.y, z=p.z, controller=r.controller.id)
-            points[index] = p.x, p.y
+            points[index] = p.x, p.y, p.z
         if len(self.lost.keys() | self.inactive.keys()) == len(self.people):
             raise RuntimeError("场景内所有行人均已失效")
         return points

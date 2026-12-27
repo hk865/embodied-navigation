@@ -60,6 +60,13 @@ def _pose(actor):
     return (*xyz(tr.location), tr.rotation.roll, tr.rotation.pitch, tr.rotation.yaw)
 
 
+def _binding(actor):
+    """存下包围盒相对角色的位姿，仅用于录制结束后的三维可见性核算。"""
+    box = actor.bounding_box
+    return dict(id=actor.id, type=actor.type_id, half_size=xyz(box.extent), offset=xyz(box.location),
+                rpy_deg=[box.rotation.roll, box.rotation.pitch, box.rotation.yaw])
+
+
 def _collect(scene, directory, route, stop):
     import cv2
 
@@ -69,6 +76,7 @@ def _collect(scene, directory, route, stop):
     private.mkdir(mode=0o700)
     paths = dict(
         people=np.empty((stop, len(scene.population.people), 2), np.float32),
+        people_z=np.empty((stop, len(scene.population.people)), np.float32),
         vehicles=np.empty((stop, len(scene.traffic) + 1, 6), np.float32),
         rig=np.empty((stop, 6)), cone=np.empty((stop, 6)), suitcase=np.full((stop, 6), np.nan),
         stamp_ns=np.empty(stop, dtype=np.int64), frame=np.empty(stop, dtype=np.int64),
@@ -76,7 +84,8 @@ def _collect(scene, directory, route, stop):
     )
     cars = [scene.actors["car"], *scene.traffic]
     actors = dict(people=[dict(id=r.body.id, type=r.body.type_id) for r in scene.population.people],
-                  cars=[dict(id=a.id, type=a.type_id, half_size=xyz(a.bounding_box.extent)) for a in cars],
+                  cars=[_binding(a) for a in cars],
+                  props={k: _binding(scene.actors[k]) for k in ("case", "cone")},
                   sensors={k: a.attributes for k, a in scene.actors.items() if k in scene.streams},
                   map=scene.world.get_map().name,
                   columns=["x", "y", "z", "roll", "pitch", "yaw"], people_columns=["x", "y"])
@@ -91,7 +100,9 @@ def _collect(scene, directory, route, stop):
             paths["points"][i] = info["points"]
             paths["frame"][i] = imgs["rig"].frame
             paths["rig"][i] = _pose(scene.actors["rig"])
-            paths["people"][i] = scene.population.positions()
+            people = scene.population.positions()
+            paths["people"][i] = people[:, :2]
+            paths["people_z"][i] = people[:, 2]
             paths["vehicles"][i] = [_pose(a) for a in cars]
             paths["cone"][i] = _pose(scene.actors["cone"])
             if "case" in scene.actors:
