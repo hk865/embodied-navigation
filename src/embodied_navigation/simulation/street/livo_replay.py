@@ -40,13 +40,18 @@ def _live(*children):
         raise RuntimeError("录包或前端提前退出，请检查进程日志")
 
 
-def _play(source, folder, domain, prefix, meta):
+def _playback_environments(folder, domain, prefix):
     # 本机发现模式会隐式加回默认共享内存传输。显式用冻结的本机回环配置，不改变系统或原生在线配置。
     local = dict(ROS_AUTOMATIC_DISCOVERY_RANGE="SYSTEM_DEFAULT", ROS_LOG_DIR=str(folder / "ros_logs"),
                  FASTRTPS_DEFAULT_PROFILES_FILE=str(folder / "config/replay_local.xml"))
     clock = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                  FASTDDS_BUILTIN_TRANSPORTS="UDPv4", **local)
     env = dict(recorder_environment(domain, prefix), **local)
+    return clock, env
+
+
+def _play(source, folder, domain, prefix, meta):
+    clock, env = _playback_environments(folder, domain, prefix)
     # 播放器遇到未注册的自定义消息只警告并跳过。提前核对包路径，避免缺扫描时图像队列溢出。
     package = subprocess.check_output(["ros2", "pkg", "prefix", "dynanav_sensor_msgs"], env=env, text=True)
     if Path(package.strip()).resolve() != (prefix / "install/ros").resolve():
@@ -73,6 +78,7 @@ def _play(source, folder, domain, prefix, meta):
         if (launch["ground_truth_input"] or launch["navigation_command_output"]
                 or {launch["clock_input"], *launch["sensor_inputs"]} != set(INPUTS)):
             raise ValueError("原生前端订阅与只读回放不符")
+        meta["same_runtime"] = {k: launch[k] == digest for k, digest in meta["original"].items()}
         with _child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
             with _child(play, folder / "player.log", env, signal.SIGINT) as reader:
                 while reader.poll() is None:
@@ -137,7 +143,7 @@ def replay(source: Path, domain: int, prefix: Path):
         meta["original"] = _freeze_input(source, folder / "config")
         _play(source, folder, domain, prefix.resolve(), meta)
         meta["comparison"] = review(source, folder, audit)
-        meta["status"] = "replayed"
+        meta.update(status="replayed", fast_livo_complete_scan=True)
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise
