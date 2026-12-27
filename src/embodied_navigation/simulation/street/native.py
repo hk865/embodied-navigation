@@ -97,7 +97,7 @@ def select_stage(root, urbanverse):
     return "urbanverse", scene
 
 
-def add_cast(root, folder, street, take, seconds):
+def add_cast(root, folder, street, take, seconds, *, bake_with=None):
     """只挂接已验收的动作层，不把真值表或回放相机载入机器人舞台。"""
     take = take.resolve()
     runs = root / "runs/street-game-simulation"
@@ -113,6 +113,14 @@ def add_cast(root, folder, street, take, seconds):
         raise ValueError("动作、纹理或出生街区与先前验收的不符")
     # 先让原生惯导与定位初始化。仅平移采样时间，不伸缩片段或循环重置人物。
     delay_s = 10
+    geometry = None
+    if bake_with:
+        from .native_skin import build_surface
+
+        geometry = build_surface(bake_with, cast, folder / "private", bake=True)
+        if geometry["cast_sha256"] != summary["cast_sha256"]:
+            raise ValueError("烘焙期间动作层发生变化")
+        cast = folder / "private/skin.usdc"
     names = [os.path.relpath(path, folder) for path in (cast, street)]
     if any(set("@\r\n").intersection(name) for name in names):
         raise ValueError("无法编码舞台层路径")
@@ -142,11 +150,11 @@ def add_cast(root, folder, street, take, seconds):
 """, encoding="utf-8")
     return scene, dict(take=str(take.relative_to(root)), episode=meta["episode"],
                        requested_offset_s=delay_s, cast_sha256=summary["cast_sha256"],
-                       motion_verified=None, street=str(street.relative_to(root)))
+                       motion_verified=None, street=str(street.relative_to(root)), geometry=geometry)
 
 
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
-            urbanverse=None, storefront=None, request_stop=None):
+            urbanverse=None, storefront=None, request_stop=None, isaac_root=None, bake_skin=False):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -178,8 +186,11 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
+        private = folder / "private"
+        private.mkdir(mode=0o700)
         if storefront:
-            scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds)
+            scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds,
+                                              bake_with=isaac_root.resolve() if bake_skin else None)
             meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
                         report="experiments/street-game-simulation/PEOPLE.md")
             launch_env["SIMULATION_SCENE"] = str(scene)
@@ -201,9 +212,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             atomic_write_json(manifest, meta, ensure_ascii=False)
         launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
                   "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
+        if isaac_root:
+            launch.extend(["--isaac-root", str(isaac_root.resolve())])
         request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
-        private = folder / "private"
-        private.mkdir(mode=0o700)
         review = review_native_motion(native)
         atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
         meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing",

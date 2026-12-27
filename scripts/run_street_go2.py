@@ -12,6 +12,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--urbanverse", type=Path, help="已核查支撑的派生街区目录，省略时使用医院")
     parser.add_argument("--storefront", type=Path, help="在同一街区挂接通过彩深与碰撞检查的动作层")
+    parser.add_argument("--isaac-root", type=Path, help="指定 Isaac 安装目录，覆盖原生启动器默认值")
+    parser.add_argument("--bake-skin", action="store_true", help="先烘焙并校验每个人物的变形缓存")
     parser.add_argument("--domain", type=int, required=True, help="独占的 ROS 2 域")
     parser.add_argument("--seconds", type=int, default=180, help="仿真秒数上限")
     parser.add_argument("--observe-until", type=float, help="驻足观察到指定的后视觉估计秒数，再经受限端口请求停车")
@@ -21,6 +23,8 @@ def main():
     args = parser.parse_args()
     if args.storefront and not args.urbanverse:
         parser.error("商铺动作必须配合原来核查的街区")
+    if args.bake_skin and not (args.storefront and args.isaac_root):
+        parser.error("变形缓存需要门店片段和 Isaac 安装目录")
     if not 8 <= args.seconds <= 1800 or not 0 < args.speed <= 1:
         parser.error("原生时长须在 8 至 1800 秒之间，速度须大于零且不超过 1 米每秒")
     until = vars(args).pop("observe_until")
