@@ -338,6 +338,7 @@ def run_capture(config):
         # AttributeError while handling the real error.
         context.art = art
         measure_stage_bodies = getattr(app, "measure_stage_bodies", None)
+        update_stage_animation = getattr(app, "update_stage_animation", None)
         cancellation.check()
         contract, canonical, indices, target, qdefault = initialize_articulation(
             art,
@@ -456,6 +457,8 @@ def run_capture(config):
         def capture_render_outputs():
             rtx_lidar.capture()
             rgbd_annotators.capture_rtx_frame(rgb_minimum_stamp_ns[0])
+            if update_stage_animation is not None:
+                update_stage_animation()
 
         stepper = PhysicsStepper(
             art=art,

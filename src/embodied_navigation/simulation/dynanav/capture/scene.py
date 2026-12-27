@@ -460,7 +460,6 @@ def _align_stage_animation(app, result):
     stage = omni.usd.get_context().get_stage()
     if stage.GetRootLayer().customLayerData.get("animationClock") != "physics":
         return
-    import omni.kit.app
     import omni.timeline
     from isaacsim.core.simulation_manager import SimulationManager
 
@@ -485,18 +484,20 @@ def _align_stage_animation(app, result):
 
         app.measure_stage_bodies = measure_bodies
 
-    def before_render(event):
+    def before_render():
         if not timeline.is_playing():
             return
         seconds = float(SimulationManager.get_simulation_time())
+        if record.get("last_s") == seconds:
+            return
         timeline.set_current_time(seconds)
         timeline.commit()
         record["samples"] += 1
         record["last_s"] = seconds
         record["max_error_s"] = max(record["max_error_s"], abs(timeline.get_current_time() - seconds))
 
-    stream = omni.kit.app.get_app().get_pre_update_event_stream()
-    app.stage_animation_subscription = stream.create_subscription_to_pop(before_render, name="场景动画时钟")
+    # 在提交渲染前设置。Kit 的预更新事件可能已经晚于当前帧的骨骼求值。
+    app.update_stage_animation = before_render
 
 
 def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
@@ -649,9 +650,6 @@ def stop(app, previous_delegates):
     """Stop and close the app in the original success-cleanup order."""
     import isaacsim.core.experimental.utils.app as au
 
-    subscription = getattr(app, "stage_animation_subscription", None)
-    if subscription is not None:
-        subscription.unsubscribe()
     au.stop()
     previous_delegates.clear()
     app.close()
