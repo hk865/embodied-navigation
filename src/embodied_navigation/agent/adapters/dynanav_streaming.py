@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import http.client
 import json
+import logging
 import math
 from pathlib import Path
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -15,7 +19,10 @@ import uuid
 import numpy as np
 
 from embodied_navigation.common.llm_config import LlmClientConfig, encode_image_part, validate_image_path
-from embodied_navigation.agent.runtime.llm_transport import JsonDecisionTransport
+from embodied_navigation.agent.runtime.llm_transport import (
+    DecisionHttpStatusError,
+    JsonDecisionTransport,
+)
 from embodied_navigation.common.geometry import pose_from_xyz_yaw
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.semantic_mapping import (
@@ -696,6 +703,28 @@ def _fallback_decision(
     )
 
 
+_logger = logging.getLogger(__name__)
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    """判定是否为可快速重试的超时或瞬时网络传输异常。"""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return False
+    if isinstance(exc, DecisionHttpStatusError):
+        return exc.status == 429 or (500 <= exc.status <= 599)
+    return isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            EOFError,
+            http.client.HTTPException,
+            socket.gaierror,
+            ssl.SSLEOFError,
+        ),
+    )
+
+
 class OpenCodeTaskPlanner:
     """通过共享的单轮决策传输请求多模态任务规划。"""
 
@@ -716,6 +745,8 @@ class OpenCodeTaskPlanner:
         )
         self._latencies_ms: list[float] = []
         self.last_rejected_images: list[dict[str, str]] = []
+        self.retry_count: int = 0
+        self.fallback_count: int = 0
 
     def build_messages(
         self,
@@ -907,17 +938,48 @@ class OpenCodeTaskPlanner:
             sector_clearance_m=sector_clearance_m,
         )
         t0 = time.perf_counter()
-        try:
-            raw_text = self.stream_completion(messages)
-        except Exception as exc:
+        raw_text = ""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                raw_text = self.stream_completion(messages)
+                last_exc = None
+                break
+            except Exception as exc:
+                if _is_transient_transport_error(exc):
+                    last_exc = exc
+                    if attempt == 0:
+                        self.retry_count += 1
+                        _logger.warning(
+                            "OpenCodeTaskPlanner 首次请求遇瞬时异常 (%s)，立即重试 1 次",
+                            type(exc).__name__,
+                        )
+                        continue
+                    break
+                if isinstance(exc, (DecisionHttpStatusError, ssl.SSLCertVerificationError)):
+                    last_exc = exc
+                    break
+                # 非瞬时逻辑错误直接向上抛出，避免静默吞错掩盖程序缺陷。
+                raise
+        if last_exc is not None:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self._latencies_ms.append(dt_ms)
-            safe_msg = str(exc) if isinstance(exc, (RuntimeError, TimeoutError)) else type(exc).__name__
+            self.fallback_count += 1
+            safe_msg = (
+                str(last_exc)
+                if isinstance(last_exc, (RuntimeError, TimeoutError))
+                else type(last_exc).__name__
+            )
             if len(safe_msg) > 64:
-                safe_msg = type(exc).__name__
+                safe_msg = type(last_exc).__name__
+            _logger.warning(
+                "OpenCodeTaskPlanner 请求失败 (%s, retry_count=%d)，回退为 noop",
+                type(last_exc).__name__,
+                self.retry_count,
+            )
             return _fallback_decision(
                 valid_ids,
-                reason=f"planner_error:{type(exc).__name__}:{safe_msg}",
+                reason=f"planner_error:{type(last_exc).__name__}:{safe_msg}",
                 latency_ms=dt_ms,
                 raw_text="",
             )

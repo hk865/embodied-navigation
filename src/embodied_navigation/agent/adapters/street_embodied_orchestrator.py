@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from embodied_navigation.agent.adapters.backend_change_curator import BackendChangeCurator
 from embodied_navigation.agent.adapters.dynanav_phase5_runner import Phase5EmbodiedLiveRunner
 from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
@@ -136,7 +137,7 @@ def build_hedged_street_runner(
     planner_extra, planner_to, planner_max_tokens = resolve_thinking_options(
         planner_model or preset_model,
         "disabled",
-        base_timeout_s=35.0,
+        base_timeout_s=15.0,
         base_max_tokens=560,
     )
     ocr_extra, ocr_to, ocr_max_tokens = resolve_thinking_options(
@@ -216,6 +217,14 @@ def build_hedged_street_runner(
 
     dispatcher.close = _close_with_slots  # type: ignore[method-assign]
 
+    backend_curator = BackendChangeCurator(
+        run_dir / "capture",
+        out_dir=run_dir / "backend_curation",
+        run_dir=run_dir,
+        pose_source=pose_source,
+        provider=provider,
+        model=sentinel_model,
+    )
     runner = Phase5EmbodiedLiveRunner(
         run_dir,
         task_instruction=task_instruction,
@@ -233,6 +242,7 @@ def build_hedged_street_runner(
         opening_scan=opening_scan,
         hedged_dispatcher=dispatcher,
         fast_action_schema="direction12",
+        backend_curator=backend_curator,
     )
     if runner.bridge.fast_probe is not None:
         runner.bridge.fast_probe.stuck_watch_s = 3.5
@@ -360,6 +370,7 @@ def run_single_prompt_street_episode(
                     "accepted_goals": agent_report.get("accepted_goals"),
                     "reached_goals": agent_report.get("reached_goals"),
                     "fast_selector": agent_report.get("fast_selector"),
+                    "backend_curator_stats": agent_report.get("backend_curator_stats"),
                     "curation_events": agent_report.get("curation_events"),
                     "dispatch_contacts": agent_report.get("dispatch_contacts"),
                     "stop_receipt": agent_report.get("stop_receipt"),

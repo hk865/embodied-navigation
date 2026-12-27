@@ -9,12 +9,19 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
+from embodied_navigation.agent.adapters.backend_change_curator import (
+    drain_backend_memory_notes_helper,
+    execute_memory_recall_helper,
+    freeze_subgoal_anchor_helper,
+    ingest_planner_observations_helper,
+)
 from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
     extract_observation_sim_time_s,
@@ -31,7 +38,16 @@ from embodied_navigation.agent.adapters.ego_bev_renderer import (
     render_ego_bev_and_composite,
 )
 from embodied_navigation.agent.adapters.midterm_harness_bridge import MidtermHarnessBridge
-from embodied_navigation.agent.adapters.patrol_recovery import execute_patrol_self_recovery
+from embodied_navigation.agent.adapters.patrol_recovery import (
+    align_yaw_helper,
+    climb_stairs_to_floor2_helper,
+    execute_patrol_self_recovery,
+    filter_exploration_candidates_helper,
+    run_maneuver_pulse_helper,
+    run_panoramic_scan_helper,
+    run_stuck_recovery_helper,
+    run_yield_drill_helper,
+)
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
     DEFAULT_TACTICAL_PLAYBOOKS,
@@ -116,7 +132,8 @@ def _is_action_confirmed_success(res: Mapping[str, Any] | None) -> bool:
     )
 _DEFAULT_FAST_REDLINES = (
     "输入图像为双联图：[左: 前视 RGB (~85° 视野) | 右: 360° 自车居中 SLAM BEV 俯视图 (±5m，车头朝上，黑=静态墙，白=可通行空地，红圆/橙箭=动态物体与1.5s预测位移，绿色三角=自车)]。",
-    "结合双联图与 Delta JSON 中的 robot_state（GOTO 或 IDLE_NO_GOAL）、sector_clearance_m（前/左/右/后静态墙距）和 track_deltas（含 bearing_deg/dist_m/closing/ttc_s）做 360° 避障决策：即使前视为空或处于 IDLE_NO_GOAL，只要任一方向（含侧后方）出现逼近动态目标(ttc_s<=3.0 或 dist_m<=2.2)，优先选择净空>=0.8m 的开阔方向避让（YIELD_LEFT/YIELD_RIGHT/STEP_BACK）或 HOLD_WAIT（risk>=2），严禁朝净空<0.5m 的墙面退让；四周无逼近目标时输出 CONT (risk=0)。",
+    "Prefix B 附带当前子目标开始时刻 t_0 锚点双联图，Delta Tail 附带当前 t_now 双联图；对比 t_0 与 t_now 以识别人员安全隐患（跌倒/异常躺倒/通道新阻断）或显著场景状态异常（物体被移走/位移），发现异常立刻设 signal=\"ANOMALY\"（疑似需复核设 \"NEED_INSPECT\"）并填简短 ASCII signal_note（<=32 字符）。",
+    "结合双联图与 Delta JSON 中的 robot_state（GOTO 或 IDLE_NO_GOAL）、sector_clearance_m（前/左/右/后静态墙距）、track_deltas（含 bearing_deg/dist_m/closing/ttc_s）及 action_progress 做 360° 避障决策：即使前视为空或处于 IDLE_NO_GOAL，只要任一方向（含侧后方）出现逼近动态目标(ttc_s<=3.0 或 dist_m<=2.2)，优先选择净空>=0.8m 的开阔方向避让（YIELD_LEFT/YIELD_RIGHT/STEP_BACK）或 HOLD_WAIT（risk>=2），严禁朝净空<0.5m 的墙面退让；四周无逼近目标且无异常时输出 CONT (risk=0)。",
 )
 
 
@@ -209,6 +226,7 @@ class Phase5EmbodiedLiveRunner:
         opening_scan: bool = False,
         hedged_dispatcher: HedgedFastDispatcher | None = None,
         fast_action_schema: str = "legacy_playbooks",
+        backend_curator: Any = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.capture_dir = self.run_dir / "capture"
@@ -316,6 +334,25 @@ class Phase5EmbodiedLiveRunner:
         self._visited_xyz: list[tuple[float, float, float]] = []
         self._blacklist: dict[str, int] = {}
         self._dispatch_contacts: list[dict[str, Any]] = []
+        self._curation_lock = threading.Lock()
+        self._backend_memory_notes: list[dict[str, Any]] = []
+        self._ingested_backend_note_count = 0
+        self.backend_curator = backend_curator
+        if self.backend_curator is not None:
+            attach_fn = getattr(self.backend_curator, "attach_runner_sinks", None)
+            if callable(attach_fn):
+                attach_fn(
+                    lock=self._curation_lock,
+                    ledger=self.curation_ledger,
+                    on_finding=self._on_backend_curator_finding,
+                    run_dir=self.run_dir,
+                    pose_source=self.pose_source,
+                )
+        self._subgoal_anchor_image: Path | None = None
+        self._subgoal_anchor_epoch: int = 0
+        self._subgoal_start_meta: dict[str, Any] = {}
+        self._subgoal_start_mono: float | None = None
+        self._subgoal_start_xyz: list[float] | None = None
         self._scans_executed = 0
         self._last_scan_travel_m = 0.0
         self._stair_climb_summary: dict[str, Any] | None = None
@@ -374,82 +411,14 @@ class Phase5EmbodiedLiveRunner:
         *,
         floor_id: str,
     ) -> None:
-        """将慢脑输出的观察物体与关键帧写入 `HierarchicalMemoryStore`，填充 L0-L3 记忆。"""
-        obs_objs = getattr(decision, "observed_objects", ()) or ()
-        if not obs_objs:
-            return
-        kf_id = f"kf_p5_{step}"
-        if kf_id not in self.memory.graph.keyframe_poses:
-            self.memory.graph.add_keyframe(
-                kf_id,
-                self._pose_matrix(robot_xyz, yaw_rad),
-                rgb_path=(str(rgb_path) if rgb_path else None),
-            )
-        for obj in list(obs_objs)[:6]:
-            if not isinstance(obj, dict):
-                continue
-            label = str(obj.get("label") or "").strip()
-            if not label:
-                continue
-            dist_raw = obj.get("dist_m", 2.0)
-            bear_raw = obj.get("bearing_deg", 0.0)
-            try:
-                dist_m = max(0.3, min(12.0, float(dist_raw)))
-                bearing_rad = math.radians(float(bear_raw))
-            except (TypeError, ValueError):
-                continue
-            # add_or_fuse_object 接收关键帧局部坐标，内部会按 keyframe_poses 变换至世界系。
-            local_xyz = (dist_m * math.cos(bearing_rad), dist_m * math.sin(bearing_rad), 0.0)
-            # 仅当房间节点已注册时写入 room_id，避免 scene_graph 抛出 unknown room_id。
-            resolved_room_id = floor_id if floor_id in self.memory.graph.rooms else None
-            self.memory.add_or_fuse_object(
-                label,
-                kf_id,
-                local_xyz,
-                confidence=float(obj.get("confidence", 0.6) or 0.6),
-                producer="opencode_vlm",
-                room_id=resolved_room_id,
-                description=str(obj.get("desc") or "")[:120],
-                spatial_context=str(obj.get("on") or "")[:64],
-            )
+        """委托 `backend_change_curator` 写入慢脑观察物体与关键帧。"""
+        ingest_planner_observations_helper(
+            self, step, list(robot_xyz), yaw_rad, rgb_path, decision, floor_id=floor_id
+        )
 
     def _execute_memory_recall(self, query: str) -> tuple[dict[str, Any], list[str]]:
-        """执行真实 `query_memory`：检索 `AnchorIndex` 与已记忆物体并附带历史关键帧原图。"""
-        q = str(query or "").strip()
-        anchor_hits = self.anchor_index.query_anchors(text_query=q or None, top_k=5)
-        q_low = q.lower()
-        obj_hits: list[dict[str, Any]] = []
-        kf_paths: list[str] = []
-        meta_map = getattr(self.memory, "object_meta", None) or {}
-        for obj in self.memory.graph.objects.values():
-            meta = meta_map.get(obj.object_id)
-            desc = str(getattr(meta, "description", "") or "")
-            sctx = str(getattr(meta, "spatial_context", "") or "")
-            text = f"{obj.label} {desc} {sctx}".lower()
-            if not q_low or q_low in text or obj.label.lower() in q_low:
-                obj_hits.append({
-                    "id": obj.object_id,
-                    "label": obj.label,
-                    "xyz": [round(float(v), 2) for v in obj.world_center_xyz],
-                    "desc": desc,
-                    "room": obj.room_id,
-                })
-                kf_p = self.memory.graph.keyframe_rgb_paths.get(obj.anchor_keyframe_id)
-                if kf_p and kf_p not in kf_paths and Path(kf_p).is_file():
-                    kf_paths.append(kf_p)
-        for h in anchor_hits:
-            kf_p = self.memory.graph.keyframe_rgb_paths.get(h.anchor.best_keyframe_id)
-            if kf_p and kf_p not in kf_paths and Path(kf_p).is_file():
-                kf_paths.append(kf_p)
-        recall = {
-            "query": q,
-            "anchors": [
-                {"id": h.anchor.anchor_id, "kind": h.anchor.anchor_kind, "floor": h.anchor.floor_id, "text": h.anchor.ocr_text, "xyz": [round(v, 2) for v in h.anchor.world_center_xyz]}
-                for h in anchor_hits[:5]
-            ],
-            "objects": obj_hits[:5],
-        }
-        return recall, kf_paths[:2]
+        """委托 `backend_change_curator` 执行 `query_memory` 检索。"""
+        return execute_memory_recall_helper(self, query)
 
     def _wait_for_pose(self, timeout_s: float = 15.0) -> tuple[dict[str, Any], list[float], float] | None:
         """刷新心跳并等待 mailbox 出现有效估计位姿。"""
@@ -699,6 +668,43 @@ class Phase5EmbodiedLiveRunner:
             "scanned_yaw_deg": round(self._scanned_yaw_deg, 1),
         }
 
+    def _on_backend_curator_finding(self, payload: dict[str, Any]) -> None:
+        """接收后台策展器发现并写入内存队列与派单列表（调用方已持有 `_curation_lock`）。"""
+        note = payload.get("memory_note")
+        if isinstance(note, dict):
+            self._backend_memory_notes.append(note)
+        disp = payload.get("dispatch_record")
+        if isinstance(disp, dict):
+            self._dispatch_contacts.append(disp)
+
+    def _drain_backend_memory_notes(self, *, floor_id: str) -> list[dict[str, Any]]:
+        """委托 `backend_change_curator` 同步后台发现到记忆并返回近期笔记。"""
+        return drain_backend_memory_notes_helper(self, floor_id=floor_id)
+
+    def _reset_subgoal_anchor(self) -> None:
+        """在新子目标启动前清空 S1 锚点图状态，待首次快选 tick 冻结。"""
+        self._subgoal_anchor_image = None
+        self._subgoal_anchor_epoch = 0
+        self._subgoal_start_meta = {}
+        self._subgoal_start_mono = None
+        self._subgoal_start_xyz = None
+
+    def _freeze_subgoal_anchor(
+        self,
+        tail_image: Path,
+        obs: dict[str, Any] | None,
+        robot_xyz: Sequence[float],
+        yaw_rad: float,
+    ) -> None:
+        """委托 `backend_change_curator` 冻结当前 epoch 锚点双联图。"""
+        freeze_subgoal_anchor_helper(
+            self,
+            tail_image,
+            sim_s=extract_observation_sim_time_s(obs),
+            robot_xyz=list(robot_xyz),
+            yaw_rad=yaw_rad,
+        )
+
     def _record_s1_signal(self, verdict: FastSelectorVerdict) -> bool:
         """对 S1 非空状态信号按 `(signal, signal_note[:16])` 执行 2.5s 冷却去重并缓存待 S2 消费。"""
         sig = str(getattr(verdict, "signal", "NONE") or "NONE").strip().upper()
@@ -723,6 +729,11 @@ class Phase5EmbodiedLiveRunner:
         )
         if len(self._pending_s1_signals) > 12:
             del self._pending_s1_signals[:-12]
+        if sig in ("ANOMALY", "NEED_INSPECT") and self.backend_curator is not None:
+            hint_fn = getattr(self.backend_curator, "notify_external_hint", None)
+            if callable(hint_fn):
+                sim_s = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
+                hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", sim_s)
         if sig in ("ANOMALY", "NEED_INSPECT", "SUBGOAL_DONE"):
             self._urgent_s1_wakeup = True
         return True
@@ -1299,16 +1310,43 @@ class Phase5EmbodiedLiveRunner:
         goal_rel_m: list[float] | None = None
         if self._current_goal_xyz is not None and len(self._current_goal_xyz) >= 3:
             goal_rel_m = self._relative_goal_body(robot_xyz, yaw_rad, self._current_goal_xyz)
-        # 实时抢占模式下仅送当前最新双联图，避免出生点静止行人图像滞留 Prefix B 导致持续误抢占
-        prefix_imgs = () if self.enable_fast_preemption else tuple(self._prefix_images)
+        # 在每个子目标 epoch 的首次快选 tick 冻结 t_0 锚点双联图，供 Prefix B 与 t_now 对比。
+        self._freeze_subgoal_anchor(tail_image, obs, robot_xyz, yaw_rad)
+        has_anchor = (
+            self._subgoal_anchor_image is not None and self._subgoal_anchor_image.is_file()
+        )
+        prefix_imgs: tuple[Path, ...] = (
+            (self._subgoal_anchor_image,)
+            if has_anchor and self._subgoal_anchor_image is not None
+            else (() if self.enable_fast_preemption else tuple(self._prefix_images))
+        )
+        prefix_rev = self._subgoal_anchor_epoch if has_anchor else 1
+        submap_summary = dict(br_res.to_stable_submap_summary())
+        if self._subgoal_start_meta:
+            submap_summary["subgoal_start"] = dict(self._subgoal_start_meta)
+        elapsed_s = (
+            max(0.0, time.monotonic() - self._subgoal_start_mono)
+            if self._subgoal_start_mono is not None
+            else 0.0
+        )
+        disp_m = (
+            math.dist(robot_xyz, self._subgoal_start_xyz)
+            if self._subgoal_start_xyz is not None
+            else 0.0
+        )
+        action_progress = {
+            "elapsed_s": round(elapsed_s, 2),
+            "disp_from_start_m": round(disp_m, 3),
+        }
         bundle = self.context_builder.build_bundle(
             topology_summary={"floors": ["F1", "F2"] if self.two_floor_explore else ["F1"], "task": self.task_instruction},
-            submap_summary=br_res.to_stable_submap_summary(),
+            submap_summary=submap_summary,
             prefix_b_images=prefix_imgs,
             delta_tail_image=tail_image,
             probe_signal=br_res.probe_signal,
             track_deltas=(bev_obs.dynamic_tracks_body or br_res.track_records),
-            prefix_revision=1,
+            action_progress=action_progress,
+            prefix_revision=prefix_rev,
             extra_redlines=_DEFAULT_FAST_REDLINES,
             robot_state=self._current_robot_state,
             current_goal_rel_m=goal_rel_m,
@@ -1343,40 +1381,8 @@ class Phase5EmbodiedLiveRunner:
             )
 
     def _run_yield_drill(self, run_id: str) -> dict[str, Any]:
-        """向真实 Go2 狗下发 `YIELD_LEFT` 有界让行预案并记录物理位移与收据。"""
-        before = self._wait_for_pose(timeout_s=10.0)
-        pb = DEFAULT_TACTICAL_PLAYBOOKS["YIELD_LEFT"]
-        extra = pb.to_maneuver_params()
-        extra.pop("reverse", None)
-        t0 = time.monotonic()
-        req = waypoint_mailbox.submit(
-            self.mailbox,
-            action="maneuver",
-            ttl_s=15.0,
-            pose_source=self.pose_source,
-            run_id=run_id,
-            extra=extra,
-        )
-        res = self._wait_for_action(int(req["seq"]), run_id, timeout_s=20.0, pump_fast_selector=False)
-        elapsed_s = time.monotonic() - t0
-        after = self._wait_for_pose(timeout_s=5.0)
-        disp_m = None
-        dyaw_deg = None
-        if before is not None and after is not None:
-            disp_m = round(math.dist(before[1], after[1]), 4)
-            dyaw_deg = round(math.degrees(after[2] - before[2]), 2)
-        return {
-            "playbook_id": pb.playbook_id,
-            "params": extra,
-            "seq": req["seq"],
-            "status": res.get("status"),
-            "success": bool(res.get("success")),
-            "event": res.get("event"),
-            "reason": res.get("reason"),
-            "elapsed_s": round(elapsed_s, 2),
-            "displacement_m": disp_m,
-            "delta_yaw_deg": dyaw_deg,
-        }
+        """委托 `patrol_recovery.run_yield_drill_helper` 执行有界让行演练。"""
+        return run_yield_drill_helper(self, run_id)
 
     def _run_maneuver_pulse(
         self,
@@ -1387,207 +1393,30 @@ class Phase5EmbodiedLiveRunner:
         duration_s: float,
         pump_fast: bool = True,
     ) -> dict[str, Any]:
-        """下发单次有界 `maneuver` 脉冲（用于楼梯直通与脱困）。"""
-        self._action_epoch += 1
-        req = waypoint_mailbox.submit(
-            self.mailbox,
-            action="maneuver",
-            ttl_s=15.0,
-            pose_source=self.pose_source,
-            run_id=run_id,
-            extra={
-                "body_forward_mps": max(-0.45, min(0.50, float(forward))),
-                "body_lateral_mps": 0.0,
-                "yaw_rate_rps": max(-0.15, min(0.15, float(yaw_rate))),
-                "duration_s": max(0.1, min(2.0, float(duration_s))),
-                "action_epoch": self._action_epoch,
-            },
-        )
-        return self._wait_for_action(
-            int(req["seq"]),
-            run_id,
-            timeout_s=max(10.0, duration_s + 12.0),
-            pump_fast_selector=pump_fast,
-            allow_preemption=False,
+        """委托 `patrol_recovery.run_maneuver_pulse_helper` 下发有界机动脉冲。"""
+        return run_maneuver_pulse_helper(
+            self, run_id, forward=forward, yaw_rate=yaw_rate, duration_s=duration_s, pump_fast=pump_fast
         )
 
     def _align_yaw(self, run_id: str, target_yaw: float, *, max_pulses: int = 24) -> bool:
-        """优先用原生 `yaw` 动作快速对准大角度，再用有界微调脉冲精对准（仅使用测量位姿）。"""
-        pose = self._wait_for_pose(timeout_s=5.0)
-        if pose is None:
-            return False
-        err = _angle_diff(target_yaw, pose[2])
-        if abs(err) <= 0.14:
-            return True
-        if abs(err) > 0.25:
-            self._action_epoch += 1
-            req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="yaw",
-                ttl_s=60.0,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={"delta_yaw_rad": err, "action_epoch": self._action_epoch},
-            )
-            self._wait_for_action(
-                int(req["seq"]),
-                run_id,
-                timeout_s=65.0,
-                pump_fast_selector=False,
-                allow_preemption=False,
-            )
-        for _ in range(max_pulses):
-            pose = self._wait_for_pose(timeout_s=5.0)
-            if pose is None:
-                return False
-            err = _angle_diff(target_yaw, pose[2])
-            if abs(err) <= 0.14:
-                return True
-            rate = 0.15 if err > 0.0 else -0.15
-            dur = min(2.0, max(0.45, abs(err) / 0.15))
-            self._run_maneuver_pulse(run_id, forward=0.0, yaw_rate=rate, duration_s=dur, pump_fast=False)
-        return False
+        """委托 `patrol_recovery.align_yaw_helper` 对准目标偏航角。"""
+        return align_yaw_helper(self, run_id, target_yaw, max_pulses=max_pulses)
 
     def _run_panoramic_scan(self, run_id: str, *, steps: int = 6, step_deg: float = 60.0) -> int:
-        """在净空安全处原地分段旋转 360° 以补全建图与回环锚点。"""
-        ok = 0
-        for _ in range(steps):
-            self._action_epoch += 1
-            req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="yaw",
-                ttl_s=12.0,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={"delta_yaw_rad": math.radians(step_deg), "action_epoch": self._action_epoch},
-            )
-            res = self._wait_for_action(
-                int(req["seq"]),
-                run_id,
-                timeout_s=14.0,
-                pump_fast_selector=True,
-                allow_preemption=False,
-            )
-            ok += int(_is_action_confirmed_success(res) or _is_action_confirmed_success(self._run_maneuver_pulse(run_id, forward=0.0, yaw_rate=0.15 if step_deg >= 0 else -0.15, duration_s=min(2.0, max(0.6, abs(math.radians(step_deg)) / 0.15)), pump_fast=False)))
-        self._scans_executed += 1
-        return ok
+        """委托 `patrol_recovery.run_panoramic_scan_helper` 执行原地分段旋转。"""
+        return run_panoramic_scan_helper(self, run_id, steps=steps, step_deg=step_deg)
 
     def _run_stuck_recovery(self, run_id: str, step: int) -> dict[str, Any]:
-        """航点受阻时执行一次短距后退微转脱困脉冲。"""
-        yaw_rate = 0.15 if (step % 2 == 0) else -0.15
-        return self._run_maneuver_pulse(run_id, forward=-0.35, yaw_rate=yaw_rate, duration_s=1.2, pump_fast=False)
+        """委托 `patrol_recovery.run_stuck_recovery_helper` 执行脱困脉冲。"""
+        return run_stuck_recovery_helper(self, run_id, step)
 
     def _climb_stairs_to_floor2(
         self,
         run_id: str,
         origin_xyz: list[float],
     ) -> dict[str, Any]:
-        """沿测量位姿与 RGB 快照分三段直通爬升至二楼（零真值、全有界 `maneuver`）。"""
-        x0, y0, z0 = origin_xyz
-        pulses = 0
-        # 阶段 A：分段返回一楼楼梯口附近待命点（居中对齐 0.6 m 以内，单跳 <= 5.0 m）
-        for hop in range(8):
-            pose = self._wait_for_pose(timeout_s=5.0)
-            if pose is None:
-                break
-            cur = pose[1]
-            dx = x0 - cur[0]
-            dy = y0 - cur[1]
-            dist_xy = math.hypot(dx, dy)
-            if dist_xy <= 0.60 and abs(cur[2] - z0) <= 0.6:
-                break
-            step_len = min(5.0, dist_xy)
-            hop_goal = [
-                cur[0] + dx * (step_len / dist_xy),
-                cur[1] + dy * (step_len / dist_xy),
-                z0,
-            ]
-            self._action_epoch += 1
-            req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="goto",
-                goal=hop_goal,
-                ttl_s=60.0,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={"action_epoch": self._action_epoch},
-            )
-            res = self._wait_for_action(int(req["seq"]), run_id, timeout_s=60.0, pump_fast_selector=True)
-            if res.get("success") and step_len >= dist_xy - 0.1:
-                break
-            if not res.get("success"):
-                self._run_stuck_recovery(run_id, hop)
-        self._capture_snapshot("stair_staging")
-        start_pose = self._wait_for_pose(timeout_s=5.0)
-        start_xyz = list(start_pose[1]) if start_pose else list(origin_xyz)
-
-        # 阶段 B：沿 y=y0 中轴对准 -X 爬升第一段楼梯直至稳踏中间平台
-        self._align_yaw(run_id, math.pi)
-        for p_idx in range(16):
-            pose = self._wait_for_pose(timeout_s=5.0)
-            if pose is None or (pose[1][2] >= z0 + 1.55 and pose[1][0] <= x0 - 6.8):
-                break
-            ct_bias = max(-0.20, min(0.20, 0.30 * (pose[1][1] - y0)))
-            err = _angle_diff(math.pi + ct_bias, pose[2])
-            yr = max(-0.10, min(0.10, 0.35 * err))
-            prev_xyz = pose[1]
-            self._run_maneuver_pulse(run_id, forward=0.45, yaw_rate=yr, duration_s=1.8, pump_fast=True)
-            pulses += 1
-            after = self._wait_for_pose(timeout_s=3.0)
-            if after and math.dist(after[1], prev_xyz) < 0.08:
-                self._run_maneuver_pulse(run_id, forward=-0.30, yaw_rate=0.10 if p_idx % 2 == 0 else -0.10, duration_s=1.0, pump_fast=False)
-                self._align_yaw(run_id, math.pi, max_pulses=6)
-        self._capture_snapshot("stair_landing")
-        landing_pose = self._wait_for_pose(timeout_s=5.0)
-        landing_xyz = list(landing_pose[1]) if landing_pose else None
-
-        # 阶段 C：沿 x=x0-7.4 中轴对准 +Y 穿越中间平台至第二段楼梯口
-        self._align_yaw(run_id, 0.5 * math.pi)
-        for p_idx in range(16):
-            pose = self._wait_for_pose(timeout_s=5.0)
-            if pose is None or pose[1][1] >= y0 + 8.7:
-                break
-            ct_bias = max(-0.20, min(0.20, 0.30 * (pose[1][0] - (x0 - 7.4))))
-            err = _angle_diff(0.5 * math.pi + ct_bias, pose[2])
-            yr = max(-0.10, min(0.10, 0.35 * err))
-            prev_xyz = pose[1]
-            self._run_maneuver_pulse(run_id, forward=0.45, yaw_rate=yr, duration_s=1.8, pump_fast=True)
-            pulses += 1
-            after = self._wait_for_pose(timeout_s=3.0)
-            if after and math.dist(after[1], prev_xyz) < 0.08:
-                self._run_maneuver_pulse(run_id, forward=-0.30, yaw_rate=0.10 if p_idx % 2 == 0 else -0.10, duration_s=1.0, pump_fast=False)
-                self._align_yaw(run_id, 0.5 * math.pi, max_pulses=6)
-        self._capture_snapshot("stair_flight2_base")
-
-        # 阶段 D：沿 y=y0+9.0 中轴对准 +X 爬升第二段楼梯直登二楼（停在 x0+1.8 安全出口，避开大厅行人巡逻线）
-        self._align_yaw(run_id, 0.0)
-        for p_idx in range(22):
-            pose = self._wait_for_pose(timeout_s=5.0)
-            if pose is None or (pose[1][2] >= z0 + 3.00 and pose[1][0] >= x0 + 1.8):
-                break
-            ct_bias = max(-0.20, min(0.20, -0.30 * (pose[1][1] - (y0 + 9.0))))
-            err = _angle_diff(ct_bias, pose[2])
-            yr = max(-0.10, min(0.10, 0.35 * err))
-            prev_xyz = pose[1]
-            self._run_maneuver_pulse(run_id, forward=0.45, yaw_rate=yr, duration_s=1.8, pump_fast=True)
-            pulses += 1
-            after = self._wait_for_pose(timeout_s=3.0)
-            if after and math.dist(after[1], prev_xyz) < 0.08:
-                self._run_maneuver_pulse(run_id, forward=-0.30, yaw_rate=0.10 if p_idx % 2 == 0 else -0.10, duration_s=1.0, pump_fast=False)
-                self._align_yaw(run_id, 0.0, max_pulses=6)
-        self._capture_snapshot("stair_floor2_top")
-        top_pose = self._wait_for_pose(timeout_s=5.0)
-        top_xyz = list(top_pose[1]) if top_pose else list(start_xyz)
-        delta_z = round(top_xyz[2] - z0, 3)
-        success = delta_z >= 2.6
-        return {
-            "success": success,
-            "pulses": pulses,
-            "start_xyz": [round(v, 3) for v in start_xyz],
-            "landing_xyz": ([round(v, 3) for v in landing_xyz] if landing_xyz else None),
-            "top_xyz": [round(v, 3) for v in top_xyz],
-            "delta_z_m": delta_z,
-        }
+        """委托 `patrol_recovery.climb_stairs_to_floor2_helper` 爬升至二楼。"""
+        return climb_stairs_to_floor2_helper(self, run_id, origin_xyz)
 
     def run(self, *, max_steps: int = 5) -> dict[str, Any]:
         """执行完整 Phase 5/6 实走闭环（含动态抢占与可选两层百米探索）并写入报告。"""
@@ -1611,8 +1440,11 @@ class Phase5EmbodiedLiveRunner:
         accepted_goals = 0
         reached_goals = 0
         last_feedback = "Phase 5/6 live episode started."
+        backend_curator_stats: dict[str, Any] | None = None
 
         try:
+            if self.backend_curator is not None:
+                self.backend_curator.start()
             init_pose = self._wait_for_pose(timeout_s=15.0)
             if init_pose is not None:
                 origin_xyz = list(init_pose[1])
@@ -1778,8 +1610,12 @@ class Phase5EmbodiedLiveRunner:
                     key=lambda s: sig_prio.get(str(s.get("signal", "")).upper(), 3),
                 )
                 delivered_signals = prioritized_signals[:6]
+                backend_notes = self._drain_backend_memory_notes(
+                    floor_id=("F2" if reached_floor2 else "F1")
+                )
                 dynamic_events = [
                     *[{"kind": "s1_signal", **sig} for sig in delivered_signals],
+                    *backend_notes,
                     *[{"kind": "preempt", "playbook": e["playbook_id"], "reason": e["reason_code"], "step_xyz": e.get("robot_xyz")} for e in self._preemption_events[-3:]],
                     *[{"kind": "track", "id": t["track_id"], "dist_m": t["dist_m"], "bearing_deg": t["bearing_deg"], "closing": t["closing"], "ttc_s": t["ttc_s"]} for t in self._latest_dynamic_tracks_body[:3]],
                 ]
@@ -1790,6 +1626,8 @@ class Phase5EmbodiedLiveRunner:
                         for s in delivered_signals[:3]
                     )
                     effective_feedback = f"{last_feedback}; s1_signals=[{sig_summary}]"
+                if any(n.get("request_safety_hold") for n in backend_notes):
+                    effective_feedback = f"{effective_feedback}; backend_safety_hold_requested=true"
                 self.slow_session.append_user_turn(
                     f"step={step} xyz={[round(v, 2) for v in robot_xyz]} "
                     f"yaw_deg={round(math.degrees(yaw_rad), 1)} "
@@ -1823,14 +1661,15 @@ class Phase5EmbodiedLiveRunner:
                     decision,
                     floor_id=("F2" if reached_floor2 else "F1"),
                 )
-                ingest_s2_curation_and_intent(
-                    self,
-                    decision,
-                    step=step,
-                    sim_time_s=extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox)),
-                    robot_xyz=robot_xyz,
-                    floor_id=("F2" if reached_floor2 else "F1"),
-                )
+                with self._curation_lock:
+                    ingest_s2_curation_and_intent(
+                        self,
+                        decision,
+                        step=step,
+                        sim_time_s=extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox)),
+                        robot_xyz=robot_xyz,
+                        floor_id=("F2" if reached_floor2 else "F1"),
+                    )
                 # 单步内至多执行 1 次真实 query_memory 召回，随后立即再决策一次。
                 if decision.action == "query_memory":
                     recall, recall_imgs = self._execute_memory_recall(decision.query or self.target_label or "")
@@ -1926,6 +1765,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
+                    self._reset_subgoal_anchor()
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(
                         self.mailbox,
@@ -1966,6 +1806,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
+                    self._reset_subgoal_anchor()
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(
                         self.mailbox,
@@ -1995,6 +1836,7 @@ class Phase5EmbodiedLiveRunner:
                     exec_info = {"seq": req["seq"], "goal_xyz": [round(v, 3) for v in goal_xyz], "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
                     last_feedback = f"goto_xyz {exec_info['goal_xyz']} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
                 elif decision.action == "scan":
+                    self._reset_subgoal_anchor()
                     self.slow_session.update_intent_context(mission_mode="SCAN_ROOM", clear_goal=True)
                     self._update_mode_progress(yaw_rad)
                     ok_cnt = self._run_panoramic_scan(run_id, steps=1, step_deg=60.0)
@@ -2011,6 +1853,7 @@ class Phase5EmbodiedLiveRunner:
                     exec_info = {"status": res.get("status"), "success": bool(res.get("success"))}
                     last_feedback = f"maneuver -> {res.get('status')}"
                 elif decision.action == "self_recover":
+                    self._reset_subgoal_anchor()
                     e = exec_info = execute_patrol_self_recovery(self, run_id, step, decision.recovery_strategy)
                     last_feedback = f"self_recover({e['strategy']},{e['chosen_sector']}) -> {e['status']}"
                 else:
@@ -2065,7 +1908,12 @@ class Phase5EmbodiedLiveRunner:
                         time.sleep(0.1)
                 except OSError as exc:
                     stop_receipt = {"error": type(exc).__name__}
+            if self.backend_curator is not None:
+                backend_curator_stats = self.backend_curator.flush_and_close(timeout_s=15.0)
 
+        with self._curation_lock:
+            curation_snapshot = self.curation_ledger.query_events(max_results=50)
+            dispatch_snapshot = list(self._dispatch_contacts)
         valid_fast = sum(1 for v in self._fast_verdicts if v.reason_code not in ("malformed_json", "empty_response", "timeout"))
         max_reason_len = max((len(v.reason_code) for v in self._fast_verdicts), default=0)
         report: dict[str, Any] = {
@@ -2090,8 +1938,9 @@ class Phase5EmbodiedLiveRunner:
                 "events": ocr_events,
             },
             "backend_status": self._read_backend_status(),
-            "curation_events": self.curation_ledger.query_events(max_results=50),
-            "dispatch_contacts": list(self._dispatch_contacts),
+            "backend_curator_stats": backend_curator_stats,
+            "curation_events": curation_snapshot,
+            "dispatch_contacts": dispatch_snapshot,
             "preemption_events": list(self._preemption_events),
             "stair_climb": self._stair_climb_summary,
             "floor_summary": {
@@ -2114,29 +1963,8 @@ class Phase5EmbodiedLiveRunner:
         robot_xyz: list[float],
         step: int,
     ) -> list[dict[str, Any]]:
-        """在长程探索中剔除短期失败黑名单并优先保留远离近期轨迹的未访问前沿。"""
-        if not self.two_floor_explore or not candidates:
-            return candidates
-        active_bl = {k for k, exp in self._blacklist.items() if exp >= step}
-        non_bl = [c for c in candidates if str(c.get("id", "")) not in active_bl]
-        pool = non_bl if non_bl else candidates
-        recent = self._visited_xyz[-6:]
-        fresh: list[dict[str, Any]] = []
-        for cand in pool:
-            goal = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
-            if len(goal) >= 2 and all(
-                abs(robot_xyz[2] - vz) > 1.2 or math.hypot(float(goal[0]) - vx, float(goal[1]) - vy) > 1.6
-                for vx, vy, vz in recent
-            ):
-                fresh.append(cand)
-        pool_out = fresh if fresh else pool
-        pool_out.sort(
-            key=lambda c: (
-                0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 7.5) else 1,
-                -int(c.get("frontier_cells", 0) or 0),
-            )
-        )
-        return pool_out
+        """委托 `patrol_recovery.filter_exploration_candidates_helper` 过滤候选。"""
+        return filter_exploration_candidates_helper(self, candidates, robot_xyz, step)
 
 
 __all__ = ["Phase5EmbodiedLiveRunner"]

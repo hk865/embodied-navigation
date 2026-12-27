@@ -7,6 +7,9 @@ import time
 from typing import Any
 
 from embodied_navigation.agent.adapters.ego_bev_renderer import DIRECTION_ANGLES_DEG
+from embodied_navigation.agent.contracts.fast_harness import DEFAULT_TACTICAL_PLAYBOOKS
+from embodied_navigation.common.geometry import wrap_angle
+from embodied_navigation.planning.exploration import waypoint_mailbox
 
 _VALID_STRATEGIES = (
     "escape_open_sector",
@@ -140,4 +143,321 @@ def execute_patrol_self_recovery(
     }
 
 
-__all__ = ["execute_patrol_self_recovery"]
+def run_yield_drill_helper(runner: Any, run_id: str) -> dict[str, Any]:
+    """向真实 Go2 狗下发 `YIELD_LEFT` 有界让行预案并记录物理位移与收据。"""
+    before = runner._wait_for_pose(timeout_s=10.0)
+    pb = DEFAULT_TACTICAL_PLAYBOOKS["YIELD_LEFT"]
+    extra = pb.to_maneuver_params()
+    extra.pop("reverse", None)
+    t0 = time.monotonic()
+    req = waypoint_mailbox.submit(
+        runner.mailbox,
+        action="maneuver",
+        ttl_s=15.0,
+        pose_source=runner.pose_source,
+        run_id=run_id,
+        extra=extra,
+    )
+    res = runner._wait_for_action(int(req["seq"]), run_id, timeout_s=20.0, pump_fast_selector=False)
+    elapsed_s = time.monotonic() - t0
+    after = runner._wait_for_pose(timeout_s=5.0)
+    disp_m = None
+    dyaw_deg = None
+    if before is not None and after is not None:
+        disp_m = round(math.dist(before[1], after[1]), 4)
+        dyaw_deg = round(math.degrees(after[2] - before[2]), 2)
+    return {
+        "playbook_id": pb.playbook_id,
+        "params": extra,
+        "seq": req["seq"],
+        "status": res.get("status"),
+        "success": bool(res.get("success")),
+        "event": res.get("event"),
+        "reason": res.get("reason"),
+        "elapsed_s": round(elapsed_s, 2),
+        "displacement_m": disp_m,
+        "delta_yaw_deg": dyaw_deg,
+    }
+
+
+def align_yaw_helper(
+    runner: Any,
+    run_id: str,
+    target_yaw: float,
+    *,
+    max_pulses: int = 24,
+) -> bool:
+    """优先用原生 `yaw` 动作快速对准大角度，再用有界微调脉冲精对准（仅使用测量位姿）。"""
+    pose = runner._wait_for_pose(timeout_s=5.0)
+    if pose is None:
+        return False
+    err = wrap_angle(float(target_yaw) - float(pose[2]))
+    if abs(err) <= 0.14:
+        return True
+    if abs(err) > 0.25:
+        runner._action_epoch += 1
+        req = waypoint_mailbox.submit(
+            runner.mailbox,
+            action="yaw",
+            ttl_s=60.0,
+            pose_source=runner.pose_source,
+            run_id=run_id,
+            extra={"delta_yaw_rad": err, "action_epoch": runner._action_epoch},
+        )
+        runner._wait_for_action(
+            int(req["seq"]),
+            run_id,
+            timeout_s=65.0,
+            pump_fast_selector=False,
+            allow_preemption=False,
+        )
+    for _ in range(max_pulses):
+        pose = runner._wait_for_pose(timeout_s=5.0)
+        if pose is None:
+            return False
+        err = wrap_angle(float(target_yaw) - float(pose[2]))
+        if abs(err) <= 0.14:
+            return True
+        rate = 0.15 if err > 0.0 else -0.15
+        dur = min(2.0, max(0.45, abs(err) / 0.15))
+        runner._run_maneuver_pulse(run_id, forward=0.0, yaw_rate=rate, duration_s=dur, pump_fast=False)
+    return False
+
+
+def run_panoramic_scan_helper(
+    runner: Any,
+    run_id: str,
+    *,
+    steps: int = 6,
+    step_deg: float = 60.0,
+) -> int:
+    """在净空安全处原地分段旋转 360° 以补全建图与回环锚点。"""
+    ok = 0
+    for _ in range(steps):
+        runner._action_epoch += 1
+        req = waypoint_mailbox.submit(
+            runner.mailbox,
+            action="yaw",
+            ttl_s=12.0,
+            pose_source=runner.pose_source,
+            run_id=run_id,
+            extra={"delta_yaw_rad": math.radians(step_deg), "action_epoch": runner._action_epoch},
+        )
+        res = runner._wait_for_action(
+            int(req["seq"]),
+            run_id,
+            timeout_s=14.0,
+            pump_fast_selector=True,
+            allow_preemption=False,
+        )
+        ok += int(
+            _is_confirmed_success(res)
+            or _is_confirmed_success(
+                runner._run_maneuver_pulse(
+                    run_id,
+                    forward=0.0,
+                    yaw_rate=0.15 if step_deg >= 0 else -0.15,
+                    duration_s=min(2.0, max(0.6, abs(math.radians(step_deg)) / 0.15)),
+                    pump_fast=False,
+                )
+            )
+        )
+    runner._scans_executed += 1
+    return ok
+
+
+def climb_stairs_to_floor2_helper(
+    runner: Any,
+    run_id: str,
+    origin_xyz: list[float],
+) -> dict[str, Any]:
+    """沿测量位姿与 RGB 快照分三段直通爬升至二楼（零真值、全有界 `maneuver`）。"""
+    x0, y0, z0 = origin_xyz
+    pulses = 0
+    # 阶段 A：分段返回一楼楼梯口附近待命点（居中对齐 0.6 m 以内，单跳 <= 5.0 m）
+    for hop in range(8):
+        pose = runner._wait_for_pose(timeout_s=5.0)
+        if pose is None:
+            break
+        cur = pose[1]
+        dx = x0 - cur[0]
+        dy = y0 - cur[1]
+        dist_xy = math.hypot(dx, dy)
+        if dist_xy <= 0.60 and abs(cur[2] - z0) <= 0.6:
+            break
+        step_len = min(5.0, dist_xy)
+        hop_goal = [
+            cur[0] + dx * (step_len / dist_xy),
+            cur[1] + dy * (step_len / dist_xy),
+            z0,
+        ]
+        runner._action_epoch += 1
+        req = waypoint_mailbox.submit(
+            runner.mailbox,
+            action="goto",
+            goal=hop_goal,
+            ttl_s=60.0,
+            pose_source=runner.pose_source,
+            run_id=run_id,
+            extra={"action_epoch": runner._action_epoch},
+        )
+        res = runner._wait_for_action(int(req["seq"]), run_id, timeout_s=60.0, pump_fast_selector=True)
+        if res.get("success") and step_len >= dist_xy - 0.1:
+            break
+        if not res.get("success"):
+            runner._run_stuck_recovery(run_id, hop)
+    runner._capture_snapshot("stair_staging")
+    start_pose = runner._wait_for_pose(timeout_s=5.0)
+    start_xyz = list(start_pose[1]) if start_pose else list(origin_xyz)
+
+    # 阶段 B：沿 y=y0 中轴对准 -X 爬升第一段楼梯直至稳踏中间平台
+    runner._align_yaw(run_id, math.pi)
+    for p_idx in range(16):
+        pose = runner._wait_for_pose(timeout_s=5.0)
+        if pose is None or (pose[1][2] >= z0 + 1.55 and pose[1][0] <= x0 - 6.8):
+            break
+        ct_bias = max(-0.20, min(0.20, 0.30 * (pose[1][1] - y0)))
+        err = wrap_angle(math.pi + ct_bias - float(pose[2]))
+        yr = max(-0.10, min(0.10, 0.35 * err))
+        prev_xyz = pose[1]
+        runner._run_maneuver_pulse(run_id, forward=0.45, yaw_rate=yr, duration_s=1.8, pump_fast=True)
+        pulses += 1
+        after = runner._wait_for_pose(timeout_s=3.0)
+        if after and math.dist(after[1], prev_xyz) < 0.08:
+            runner._run_maneuver_pulse(run_id, forward=-0.30, yaw_rate=0.10 if p_idx % 2 == 0 else -0.10, duration_s=1.0, pump_fast=False)
+            runner._align_yaw(run_id, math.pi, max_pulses=6)
+    runner._capture_snapshot("stair_landing")
+    landing_pose = runner._wait_for_pose(timeout_s=5.0)
+    landing_xyz = list(landing_pose[1]) if landing_pose else None
+
+    # 阶段 C：沿 x=x0-7.4 中轴对准 +Y 穿越中间平台至第二段楼梯口
+    runner._align_yaw(run_id, 0.5 * math.pi)
+    for p_idx in range(16):
+        pose = runner._wait_for_pose(timeout_s=5.0)
+        if pose is None or pose[1][1] >= y0 + 8.7:
+            break
+        ct_bias = max(-0.20, min(0.20, 0.30 * (pose[1][0] - (x0 - 7.4))))
+        err = wrap_angle(0.5 * math.pi + ct_bias - float(pose[2]))
+        yr = max(-0.10, min(0.10, 0.35 * err))
+        prev_xyz = pose[1]
+        runner._run_maneuver_pulse(run_id, forward=0.45, yaw_rate=yr, duration_s=1.8, pump_fast=True)
+        pulses += 1
+        after = runner._wait_for_pose(timeout_s=3.0)
+        if after and math.dist(after[1], prev_xyz) < 0.08:
+            runner._run_maneuver_pulse(run_id, forward=-0.30, yaw_rate=0.10 if p_idx % 2 == 0 else -0.10, duration_s=1.0, pump_fast=False)
+            runner._align_yaw(run_id, 0.5 * math.pi, max_pulses=6)
+    runner._capture_snapshot("stair_flight2_base")
+
+    # 阶段 D：沿 y=y0+9.0 中轴对准 +X 爬升第二段楼梯直登二楼（停在 x0+1.8 安全出口，避开大厅行人巡逻线）
+    runner._align_yaw(run_id, 0.0)
+    for p_idx in range(22):
+        pose = runner._wait_for_pose(timeout_s=5.0)
+        if pose is None or (pose[1][2] >= z0 + 3.00 and pose[1][0] >= x0 + 1.8):
+            break
+        ct_bias = max(-0.20, min(0.20, -0.30 * (pose[1][1] - (y0 + 9.0))))
+        err = wrap_angle(ct_bias - float(pose[2]))
+        yr = max(-0.10, min(0.10, 0.35 * err))
+        prev_xyz = pose[1]
+        runner._run_maneuver_pulse(run_id, forward=0.45, yaw_rate=yr, duration_s=1.8, pump_fast=True)
+        pulses += 1
+        after = runner._wait_for_pose(timeout_s=3.0)
+        if after and math.dist(after[1], prev_xyz) < 0.08:
+            runner._run_maneuver_pulse(run_id, forward=-0.30, yaw_rate=0.10 if p_idx % 2 == 0 else -0.10, duration_s=1.0, pump_fast=False)
+            runner._align_yaw(run_id, 0.0, max_pulses=6)
+    runner._capture_snapshot("stair_floor2_top")
+    top_pose = runner._wait_for_pose(timeout_s=5.0)
+    top_xyz = list(top_pose[1]) if top_pose else list(start_xyz)
+    delta_z = round(top_xyz[2] - z0, 3)
+    return {
+        "success": delta_z >= 2.6,
+        "pulses": pulses,
+        "start_xyz": [round(v, 3) for v in start_xyz],
+        "landing_xyz": ([round(v, 3) for v in landing_xyz] if landing_xyz else None),
+        "top_xyz": [round(v, 3) for v in top_xyz],
+        "delta_z_m": delta_z,
+    }
+
+
+def run_maneuver_pulse_helper(
+    runner: Any,
+    run_id: str,
+    *,
+    forward: float,
+    yaw_rate: float,
+    duration_s: float,
+    pump_fast: bool = True,
+) -> dict[str, Any]:
+    """下发单次有界 `maneuver` 脉冲（用于楼梯直通与脱困）。"""
+    runner._action_epoch += 1
+    req = waypoint_mailbox.submit(
+        runner.mailbox,
+        action="maneuver",
+        ttl_s=15.0,
+        pose_source=runner.pose_source,
+        run_id=run_id,
+        extra={
+            "body_forward_mps": max(-0.45, min(0.50, float(forward))),
+            "body_lateral_mps": 0.0,
+            "yaw_rate_rps": max(-0.15, min(0.15, float(yaw_rate))),
+            "duration_s": max(0.1, min(2.0, float(duration_s))),
+            "action_epoch": runner._action_epoch,
+        },
+    )
+    return runner._wait_for_action(
+        int(req["seq"]),
+        run_id,
+        timeout_s=max(10.0, duration_s + 12.0),
+        pump_fast_selector=pump_fast,
+        allow_preemption=False,
+    )
+
+
+def run_stuck_recovery_helper(runner: Any, run_id: str, step: int) -> dict[str, Any]:
+    """航点受阻时执行一次短距后退微转脱困脉冲。"""
+    yaw_rate = 0.15 if (step % 2 == 0) else -0.15
+    return runner._run_maneuver_pulse(
+        run_id, forward=-0.35, yaw_rate=yaw_rate, duration_s=1.2, pump_fast=False
+    )
+
+
+def filter_exploration_candidates_helper(
+    runner: Any,
+    candidates: list[dict[str, Any]],
+    robot_xyz: list[float],
+    step: int,
+) -> list[dict[str, Any]]:
+    """在长程探索中剔除短期失败黑名单并优先保留远离近期轨迹的未访问前沿。"""
+    if not runner.two_floor_explore or not candidates:
+        return candidates
+    active_bl = {k for k, exp in runner._blacklist.items() if exp >= step}
+    non_bl = [c for c in candidates if str(c.get("id", "")) not in active_bl]
+    pool = non_bl if non_bl else candidates
+    recent = runner._visited_xyz[-6:]
+    fresh: list[dict[str, Any]] = []
+    for cand in pool:
+        goal = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
+        if len(goal) >= 2 and all(
+            abs(robot_xyz[2] - vz) > 1.2 or math.hypot(float(goal[0]) - vx, float(goal[1]) - vy) > 1.6
+            for vx, vy, vz in recent
+        ):
+            fresh.append(cand)
+    pool_out = fresh if fresh else pool
+    pool_out.sort(
+        key=lambda c: (
+            0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 7.5) else 1,
+            -int(c.get("frontier_cells", 0) or 0),
+        )
+    )
+    return pool_out
+
+
+__all__ = [
+    "align_yaw_helper",
+    "climb_stairs_to_floor2_helper",
+    "execute_patrol_self_recovery",
+    "filter_exploration_candidates_helper",
+    "run_maneuver_pulse_helper",
+    "run_panoramic_scan_helper",
+    "run_stuck_recovery_helper",
+    "run_yield_drill_helper",
+]
