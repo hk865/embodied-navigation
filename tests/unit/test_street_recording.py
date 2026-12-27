@@ -56,3 +56,25 @@ class StreetRecordingTests(unittest.TestCase):
         self.depth.fov = 90.0
         with self.assertRaisesRegex(ValueError, "rgb_depth_calibration_mismatch"):
             _synchronized_stamp(*self.batch)
+
+
+class NativeStampTests(unittest.TestCase):
+    def test_same_count_different_order_duplicate_or_dropped_tails(self):
+        from embodied_navigation.simulation.street.rtx_audit import compare_stamps
+
+        source = [100_000_000, 200_000_000, 300_000_000]
+        for bag in (source[:-1], source[1:], source[::-1], source[:2] + source[1:2], []):
+            self.assertFalse(compare_stamps(bag, source, 100_000_000)["exact"])
+        self.assertFalse(compare_stamps([], [], 100_000_000)["exact"])
+        self.assertTrue(compare_stamps(source, source, 100_000_000)["exact"])
+
+    def test_quantized_source_clock_keeps_strict_header_equality(self):
+        from embodied_navigation.simulation.street.rtx_audit import compare_stamps
+
+        source = [round(float(np.float32(203 + n / 200)) * 1e9) for n in range(20)]
+        stats = compare_stamps(source, source, 5_000_000)
+        self.assertTrue(stats["exact"])
+        self.assertGreater(stats["max_grid_offset_ns"], 0)
+        shifted = [t + 1 for t in source]
+        self.assertFalse(compare_stamps(shifted, source, 5_000_000)["exact"])
+        self.assertFalse(compare_stamps(source[::2], source[::2], 5_000_000)["exact"])
