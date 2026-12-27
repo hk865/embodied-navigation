@@ -329,7 +329,7 @@ def run_capture(config):
         context.latest_odom = ros.latest_odom
 
         cancellation.check()
-        physics_options = {"rtx_lidar": True, "journal": receipts.journal} if rtx_lidar is not None else {}
+        physics_options = {"rtx_lidar": True} if rtx_lidar is not None else {}
         art = setup_physics(
             roots, config.use_fabric, app, receipts.result, receipts.save, **physics_options
         )
@@ -337,6 +337,7 @@ def run_capture(config):
         # control loop uses; without this binding a first-tick error would raise
         # AttributeError while handling the real error.
         context.art = art
+        measure_stage_bodies = getattr(app, "measure_stage_bodies", None)
         cancellation.check()
         contract, canonical, indices, target, qdefault = initialize_articulation(
             art,
@@ -720,6 +721,10 @@ def run_capture(config):
                     "contacts": contact_monitor.contact_state.copy(),
                 },
             )
+            if measure_stage_bodies is not None:
+                # 与离线评分位姿共用刚完成的物理步。只写本地日志，无传感器发布或控制调用。
+                receipts.journal("scene_bodies.jsonl", dict(sim_time_s=measurement.actual_time,
+                                                           bodies=measure_stage_bodies()))
             receipts.journal("imu_stream.jsonl", sensor_rows[-1])
             # Full evidence lives in JSONL streams; keep a bounded final receipt.
             del rows[:-500]
