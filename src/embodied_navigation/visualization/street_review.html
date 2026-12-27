@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>街区观测复查 · Go2</title>
+<style>
+:root{color-scheme:light dark;--paper:light-dark(#f6f6f2,#101820);--ink:light-dark(#192733,#e2eaf2);
+--muted:light-dark(#576674,#aebecd);--surface:light-dark(#fff,#18222d);--edge:light-dark(#d5dedc,#354250);
+--vio:light-dark(#067263,#5fe2bd);--lio:light-dark(#375da6,#86b6ff);--object:light-dark(#a65303,#ffb564);
+--soft:color-mix(in srgb,var(--vio) 8%,var(--surface));accent-color:var(--vio)}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);
+font:14px/1.45 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1220px,100%);margin:auto;padding:clamp(10px,2.5vw,28px)}
+h1,h2,p{margin:0}h1{font-size:clamp(22px,3.3vw,31px);letter-spacing:-.035em;font-weight:650}
+h2{font-size:15px;font-weight:600}.row,header,nav,.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header,.row{justify-content:space-between}header{margin-bottom:18px}
+.tag{font-size:12px;color:var(--object);font-weight:600;letter-spacing:.04em;margin-bottom:4px}
+button,select{font:inherit;color:inherit;max-width:100%;background:var(--surface);border:1px solid var(--edge);
+border-radius:7px;padding:7px 12px;min-height:36px}select{font-weight:550;font-size:16px}
+button:enabled:hover,button[aria-pressed=true]{background:var(--soft);color:var(--vio);border-color:var(--vio)}
+button:disabled{opacity:.42}#play{background:var(--vio);border-color:var(--vio);color:var(--surface);min-width:76px}
+section{padding:clamp(10px,1.4vw,16px);background:var(--surface);border:1px solid var(--edge);border-radius:13px;min-width:0}
+.board{display:grid;grid-template-columns:2fr 1fr;gap:12px;margin-bottom:12px}
+.board section{display:flex;flex-direction:column;gap:10px}
+.board .row{min-height:36px}.quiet,small,footer{font-size:12px;color:var(--muted)}
+#meter,.strong{font-weight:600;color:var(--vio)}#meter{font-size:18px}
+.frame{aspect-ratio:2;position:relative;overflow:hidden;border-radius:7px;background:var(--paper)}
+.frame img{display:block;width:100%;height:100%;position:absolute;inset:0}.frame img+img{width:50%;left:50%}
+canvas{display:block;width:100%}#map{min-height:170px;flex:1;contain:size}#error{height:124px;cursor:crosshair}
+#time{display:block;width:100%;margin:0 0 6px;height:22px}
+.actions{gap:5px;justify-content:flex-end}.stack{display:flex;flex-direction:column;gap:4px}
+.mapkey,.chartkey{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px}
+.truth{color:var(--ink)}.post{color:var(--vio)}.lio{color:var(--lio)}.actor{color:var(--object)}
+#events:empty,[hidden]{display:none!important}#events{border-top:1px solid var(--edge);padding-top:12px;margin-top:10px}
+#events button{font-size:13px}#events small{margin-right:5px}
+footer{margin-top:12px;overflow-wrap:anywhere}#warning{font-weight:600;color:var(--object)}
+@media(max-width:800px){.board{grid-template-columns:1fr}.board section:last-child{display:grid;grid-template-columns:minmax(140px,2fr) 3fr}
+.board section:last-child .row{display:block}.board section:last-child canvas{grid-row:1/3;grid-column:2;height:180px}
+.mapkey{display:grid;gap:6px}#meter{font-size:16px}}
+@media(max-width:440px){.board section:last-child{display:flex}#map{height:190px}.mapkey{display:flex}
+button{padding-inline:9px}header{margin-bottom:12px}.chartkey{gap:8px;font-size:12px}}
+@media(pointer:coarse){button,select,#time{min-height:44px}}
+</style>
+<main>
+<header>
+  <div><div class="tag">仅限离线复查　·　含仿真真值</div><h1>Go2 街区观测与定位</h1></div>
+  <label class="stack"><small>独立场次</small><select id="scene" aria-label="选择录包场次"></select></label>
+</header>
+<div class="board">
+  <section>
+    <div class="row"><h2 id="caption">前视相机与全周占据</h2><button type="button" id="layer" aria-pressed="false">切换深度</button></div>
+    <div id="picture" class="frame"></div>
+    <p class="quiet" id="key"></p>
+    <p role="alert" id="warning" hidden></p>
+  </section>
+  <section>
+    <div class="row"><h2>俯视轨迹</h2><small id="height">上方为场地 +Y</small></div>
+    <canvas id="map" role="img" aria-label="场地平面下的基座真值、后视觉轨迹和物体位置"></canvas>
+    <div class="mapkey"><span id="truth" class="truth">○ 基座真值</span><span class="post">● 后视觉估计</span><span class="actor" id="object"></span></div>
+  </section>
+</div>
+<section>
+  <div class="row">
+    <div><label for="time" id="meter"></label>　<small id="counter"></small>　<span id="applied"></span></div>
+    <div class="actions">
+      <button type="button" id="prev">前一帧</button>
+      <button type="button" id="play">播放</button>
+      <button type="button" id="next">后一帧</button>
+      <button type="button" id="peak">后视觉峰值</button>
+      <button type="button" id="missing" aria-label="跳到下一段未应用视觉更新的首帧"></button>
+    </div>
+  </div>
+  <input id="time" type="range" min="0" step="1" aria-label="选择传感器时刻">
+  <div class="row">
+    <h2>三维位置误差 <small>毫米</small></h2>
+    <div class="chartkey"><span class="lio" id="lio"></span><span class="post" id="post"></span><span class="quiet" id="rmse"></span></div>
+  </div>
+  <canvas id="error" role="img" aria-label="全段位置误差与选中时刻，可使用上方滑块逐帧复查"></canvas>
+  <nav id="events" aria-label="按首次深度证据复查"></nav>
+</section>
+<footer>
+  <div id="origin"></div>
+  <p>原生仿真时钟 · 仅展示有完整估计的同步帧 · 前五秒共用刚体对齐 · 轨迹为基座原点 · 首次深度证据不代表智能体已报告</p>
+</footer>
+</main>
+<script id="dataset" type="application/json"><!--实测数据--></script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const data = JSON.parse(el("dataset").textContent);
+const titles = {fall:"街角 · 跌倒与起身",parcel:"街角 · 提包离开",keep:"街角 · 包裹留存",urbanverse:"街区 · 沿街行走",hospital:"医院 · 走廊移动"};
+const kinds = {pedestrian_fall:"跌倒",pedestrian_recovery:"起身",parcel_lift:"提包",parcel_departure:"带离"};
+let run, rows, now=0, playing=false, depth=false, token=0, timer, peak, maximum, bounds, chartArea;
+data.forEach((d,i)=>el("scene").add(new Option((i+1)+"　"+(titles[d.episode] || d.episode),String(i))));
+const color = id => getComputedStyle(el(id)).color;
+function paint(id) {
+  const canvas=el(id), w=canvas.clientWidth, h=canvas.clientHeight, d=window.devicePixelRatio||1;
+  canvas.width=Math.round(w*d); canvas.height=Math.round(h*d);
+  const c=canvas.getContext("2d");
+  c.scale(d,d); c.lineJoin="round"; c.lineCap="round"; c.font="12px system-ui";
+  const path=(points, ink, size=1.5, dash=[])=>{
+    c.beginPath(); c.strokeStyle=ink; c.lineWidth=size; c.setLineDash(dash);
+    points.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y)); c.stroke(); c.setLineDash([]);
+  };
+  const label=(s,x,y,align="left")=>{c.textAlign=align;c.fillStyle=color("origin");c.fillText(s,x,y)};
+  return {w,h,c,path,label};
+}
+function map() {
+  const {w,h,c,path,label}=paint("map"), [x,y,dx,dy]=bounds;
+  const scale=Math.min((w-30)/dx,(h-42)/dy);
+  const pair=(r,j)=>[w/2+(r[j]-x)*scale,h/2-7-(r[j+1]-y)*scale];
+  const grid=10**Math.floor(Math.log10(80/scale)), step=grid*scale<36?grid*2:grid;
+  const line=getComputedStyle(el("map").parentNode).borderTopColor;
+  const px=scale*step;
+  for(let i=w/2%px;i<w;i+=px)path([[i,0],[i,h-18]],line,0.7);
+  for(let j=(h/2-7)%px;j<h-18;j+=px)path([[0,j],[w,j]],line,0.7);
+  path([[6,h-5],[6+px,h-5]],color("origin"),2);
+  label(Number(step.toPrecision(3))+" 米",px+14,h-2);
+  label("+Y ↑",w-3,h-2,"right");
+  function trace(j,ink,mode) {
+    const a=rows.map(r=>pair(r,j));
+    c.globalAlpha=.23;path(a,ink,2);c.globalAlpha=1;
+    path(a.slice(0,now+1),ink,mode==="ring"?3:1.8,mode==="dot"?[4,3]:[]);
+    const [u,v]=a[now];c.beginPath();c.strokeStyle=c.fillStyle=ink;c.lineWidth=2;
+    if(mode==="square")c.fillRect(u-4.5,v-4.5,9,9);
+    else {c.arc(u,v,mode==="ring"?7:4,0,Math.PI*2);mode==="ring"?c.stroke():c.fill()}
+  }
+  trace(1,color("truth"),"ring");
+  trace(3,color("post"),"dot");
+  if(run.body)trace(7,color("object"),"square");
+}
+function chart() {
+  const {w,h,c,path,label}=paint("error"), l=35, r=w-14, bottom=h-22;
+  chartArea=[l,r];
+  const x=i=>l+(r-l)*i/(rows.length-1||1), y=m=>bottom-(bottom-11)*m/maximum;
+  const line=getComputedStyle(el("error").parentNode).borderTopColor;
+  for(const m of [0,maximum/2,maximum]) {
+    label(Number(m.toFixed(1)),l-7,y(m)+4,"right");path([[l,y(m)],[r,y(m)]],line,1);
+  }
+  const pieces=w<450?2:5;
+  for(let i=0;i<=pieces;i++){
+    const j=Math.round(i*(rows.length-1)/pieces);
+    label((rows[j][0]/1e9).toFixed(1)+" s",x(j),h-4,i===0?"left":i===pieces?"right":"center");
+  }
+  for(const e of run.markers){
+    const m=l+(r-l)*(e.at*1e9-rows[0][0])/(rows.at(-1)[0]-rows[0][0]);
+    if(m>=l&&m<=r)path([[m,6],[m,bottom]],color("object"),1.4,[2,3]);
+  }
+  c.fillStyle=color("lio");c.globalAlpha=.18;
+  run.updates.forEach((used,i)=>{
+    if(!used)c.fillRect(x(i)-1,6,Math.max(2,x(1)-x(0)),bottom-6);
+  });
+  c.globalAlpha=1;
+  for(const [j,id] of [[5,"lio"],[6,"post"]]){
+    const ink=color(id);path(rows.map((v,i)=>[x(i),y(v[j])]),ink,j===5?1:1.6);
+    c.beginPath();c.arc(x(now),y(rows[now][j]),3.6,0,Math.PI*2);c.fillStyle=ink;c.fill();
+  }
+  path([[x(now),6],[x(now),bottom]],color("origin"),1.2);
+}
+function update(){
+  const row=rows[now];
+  el("meter").textContent=(row[0]/1e9).toFixed(3)+" 秒";
+  el("counter").textContent=(now+1)+" / "+rows.length+" 帧";
+  el("applied").textContent=run.updates[now]?"已应用视觉更新":"本帧未应用视觉更新";
+  el("applied").className=run.updates[now]?"quiet":"actor";
+  el("time").value=now;
+  el("time").setAttribute("aria-valuetext",el("meter").textContent);
+  el("prev").disabled=!now;el("next").disabled=now===rows.length-1;
+  el("lio").textContent="LIO　"+row[5].toFixed(2);
+  el("post").textContent="后视觉　"+row[6].toFixed(2);
+  el("height").textContent=run.body?"实体高度　"+row[9].toFixed(3)+" 米":"基座在场地坐标系的投影";
+  el("caption").textContent=depth?"前视相机与同帧深度":"前视相机与全周占据";
+  el("layer").textContent=depth?"查看占据":"查看深度";
+  el("layer").setAttribute("aria-pressed",String(depth));
+  el("key").textContent=depth?"轴向深度 · 暖近冷远 · 0.5–50 米对数色标 · 无效深度置暗":"机头朝上 · 每圈 2 米 · 青色为地面回波，橙色为障碍回波，暗色未知";
+  map();chart();
+}
+function stop(){
+  playing=false;clearTimeout(timer);el("play").textContent="播放";
+}
+async function show(i){
+  const uid=++token, start=performance.now(), n=Math.max(0,Math.min(i,rows.length-1));
+  const dir=el("scene").value+"/";
+  const targets=[[dir+n+".png","同期原始前视缩放与全周占据"]];
+  if(depth)targets.push([dir+"d"+n+".png","同一时刻的原生深度"]);
+  const pictures=targets.map(([src,alt])=>{const p=new Image();p.src=src;p.alt=alt;return p});
+  try {
+    await Promise.all(pictures.map(p=>p.decode()));
+    if(uid!==token)return;
+    el("picture").replaceChildren(...pictures);
+    el("warning").hidden=true;now=n;update();
+    if(playing&&now<rows.length-1)timer=setTimeout(()=>show(now+1),Math.max(0,100-performance.now()+start));
+    else stop();
+  }catch(err){
+    if(uid!==token)return;
+    stop();el("picture").replaceChildren();el("warning").hidden=false;
+    el("warning").textContent="无法读取本地画面。请检查同级帧目录是否完整。";
+  }
+}
+function jump(i){stop();show(i)}
+function select(){
+  stop();run=data[+el("scene").value];rows=run.rows;depth=false;
+  el("picture").replaceChildren();el("layer").hidden=!run.depth;
+  el("origin").textContent=run.source+"　·　仿真纳秒以原始头时戳为准";
+  el("object").textContent=run.body==="Visitor"?"■ 人物髋部":run.body?"■ 包裹中心":"";
+  const range=[1,3,...(run.body?[7]:[])].flatMap(j=>rows.map(r=>[r[j],r[j+1]]));
+  const span=k=>{const a=range.map(p=>p[k]),lo=Math.min(...a),hi=Math.max(...a);return [(lo+hi)/2,Math.max(hi-lo,0.1)]};
+  const [x,dx]=span(0), [y,dy]=span(1);bounds=[x,y,dx,dy];
+  maximum=Math.max(1,Math.ceil(Math.max(...rows.map(r=>Math.max(r[5],r[6])))));
+  peak=rows.reduce((j,r,i)=>r[6]>rows[j][6]?i:j,0);
+  el("rmse").textContent="全段后视觉 RMSE　"+Math.sqrt(rows.reduce((v,r)=>v+r[6]**2,0)/rows.length).toFixed(2);
+  el("time").max=rows.length-1;
+  const gaps=run.updates.flatMap((used,i)=>!used&&(!i||run.updates[i-1])?[i]:[]);
+  el("missing").hidden=!gaps.length;
+  el("missing").textContent="未更新段 · "+gaps.length+" 处";
+  el("missing").onclick=()=>jump(gaps.find(i=>i>now)??gaps[0]);
+  const markers=el("events");markers.replaceChildren();
+  if(run.markers.length){
+    const note=document.createElement("small");note.textContent="物理生效 → 首次深度证据（秒）";markers.append(note);
+  }else if(run.body)markers.textContent="留存对照 · 该段未记录状态转换";
+  let at=Math.floor(rows.length/2);
+  run.markers.forEach((e,j)=>{
+    const entry=document.createElement("button");
+    entry.textContent=(kinds[e.kind]||e.kind)+"　"+e.at.toFixed(3)+" → "+(e.seen===null?"未证实":e.seen.toFixed(3));
+    const index=rows.findIndex(r=>r[0]+1>=(e.seen??e.at)*1e9);
+    entry.disabled=index<0 || (e.seen??e.at)*1e9+1<rows[0][0];
+    entry.onclick=()=>jump(index);markers.append(entry);
+    if(!j&&!entry.disabled)at=Math.min(rows.length-1,index+5);
+  });
+  now=at;show(at);
+}
+el("scene").onchange=select;
+el("time").oninput=e=>jump(+e.target.value);
+el("layer").onclick=()=>{depth=!depth;jump(now)};
+el("prev").onclick=()=>jump(now-1);
+el("next").onclick=()=>jump(now+1);
+el("peak").onclick=()=>jump(peak);
+el("play").onclick=()=>{
+  if(playing){stop();return}
+  playing=true;el("play").textContent="暂停";show(now===rows.length-1?0:now+1);
+};
+el("error").onclick=e=>{if(chartArea)jump(Math.round((e.offsetX-chartArea[0])*(rows.length-1)/(chartArea[1]-chartArea[0])))};
+select();
+const redraw=()=>{map();chart()};
+const observer=new ResizeObserver(redraw);
+observer.observe(el("error"));
+observer.observe(el("map"));
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",redraw);
+</script>
+</html>

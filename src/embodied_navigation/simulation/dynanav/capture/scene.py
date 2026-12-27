@@ -27,6 +27,8 @@ def start_simulation_app(use_fabric, *, rtx_lidar=False, log_to_stdout=False):
     app = SimulationApp(
         {
             "headless": True,
+            # 实验诊断仅留在本机。Kit 默认可在崩溃时自动上传进程转储。
+            "enable_crashreporter": False,
             "width": 512,
             "height": 512,
             "renderer": "RaytracedLighting",
@@ -37,6 +39,9 @@ def start_simulation_app(use_fabric, *, rtx_lidar=False, log_to_stdout=False):
             "sync_loads": bool(rtx_lidar),
             "limit_cpu_threads": 8,
             "extra_args": [
+                "--/crashreporter/enabled=false",
+                "--/app/uploadDumpsOnStartup=false",
+                "--/crashreporter/skipOldDumpUpload=true",
                 # The native launcher owns the bounded stdout/stderr sink. Keep
                 # Info (the original Kit file threshold), without a second file.
                 *(["--/log/file=", "--/log/enableStandardStreamOutput=true",
@@ -448,6 +453,54 @@ class ContactMonitor:
                 )
 
 
+def _align_stage_animation(app, result):
+    """仅当舞台声明由物理时间驱动动画时，在渲染更新前对齐时间。物理步仍由原生管理器独占。"""
+    import omni.usd
+
+    stage = omni.usd.get_context().get_stage()
+    if stage.GetRootLayer().customLayerData.get("animationClock") != "physics":
+        return
+    import omni.timeline
+    from isaacsim.core.simulation_manager import SimulationManager
+
+    timeline = omni.timeline.get_timeline_interface()
+    timeline.set_auto_update(False)
+    timeline.commit()
+    record = result["scene_animation"] = dict(samples=0, max_error_s=0.0)
+    # 原生每个渲染时刻会回调两次。物理姿态只随已完成的物理步采集，独立于渲染频率。
+    paths = stage.GetRootLayer().customLayerData.get("scoringBodies")
+    if paths:
+        import omni.physx
+
+        physics = omni.physx.get_physx_interface()
+
+        def measure_bodies():
+            bodies = {}
+            for path in paths:
+                transform = physics.get_rigidbody_transformation(path)
+                if transform["ret_val"]:
+                    bodies[path] = dict(xyz_m=list(transform["position"]), xyzw=list(transform["rotation"]))
+            return bodies
+
+        app.measure_stage_bodies = measure_bodies
+
+    def prepare_sensor_tick(completed_s):
+        # 在原生十赫兹采样前一个五毫秒步提交，避免额外渲染挤掉完整雷达扫描。
+        if round(completed_s * 1e9) % 100_000_000 != 95_000_000 or not timeline.is_playing():
+            return
+        seconds = float(SimulationManager.get_simulation_time())
+        if record.get("last_s") == seconds:
+            return
+        timeline.set_current_time(seconds)
+        timeline.commit()
+        record["samples"] += 1
+        record["last_s"] = seconds
+        record["max_error_s"] = max(record["max_error_s"], abs(timeline.get_current_time() - seconds))
+
+    # 在提交渲染前设置。Kit 的预更新事件可能已经晚于当前帧的骨骼求值。
+    app.update_stage_animation = prepare_sensor_tick
+
+
 def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     """Create the articulation/physics views and install the 0.005 s clock."""
     from isaacsim.core.experimental.prims import Articulation
@@ -483,6 +536,7 @@ def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     if rtx_lidar:
         RenderingManager.render()
         RenderingManager.render()
+        _align_stage_animation(app, result)
     result["dof_names"] = art.dof_names
     result["link_names"] = art.link_names
     save()

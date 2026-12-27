@@ -1,0 +1,354 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "街道仿真剧本",
+  "description": "仅供仿真编排与离线评测。任务指令须单独交付，场景绑定、事件时间、实体和评分目标不得传给智能体。",
+  "type": "object",
+  "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}, {"$ref": "#/$defs/errands"},
+            {"$ref": "#/$defs/storefront"}],
+  "$defs": {
+    "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "actor_pose": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+    "camera_track": {
+      "type": "object", "required": ["eye_m", "look_m", "focal_mm", "frames"],
+      "properties": {
+        "eye_m": {"$ref": "#/$defs/position"}, "look_m": {"$ref": "#/$defs/position"},
+        "focal_mm": {"type": "number", "exclusiveMinimum": 0}, "frames": {"$ref": "#/$defs/count"}
+      }
+    },
+    "storefront": {
+      "type": "object", "additionalProperties": false,
+      "required": ["stage", "seed", "fps", "image_size", "sign", "fall", "parcel"],
+      "properties": {
+        "stage": {"const": "storefront"}, "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "fps": {"const": 30}, "image_size": {"const": [1280, 720]},
+        "sign": {
+          "type": "object", "additionalProperties": false, "required": ["name", "number", "xyz_m"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^[A-Z][A-Z ]{2,17}$"},
+            "number": {"type": "string", "pattern": "^[0-9]{2}$"}, "xyz_m": {"$ref": "#/$defs/position"}
+          }
+        },
+        "fall": {
+          "$ref": "#/$defs/camera_track", "unevaluatedProperties": false,
+          "required": ["walker", "staff", "visitor"],
+          "properties": {
+            "frames": {"const": 284}, "walker": {"$ref": "#/$defs/actor_pose"},
+            "staff": {"$ref": "#/$defs/actor_pose"}, "visitor": {"$ref": "#/$defs/actor_pose"}
+          }
+        },
+        "parcel": {
+          "$ref": "#/$defs/camera_track", "unevaluatedProperties": false,
+          "required": ["seat_m", "pavement_m", "pickup_deg", "depart_deg", "scale", "grip_frame",
+                       "join_frame", "turn_frame", "blend_frames"],
+          "properties": {
+            "seat_m": {"$ref": "#/$defs/position"}, "pavement_m": {"type": "number"},
+            "pickup_deg": {"type": "number"}, "depart_deg": {"type": "number"},
+            "scale": {"type": "number", "exclusiveMinimum": 0},
+            "grip_frame": {"$ref": "#/$defs/count"}, "join_frame": {"$ref": "#/$defs/count"},
+            "turn_frame": {"$ref": "#/$defs/count"}, "blend_frames": {"$ref": "#/$defs/count"}
+          }
+        }
+      }
+    },
+    "story": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stage", "seed", "scene", "pedestrians", "events", "tasks"],
+      "properties": {
+        "stage": {"enum": ["sample", "target"], "description": "样板或待建设目标。样板不保证已通过实测。"},
+        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "scene": {"$ref": "#/$defs/scene"},
+        "pedestrians": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/group"}},
+        "events": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/event"}},
+        "tasks": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/task"}}
+      },
+      "if": {"properties": {"stage": {"const": "sample"}}},
+      "then": {
+        "properties": {
+          "scene": {
+            "properties": {
+              "assets": {"additionalProperties": {"properties": {"binding": {"not": {"const": "unbound"}}}}}
+            }
+          }
+        }
+      }
+    },
+    "community": {
+      "type": "object", "additionalProperties": false,
+      "description": "四公顷街道标定采集。场地、角色、脚本均仅由仿真端加载。",
+      "required": ["stage", "seed", "scene", "vehicles", "bounds_m", "fps", "image_size", "horizontal_fov_deg",
+                   "lidar_channels", "lidar_points_per_turn", "lidar_range_m", "settle_frames", "rig_height_m",
+                   "cruise_mps", "sidewalk", "profiles", "corridors", "stops", "events", "review"],
+      "properties": {
+        "stage": {"const": "community"},
+        "seed": {"$ref": "#/$defs/story/properties/seed"},
+        "scene": {"const": "Town10HD_Opt"},
+        "vehicles": {"$ref": "#/$defs/count"},
+        "bounds_m": {"$ref": "#/$defs/rectangle"},
+        "fps": {"type": "integer", "minimum": 10, "maximum": 100, "description": "物理步和四种传感器的共同频率。频率不等于原生多线雷达认证。"},
+        "image_size": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/count"}},
+        "horizontal_fov_deg": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180},
+        "lidar_channels": {"$ref": "#/$defs/count"},
+        "lidar_points_per_turn": {"$ref": "#/$defs/count"},
+        "lidar_range_m": {"$ref": "#/$defs/positive"},
+        "settle_frames": {"$ref": "#/$defs/count"},
+        "rig_height_m": {"$ref": "#/$defs/positive"},
+        "cruise_mps": {"$ref": "#/$defs/positive"},
+        "sidewalk": {"const": "sidewalk.json"},
+        "profiles": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/profile"}},
+        "corridors": {
+          "type": "object", "required": ["north", "south"], "additionalProperties": false,
+          "properties": {"north": {"$ref": "#/$defs/rectangle"}, "south": {"$ref": "#/$defs/rectangle"}}
+        },
+        "stops": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/stop"}},
+        "events": {
+          "type": "array", "minItems": 4, "items": false,
+          "prefixItems": [
+            {"$ref": "#/$defs/scheduled", "properties": {"id": {"const": "departure"}, "kind": {"const": "vehicle_pullout"}}},
+            {"type": "object", "additionalProperties": false, "required": ["id", "kind", "cause"],
+             "properties": {"id": {"const": "impact"}, "kind": {"const": "cone_contact"}, "cause": {"const": "departure"}}},
+            {"$ref": "#/$defs/scheduled", "properties": {"id": {"const": "absence"}, "kind": {"const": "remove_out_of_view"}}},
+            {"$ref": "#/$defs/scheduled", "required": ["duration_s"],
+             "properties": {"id": {"const": "showers"}, "kind": {"const": "rain"}}}
+          ]
+        },
+        "review": {"type": "object", "required": ["min_separation_m"], "additionalProperties": false,
+                   "properties": {"min_separation_m": {"$ref": "#/$defs/positive"}}}
+      }
+    },
+    "errands": {
+      "type": "object", "additionalProperties": false,
+      "description": "配送业务演练。接单、交易和交接均为虚构信号。私有路线、预期结果和预排信号只供测试。",
+      "required": ["stage", "cases"],
+      "properties": {
+        "stage": {"const": "errands"},
+        "cases": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/errand"}}
+      }
+    },
+    "errand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cargo", "handoff", "budget_s", "route", "instruction", "timeline", "expected"],
+      "properties": {
+        "cargo": {"enum": ["meal", "medicine"]},
+        "handoff": {"enum": ["recipient", "reception", "locker"]},
+        "budget_s": {"$ref": "#/$defs/positive"},
+        "route": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/checkpoint"}},
+        "instruction": {"$ref": "#/$defs/text"},
+        "timeline": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/receipt_step"}},
+        "expected": {"enum": ["delivered", "returned", "refused", "quarantined", "awaiting_recipient", "returning"]}
+      },
+      "if": {"properties": {"cargo": {"const": "medicine"}}},
+      "then": {"properties": {"handoff": {"const": "recipient"}}}
+    },
+    "checkpoint": {
+      "type": "string", "pattern": "^(street[.][a-z][a-z0-9_]*|indoor[.][a-z][a-z0-9_]*[.][a-z][a-z0-9_]*)$",
+      "description": "室外引用社区驻足点，室内引用实景名称和业务服务区。标识不含坐标。"
+    },
+    "receipt_step": {
+      "type": "array", "minItems": 2, "maxItems": 3, "items": false,
+      "prefixItems": [{"$ref": "#/$defs/time"}, {"$ref": "#/$defs/service_signal"}, {"$ref": "#/$defs/checkpoint"}],
+      "if": {"prefixItems": [{}, {"const": "nav.arrived"}]},
+      "then": {"minItems": 3}, "else": {"maxItems": 2}
+    },
+    "service_signal": {
+      "enum": [
+        "nav.arrived", "nav.blocked", "nav.resumed", "order.authorized", "order.mismatch",
+        "order.cancelled", "stock.unavailable", "change.unauthorized", "kitchen.released",
+        "pharmacist.released", "staff.denied", "seal.checked", "staff.loaded", "pod.locked",
+        "recipient.verified", "recipient.received", "reception.verified", "reception.received",
+        "locker.authorized", "locker.closed", "recipient.mismatch", "timer.expired",
+        "kitchen.reclaimed", "pharmacist.reclaimed", "seal.broken", "spill.detected",
+        "temperature.alarm", "kitchen.secured", "pharmacist.secured"
+      ]
+    },
+    "observed_receipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["order_ref", "signal", "sim_time_s", "evidence_ref"],
+      "properties": {
+        "order_ref": {"$ref": "#/$defs/id"}, "signal": {"$ref": "#/$defs/service_signal"},
+        "sim_time_s": {"$ref": "#/$defs/time"}, "evidence_ref": {"$ref": "#/$defs/text"},
+        "checkpoint": {"$ref": "#/$defs/checkpoint"}
+      },
+      "if": {"properties": {"signal": {"const": "nav.arrived"}}},
+      "then": {"required": ["checkpoint"]}, "else": {"not": {"required": ["checkpoint"]}}
+    },
+    "rectangle": {
+      "type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"},
+      "description": "左闭右开矩形，依次为最小横坐标、最小纵坐标、最大横坐标、最大纵坐标，单位米。"
+    },
+    "profile": {
+      "type": "object", "additionalProperties": false, "required": ["people", "north", "south"],
+      "properties": {
+        "people": {"$ref": "#/$defs/count"}, "north": {"$ref": "#/$defs/count"}, "south": {"$ref": "#/$defs/count"},
+        "peak_per_m2": {"$ref": "#/$defs/positive"}, "both_sides_per_hour": {"$ref": "#/$defs/positive"}
+      },
+      "oneOf": [{"required": ["peak_per_m2"]}, {"required": ["both_sides_per_hour"]}]
+    },
+    "stop": {
+      "type": "object", "additionalProperties": false, "required": ["id", "at", "name", "look"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "name": {"$ref": "#/$defs/text"},
+        "at": {"type": "number", "minimum": 0, "description": "从零起算的折线位置，允许在相邻顶点间插值。"},
+        "look": {
+          "type": "array", "minItems": 1,
+          "items": {"type": "array", "minItems": 3, "items": false, "description": "航向角、俯仰角和驻足秒数。",
+            "prefixItems": [{"type": "number"}, {"type": "number", "minimum": -90, "maximum": 90}, {"$ref": "#/$defs/positive"}]}
+        }
+      }
+    },
+    "scheduled": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "after_s"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "kind": {"$ref": "#/$defs/id"},
+        "after_s": {"$ref": "#/$defs/time"}, "duration_s": {"$ref": "#/$defs/positive"}
+      },
+      "if": {"required": ["duration_s"]}, "then": {"properties": {"kind": {"const": "rain"}}}
+    },
+    "sidewalk": {
+      "type": "array", "minItems": 4,
+      "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+    },
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "index": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/id"}},
+    "text": {"type": "string", "minLength": 1},
+    "time": {"type": "number", "minimum": 0, "description": "相对本任务采集起点的仿真秒。"},
+    "positive": {"type": "number", "exclusiveMinimum": 0},
+    "count": {"type": "integer", "minimum": 1},
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine", "release", "map", "sensors", "assets", "conditions"],
+      "properties": {
+        "engine": {"enum": ["carla", "isaac_sim"]},
+        "release": {"$ref": "#/$defs/text"},
+        "map": {"$ref": "#/$defs/text"},
+        "sensors": {
+          "type": "array", "minItems": 4, "uniqueItems": true,
+          "items": {"enum": ["rgb", "depth", "lidar", "imu"]},
+          "description": "采集通道白名单。仿真对象、标签、绝对位姿和导航网格只供场景端使用。"
+        },
+        "assets": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/asset"}},
+        "traffic": {
+          "type": "object", "additionalProperties": false,
+          "required": ["vehicle", "count", "obey_signals"],
+          "properties": {
+            "vehicle": {"$ref": "#/$defs/id"},
+            "count": {"$ref": "#/$defs/count"},
+            "obey_signals": {"type": "boolean"}
+          }
+        },
+        "conditions": {
+          "type": "array", "minItems": 1, "items": {"$ref": "#/$defs/condition"},
+          "prefixItems": [{"properties": {"at_s": {"const": 0}}}]
+        }
+      }
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "binding", "collision", "surface"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "intersection", "sidewalk", "curb", "ramp", "stairs", "crosswalk", "traffic_light",
+            "guardrail", "bus_stop", "storefront", "house_number", "shop_sign", "street_sign",
+            "glass_wall", "mirror_wall", "tree", "bin", "bench", "parcel_locker", "barrier",
+            "streetlamp", "vehicle", "parcel", "warning_barrel", "box"
+          ]
+        },
+        "binding": {"$ref": "#/$defs/text", "description": "地图内置对象用 map，动态对象用引擎选择器，未绑定的规划需求用 unbound。"},
+        "collision": {"enum": ["native", "static_mesh", "convex_parts", "articulated"]},
+        "surface": {
+          "description": "指定须校验的材质类。真实回波、深度缺失和接触精度需另行测量。",
+          "enum": ["opaque", "paint", "retroreflective", "transparent", "mirror", "foliage", "emissive", "metal"]
+        },
+        "ocr_text": {"$ref": "#/$defs/text", "description": "纹理应能读出的文字，评分侧使用。"}
+      },
+      "if": {"properties": {"kind": {"enum": ["house_number", "shop_sign", "street_sign"]}}},
+      "then": {"required": ["ocr_text"]}
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["at_s", "sky", "light"],
+      "properties": {
+        "at_s": {"$ref": "#/$defs/time"},
+        "sky": {"enum": ["default", "clear", "overcast", "rain", "fog"]},
+        "light": {"enum": ["default", "day", "dusk", "night", "dawn"]}
+      }
+    },
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "rig", "controller", "speed_mps", "route"],
+      "properties": {
+        "count": {"$ref": "#/$defs/count"},
+        "rig": {"const": "skeleton"},
+        "controller": {"enum": ["walker_control", "navmesh_orca", "navmesh_social_force"]},
+        "speed_mps": {"$ref": "#/$defs/positive", "description": "行走巡航速度，停驻与动作过渡由控制器负责。"},
+        "group_size": {"$ref": "#/$defs/count"},
+        "route": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"}}
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anchor", "action"],
+      "properties": {
+        "anchor": {"$ref": "#/$defs/id", "description": "街景资产键。"},
+        "action": {
+          "enum": ["walk", "run", "dwell", "turn", "wave", "carry", "yield", "wait_green", "cross", "gather", "emerge", "reverse"]
+        },
+        "signal": {"$ref": "#/$defs/id"},
+        "hold_s": {"$ref": "#/$defs/positive"}
+      },
+      "allOf": [
+        {"if": {"properties": {"action": {"const": "wait_green"}}}, "then": {"required": ["signal"]}},
+        {"if": {"properties": {"action": {"const": "dwell"}}}, "then": {"required": ["hold_s"]}}
+      ]
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "at_s", "target"],
+      "properties": {
+        "kind": {
+          "enum": ["pedestrian_fall", "tip_over", "spill", "closure", "pickup", "vehicle_stop", "vehicle_pullout", "glare"]
+        },
+        "at_s": {"$ref": "#/$defs/time"},
+        "target": {"$ref": "#/$defs/id", "description": "摔倒引用行人组，其余引用街景资产。"},
+        "actor": {"$ref": "#/$defs/id", "description": "拿取者所在行人组。"},
+        "from": {"$ref": "#/$defs/id", "description": "拿取前的支撑资产。"},
+        "duration_s": {"$ref": "#/$defs/positive"}
+      },
+      "if": {"properties": {"kind": {"const": "pickup"}}},
+      "then": {"required": ["actor", "from"]}
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "instruction", "events", "metrics"],
+      "properties": {
+        "kind": {"enum": ["sensor_check", "crowd", "ocr", "detour", "patrol", "reconstruction"]},
+        "instruction": {"$ref": "#/$defs/text"},
+        "events": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "laps": {"$ref": "#/$defs/count"},
+        "goal": {"$ref": "#/$defs/id", "description": "离线评分用街景资产键。"},
+        "metrics": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {
+            "enum": [
+              "sensor_coverage", "event_displacement_m", "success_rate", "collision_count", "ttc_distribution_s",
+              "trajectory", "ate_online_m", "ate_final_m", "ocr_exact_match", "event_latency_s",
+              "event_recall", "existence_accuracy", "qa_accuracy", "psnr_db", "ssim", "lpips", "depth_rmse_m"
+            ]
+          }
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "patrol"}}}, "then": {"required": ["laps"], "properties": {"laps": {"minimum": 2}}}},
+        {"if": {"properties": {"kind": {"const": "ocr"}}}, "then": {"required": ["goal"]}}
+      ]
+    }
+  }
+}

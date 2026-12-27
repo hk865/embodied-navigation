@@ -1,0 +1,23 @@
+{
+  "stage": "storefront",
+  "seed": 42,
+  "fps": 30,
+  "image_size": [1280, 720],
+  "sign": {"name": "TIDELINE PHARMACY", "number": "27", "xyz_m": [-1.65, -15.648, 3.75]},
+  "fall": {
+    "eye_m": [-3.05, -9.11, 1.66], "look_m": [-1.11, -13.45, 1.63],
+    "focal_mm": 20.5, "frames": 284,
+    "walker": [1.87, -14.57, 0.34, -90],
+    "staff": [-3.85, -13.35, 0.34, 126],
+    "visitor": [1.80, -12.86, 0.34, -101]
+  },
+  "parcel": {
+    "eye_m": [-3.74, -5.10, 1.25], "look_m": [-1.26, -2.62, 1.16],
+    "focal_mm": 20.5, "frames": 244,
+    "seat_m": [-1.965, -2.49, 0.699],
+    "pavement_m": 0.30,
+    "pickup_deg": 161, "depart_deg": -20,
+    "scale": 0.334, "grip_frame": 81,
+    "join_frame": 125, "turn_frame": 131, "blend_frames": 15
+  }
+}

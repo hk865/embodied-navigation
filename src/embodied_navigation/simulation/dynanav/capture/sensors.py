@@ -6,6 +6,8 @@
 ``OverviewRender``）与安装收据，不启动应用、不打开 stage。
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -168,7 +170,7 @@ class RgbdRender:
     rtx_last_native_ns: int | None = None
     recover_invalid_native_frames: bool = False
 
-    def accept_rtx_rgb_frame(self, *, source_s, reference_time, rgb, parameters,
+    def accept_rtx_rgb_frame(self, *, source_s, reference_time, rgb, parameters, depth=None,
                              acquisition_physics_s=None, time_evidence=None):
         """Copy one native frame, never substituting the current body clock."""
         import copy
@@ -190,7 +192,14 @@ class RgbdRender:
             return
         if len(self.rtx_cache) >= 4:
             raise RuntimeError("Native RGB queue overflow; refusing silent frame loss")
+        # 只能在同一渲染产品、同一完成事件通过双侧核验之后复制深度，禁止消费时再读最新图。
+        if self.depth_ann is not None:
+            depth = np.asarray(depth)
+            if depth.shape != rgb.shape[:2] or depth.dtype != np.float32:
+                raise ValueError("原生彩色图缺少同帧同尺寸的米制浮点深度")
+            depth = depth.copy()
         self.rtx_cache.append({"time_s": source_s, "rgb": rgb[..., :3].copy(),
+                              "depth": depth,
                               "camera_parameters": copy.deepcopy(parameters),
                               "reference_time": [int(v) for v in reference_time],
                               "acquisition_physics_s": acquisition_physics_s,
@@ -205,6 +214,7 @@ class RgbdRender:
 
     def _accept_native_render_frame(self, *, bound_data, **kwargs):
         self.accept_rtx_rgb_frame(rgb=bound_data['rgb_ann'],
+                                 depth=bound_data.get('depth_ann'),
                                  parameters=bound_data['camera_params_ann'], **kwargs)
         observer = getattr(self, 'bound_frame_observer', None)
         if observer is not None:

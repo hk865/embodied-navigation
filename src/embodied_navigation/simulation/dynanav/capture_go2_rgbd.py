@@ -302,7 +302,7 @@ def run_capture(config):
             from embodied_navigation.simulation.dynanav.capture.lidar import RtxLidar
             rtx_lidar = RtxLidar(camera_rig, lidar_asset)
             rgbd_annotators = create_rgbd_annotators(
-                camera_rig, include_depth=False,
+                camera_rig, include_depth=config.experiment.get("rtx_camera_depth") is True,
                 recover_invalid_native_frames=(config.experiment.get("interactive_controller") in ("native_route", "pct_scan")),
             )
         else:
@@ -327,6 +327,8 @@ def run_capture(config):
                 modality="RGB plus physical IMU plus RTX rotating LiDAR; depth point cloud disabled",
                 lidar=rtx_lidar.installation(),
             )
+            if rgbd_annotators.depth_ann is not None:
+                receipts.result["sensor_installation"]["native_camera_depth"] = "distance_to_image_plane"
         receipts.save()
 
         cancellation.check()
@@ -353,6 +355,8 @@ def run_capture(config):
         # control loop uses; without this binding a first-tick error would raise
         # AttributeError while handling the real error.
         context.art = art
+        measure_stage_bodies = getattr(app, "measure_stage_bodies", None)
+        update_stage_animation = getattr(app, "update_stage_animation", None)
         cancellation.check()
         contract, canonical, indices, target, qdefault = initialize_articulation(
             art,
@@ -617,6 +621,8 @@ def run_capture(config):
             cancellation.check()
             if rtx_lidar is not None and (i + 1) % 10 == 0:
                 rtx_lidar.capture()
+            if update_stage_animation is not None:
+                update_stage_animation(measurement.actual_time)
             control.observe_imu(measurement.reading)
             previous_completed_tau = measurement.previous_completed_tau
             slam_sensors_enabled = (
@@ -749,6 +755,10 @@ def run_capture(config):
                     "contacts": contact_monitor.contact_state.copy(),
                 },
             )
+            if measure_stage_bodies is not None:
+                # 与离线评分位姿共用刚完成的物理步。只写本地日志，无传感器发布或控制调用。
+                receipts.journal("scene_bodies.jsonl", dict(sim_time_s=measurement.actual_time,
+                                                           bodies=measure_stage_bodies()))
             receipts.journal("imu_stream.jsonl", sensor_rows[-1])
             # Full evidence lives in JSONL streams; keep a bounded final receipt.
             del rows[:-500]

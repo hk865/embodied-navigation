@@ -1,0 +1,4 @@
+# 按块无损压缩，保留图像原始字节和逐消息索引。
+compression: "Zstd"
+compressionLevel: "Fast"
+chunkSize: 4194304

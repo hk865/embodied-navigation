@@ -1,0 +1,250 @@
+"""启动原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import traceback
+
+from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
+from embodied_navigation.project import data_root, project_root
+from .launch import check_volume, freeze, interrupt
+from .native_review import confirmed_observation, review_native_motion
+from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH
+from .urbanverse import source_files
+
+
+def recorder_environment(domain, prefix):
+    """在录包子进程注册扫描消息，避免把接收缓冲和动态库路径注入原生控制器。"""
+    site = f"python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    lib = prefix / "install/ros/lib"
+    env = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+               FASTDDS_BUILTIN_TRANSPORTS="UDPv4",
+               FASTRTPS_DEFAULT_PROFILES_FILE=str(project_root() / "configs/simulation/dynanav/observer_udp_rx4m.xml"))
+    for key, folder in (("LD_LIBRARY_PATH", lib), ("PYTHONPATH", lib / site), ("AMENT_PREFIX_PATH", lib.parent)):
+        env[key] = os.pathsep.join([str(folder), *([env[key]] if env.get(key) else [])])
+    return env
+
+
+def require_free_domain(domain):
+    """避免和已有实验的本地 UDP 参与者共用相同话题、时钟和动作邮箱。"""
+    if not 0 <= domain <= 232:
+        raise ValueError("请选择可用的 ROS 域")
+    listing = subprocess.check_output(["ss", "-H", "-l", "-u", "-n"], text=True)
+    first = 7400 + 250 * domain
+    for line in listing.splitlines():
+        port = line.split()[3].rsplit(":", 1)[-1]
+        if port.isdigit() and first <= int(port) < first + 250:
+            raise RuntimeError("本机该域的端口已占用，请选择空闲域")
+
+
+def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth):
+    request = None
+    capture = folder / "native/capture"
+    recorder_cmd = [
+        "ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "268435456",
+        "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
+        "-o", str(folder / "sensors"), "--topics", CLOCK, IMU, RGB, INFO, LIDAR, SCAN,
+    ]
+    if depth:
+        recorder_cmd.append(DEPTH)
+    with (folder / "recorder.log").open("w") as log, (folder / "launcher.log").open("w") as main:
+        recorder = subprocess.Popen(recorder_cmd, cwd=project_root(), env=recorder_env, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            native = subprocess.Popen(launch, cwd=project_root(), env=environment, stdout=main,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                while native.poll() is None:
+                    if recorder.poll() is not None:
+                        raise RuntimeError("录包进程提前退出，检查 recorder.log")
+                    if request_stop and request is None and (capture / "interactive/observation.json").is_file():
+                        request = request_stop(capture)
+                    try:
+                        native.wait(timeout=0.1 if request_stop and request is None else 1)
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if native.poll() is None:
+                    # 原生壳已有停车、超时、进程组回收和地图保存逻辑。
+                    native.terminate()
+                    native.wait()
+        finally:
+            if recorder.poll() is None:
+                recorder.send_signal(signal.SIGINT)
+            recorder.wait()
+    if native.returncode or recorder.returncode:
+        raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
+    return request
+
+
+def select_stage(root, urbanverse):
+    """防止误载原始调试层，或以别的街区出生位打开先前检查的地图。"""
+    if urbanverse is None:
+        return "hospital", root / "runtime_assets/street/indoor/Isaac/Environments/Hospital/hospital.usd"
+    folder = urbanverse.resolve()
+    folder.relative_to(root / "runs/street-game-simulation")
+    meta = load_json(folder / "manifest.json")
+    scene = folder / "street.usda"
+    if (meta["status"] != "verified" or meta["visual_markers_active"] is not False
+            or sha256_file(scene) != meta["scene_sha256"]
+            or sha256_file(folder / "source/World0.usd") != meta["source_sha256"]
+            or source_files(folder / "source") != meta.get("source_files")):
+        raise ValueError("街区场景未通过独立支撑检查，或已与检查时不同")
+    return "urbanverse", scene
+
+
+def add_cast(root, folder, street, take, seconds, *, kit=None):
+    """只挂接已验收的动作层，不把真值表或回放相机载入机器人舞台。"""
+    take = take.resolve()
+    runs = root / "runs/street-game-simulation"
+    take.relative_to(runs)
+    meta = load_json(take / "manifest.json")
+    cast = take / "private/cast.usdc"
+    summary = load_json(take / "private/summary.json")
+    if (meta["status"] != "rendered" or meta["kit_exit"] != 0 or meta["fps"] != 30
+            or summary.get("collision_body") != "parent_xform"
+            or meta["scene"] != str(street.relative_to(root)) or meta["scene_sha256"] != sha256_file(street)
+            or summary["cast_sha256"] != sha256_file(cast)
+            or sha256_file(take / "private/fascia.png") != summary["sign"]["sha256"]):
+        raise ValueError("动作、纹理或出生街区与先前验收的不符")
+    # 先让原生惯导与定位初始化。仅平移采样时间，不伸缩片段或循环重置人物。
+    delay_s = 10
+    geometry = None
+    if kit:
+        from .native_skin import build_surface
+
+        geometry = build_surface(kit, cast, folder / "private", mode="schedule")
+        if geometry["cast_sha256"] != summary["cast_sha256"]:
+            raise ValueError("提取骨骼曲线期间动作层发生变化")
+    names = [os.path.relpath(path, folder) for path in (cast, street)]
+    if any(set("@\r\n").intersection(name) for name in names):
+        raise ValueError("无法编码舞台层路径")
+    scene = folder / "actors.usda"
+    # 原生启动器设置每秒 200 个时间码。层偏移量用父层单位，子层仍保留原始帧率。
+    rate = 200
+    end = (seconds + 6) * rate
+    motion = ""
+    if geometry:
+        # 仅预排当前已知的固定骨骼曲线，供下一个原生渲染周期使用。保留物理排程与传感器原始时间。
+        calibrated_steps = 18  # 原生十赫兹彩深与逐束回波的共同几何相位，保留两步余量。
+        geometry["skin_queue_period_s"] = calibrated_steps / rate
+        motion = f"@private/motion.usdc@ (offset = {delay_s * rate - calibrated_steps}),\n        "
+    bodies = (["/BodyShapes/Visitor/Hip", "/BodyShapes/Visitor/Head"] if meta["episode"] == "fall"
+              else ["/Parcel", "/BodyShapes/Porter/L_Hand", "/BodyShapes/Porter/R_Hand"])
+    scene.write_text(f"""#usda 1.0
+(
+    customLayerData = {{
+        string animationClock = "physics"
+        string[] scoringBodies = {json.dumps(bodies)}
+    }}
+    defaultPrim = "World"
+    endTimeCode = {end}
+    framesPerSecond = {rate}
+    metersPerUnit = 1
+    subLayers = [
+        {motion}@{names[0]}@ (offset = {delay_s * rate}),
+        @{names[1]}@
+    ]
+    timeCodesPerSecond = {rate}
+    upAxis = "Z"
+)
+""", encoding="utf-8")
+    return scene, dict(take=str(take.relative_to(root)), episode=meta["episode"],
+                       requested_offset_s=delay_s, cast_sha256=summary["cast_sha256"],
+                       motion_verified=None, street=str(street.relative_to(root)), geometry=geometry)
+
+
+def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
+            urbanverse=None, storefront=None, request_stop=None, isaac_root=None):
+    """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
+    signal.signal(signal.SIGTERM, interrupt)
+    root = data_root()
+    depth = storefront is not None
+    check_volume(root, 2 * 1024**3 + seconds * (50 if depth else 40) * 1024**2)
+    require_free_domain(domain)
+    kind, scene = select_stage(root, urbanverse)
+    if not scene.is_file():
+        raise FileNotFoundError("请先准备原生 USD 及其依赖")
+    launch_env = dict(os.environ, ROS_DOMAIN_ID=str(domain), SIMULATION_SCENE=str(scene),
+                      DURATION_SIM_S=str(seconds), SPEED_MPS=str(speed), BUILD_PREFIX=str(lio_prefix.resolve()))
+    record_env = recorder_environment(domain, lio_prefix.resolve())
+    subprocess.run([sys.executable, "-B", "-c",
+                    "import rosbag2_py; from dynanav_sensor_msgs.msg import CompleteLidarScan"],
+                   env=record_env, check=True)
+    folder = root / "runs/street-game-simulation" / datetime.now(timezone.utc).strftime(f"go2-{kind}-%Y%m%dT%H%M%SZ")
+    folder.mkdir(parents=True)
+    print(folder, flush=True)
+    native = folder / "native"
+    meta = freeze(folder)
+    manifest = folder / "manifest.json"
+    meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
+                stage=kind, observation_only=request_stop is not None,
+                sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
+                ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
+                observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
+                ros_domain_id=domain, clock="传感器消息头为仿真时间，录包索引为接收墙钟",
+                frames="估计位姿使用 livo_post_vio，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
+                report="experiments/street-game-simulation/DELIVERY.md")
+    atomic_write_json(manifest, meta, ensure_ascii=False)
+    try:
+        private = folder / "private"
+        private.mkdir(mode=0o700)
+        if storefront:
+            isaac_root = isaac_root or Path(os.environ.get("ISAAC_SIM_ROOT", Path.home() / "isaacsim"))
+            scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds, kit=isaac_root.resolve())
+            meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
+                        report="experiments/street-game-simulation/PEOPLE.md")
+            launch_env["SIMULATION_SCENE"] = str(scene)
+        station = "frontage" if storefront and meta["actors"]["episode"] == "fall" else kind
+        profile = meta["profile"] = "config/" + station + "_go2.json"
+        atomic_write_json(manifest, meta, ensure_ascii=False)
+        if urbanverse:
+            spawns = load_json(urbanverse / "manifest.json").get("spawn_sha256", {})
+            expected = spawns.get(Path(profile).name)
+            if not spawns and station == "urbanverse":
+                expected = sha256_file(urbanverse / profile)
+            if sha256_file(folder / profile) != expected:
+                raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
+        if depth:
+            # 出生位配置保持原样，只给门店采集派生一个带光学深度的冻结配置。
+            experiment = load_json(folder / profile)
+            profile = meta["profile"] = "config/storefront_go2.json"
+            atomic_write_json(folder / profile, dict(experiment, rtx_camera_depth=True), ensure_ascii=False)
+            atomic_write_json(manifest, meta, ensure_ascii=False)
+        launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
+                  "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
+        if isaac_root:
+            launch.extend(["--isaac-root", str(isaac_root.resolve())])
+        request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+        review = review_native_motion(native)
+        atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
+        meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing",
+                    parking_confirmed=review["navigation"]["stopped_and_parked_reported"] is True,
+                    terminal_failure=review["navigation"]["terminal_request_failure"],
+                    stop_ack=review["stop_ack"])
+        if request_stop:
+            meta.update(stop_request=request, observation_confirmed=confirmed_observation(request, review))
+        output = subprocess.run([sys.executable, "-B", "scripts/audit_street_native_bag.py", str(folder)],
+                                cwd=project_root(), env=record_env, capture_output=True, text=True)
+        if not output.stdout.strip():
+            raise RuntimeError(output.stderr)
+        audit = json.loads(output.stdout)
+        atomic_write_json(folder / "audit.json", audit, indent=2)
+        complete = audit["complete"] and output.returncode == 0 and (not depth or DEPTH in audit["stamps"])
+        meta.update(status="recorded" if complete else "incomplete_bag", audit="audit.json",
+                    fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
+                    native_os1=True, depth_published=audit["stamps"].get(DEPTH, {}).get("exact", False),
+                    imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
+        if request_stop and not meta["observation_confirmed"]:
+            meta["status"] = "incomplete_observation"
+        print(meta["status"], flush=True)
+        return complete and meta.get("observation_confirmed", True)
+    except BaseException:
+        meta.update(status="incomplete", error=traceback.format_exc())
+        raise
+    finally:
+        atomic_write_json(manifest, meta, ensure_ascii=False, indent=2, allow_nan=False)

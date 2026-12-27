@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-27 独立实验 `exp/street-game-simulation`，父提交 `20019d7`。[架构与接口](experiments/street-game-simulation/ARCHITECTURE.md) · [剧本](configs/simulation/street/README.md) · [实测与复现](experiments/street-game-simulation/REPORT.md) · [离线人审](experiments/street-game-simulation/REPORT.md#逐帧复查) · [四公顷巡逻](experiments/street-game-simulation/COMMUNITY.md) · [骨骼人物、跌倒和取包](experiments/street-game-simulation/PEOPLE.md) · [室内外配送](experiments/street-game-simulation/DELIVERY.md)。CARLA 用于机位对照。[Go2 原生启动器](scripts/run_street_go2.py) 复用 DynaNav 和 FAST-LIVO2，可[只用原生包复播](scripts/replay_street_livo.py)并导出同戳视图。[私有轨迹评分](scripts/score_street_replay.py)与[复查页](scripts/build_street_review.py)只供离线使用。以下为历史盘点。
+
 > 2026-12-24 本地评审分支 `feat/slam-wave3-integration` 从 `b8bc3c8` 选择性接入连续面、退化守卫和局部平面热换。见[三序列分表与复现步骤](experiments/slam-wave3-integration/REPORT.md)和[中端只读出口](src/embodied_navigation/localization_mapping/README.md#中端协同与只读出口)。第二轮已分开几何热换和正则坐标修订。联合组走廊两种启动前缀的端差均低于 0.54 m，Dynamic03 两次首发 ATE 均低于 0.17437 m，其中一次比对应原生高 0.304 mm。保留原生默认入口。
 
 > 2026-12-19 本地修复分支 `fix/midterm-surface-lifecycle` 以 `e7cadb7` 为父提交，改进[中端地图](src/embodied_navigation/localization_mapping/README.md)的视觉引用、动态面清退和帧间交付。与本地 `main @ 20019d7` 的关系见[任务板](docs/plan/TASKS.md)。下文保留历史盘点口径。

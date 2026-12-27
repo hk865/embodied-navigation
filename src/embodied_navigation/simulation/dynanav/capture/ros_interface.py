@@ -425,7 +425,7 @@ def create_ros_interface(
                 )
                 published["rtx_complete_scan"] = published.get("rtx_complete_scan", 0) + 1
 
-    def publish_depth_and_info(it, zz):
+    def publish_depth_and_info(it, zz, *, include_info=True):
         # 深度图按 32FC1（米）发布，frame 为相机光学系；图像尺寸取自数组形状，
         # 因此不强制 512x512。
         depth_msg = Image()
@@ -434,7 +434,8 @@ def create_ros_interface(
         depth_msg.encoding, depth_msg.step = "32FC1", zz.shape[1] * 4
         depth_msg.data = np.ascontiguousarray(zz, dtype="<f4").tobytes()
         pub_depth.publish(depth_msg)
-        publish_camera_info(it, *zz.shape)
+        if include_info:
+            publish_camera_info(it, *zz.shape)
 
     def publish_camera_info(it, height, width):
         info = CameraInfo()
@@ -533,6 +534,8 @@ def create_ros_interface(
                 )
                 if not rtx_enabled:
                     writers += (pub_depth, pub_cloud, pub_static_cloud, pub_perception_cloud)
+                elif experiment.get("rtx_camera_depth") is True:
+                    writers += (pub_depth,)
                 _wait_for_recording_acknowledgments(node, writers, shutdown_receipt)
         finally:
             node.destroy_node()

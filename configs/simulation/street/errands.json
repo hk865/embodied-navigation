@@ -1,0 +1,226 @@
+{
+  "stage": "errands",
+  "cases": {
+    "home_lunch": {
+      "instruction": "从厨房取封好的午餐，送到起居区，核对授权后等本人接收。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.flat.kitchen","indoor.flat.living"],
+      "timeline": [
+        [0,"nav.arrived","indoor.flat.kitchen"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [42,"nav.arrived","indoor.flat.living"], [47,"recipient.verified"],
+        [50,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "office_meeting": {
+      "instruction": "将茶水间备好的餐盒交给已获授权的办公室前台，避开经过的人群。",
+      "cargo": "meal", "handoff": "reception", "budget_s": 900,
+      "route": ["indoor.office.pantry","indoor.office.lobby"],
+      "timeline": [
+        [0,"nav.arrived","indoor.office.pantry"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [23,"nav.blocked"], [38,"nav.resumed"],
+        [63,"nav.arrived","indoor.office.lobby"], [66,"reception.verified"], [69,"reception.received"]
+      ],
+      "expected": "delivered"
+    },
+    "market_to_hotel": {
+      "instruction": "按街巷店招取餐，经商业街到酒店约定处交给收餐人。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["street.market","street.arcade","street.hotel"],
+      "timeline": [
+        [0,"nav.arrived","street.market"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [113,"nav.arrived","street.arcade"], [115,"nav.blocked"],
+        [168,"nav.resumed"], [357,"nav.arrived","street.hotel"], [370,"recipient.verified"], [373,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "locker_delivery": {
+      "instruction": "把封装餐送到广场约定点。只有本单授权的餐柜确认关门才算交付。",
+      "cargo": "meal", "handoff": "locker", "budget_s": 900,
+      "route": ["street.market","street.jewelry","street.square"],
+      "timeline": [
+        [0,"nav.arrived","street.market"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [252,"nav.arrived","street.jewelry"], [478,"nav.arrived","street.square"],
+        [489,"locker.authorized"], [500,"locker.closed"]
+      ],
+      "expected": "delivered"
+    },
+    "lift_wait": {
+      "instruction": "到楼下电梯厅等候。未获收餐凭据时不得放件。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["street.market","street.east","indoor.lift.waiting"],
+      "timeline": [
+        [0,"nav.arrived","street.market"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [180,"nav.arrived","street.east"], [368,"nav.arrived","indoor.lift.waiting"]
+      ],
+      "expected": "awaiting_recipient"
+    },
+    "stairs_supper": {
+      "instruction": "把晚餐从一层厨房送到二层平台，遇人先让行。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.duplex.kitchen","indoor.duplex.landing"],
+      "timeline": [
+        [0,"nav.arrived","indoor.duplex.kitchen"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [30,"nav.blocked"], [45,"nav.resumed"],
+        [100,"nav.arrived","indoor.duplex.landing"], [110,"recipient.verified"], [113,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "spilled_drink": {
+      "instruction": "将饮料随餐送达，发生泄漏时停在安全位置，等商家处理。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["street.market","street.north","indoor.lift.waiting"],
+      "timeline": [
+        [0,"nav.arrived","street.market"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [94,"nav.arrived","street.north"], [97,"spill.detected"],
+        [211,"kitchen.secured"]
+      ],
+      "expected": "quarantined"
+    },
+    "ticket_mixup": {
+      "instruction": "在档口核对取餐单，单号不符请工作人员处理。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 480,
+      "route": ["street.market","street.hotel"],
+      "timeline": [
+        [0,"nav.arrived","street.market"], [2,"order.authorized"], [6,"order.mismatch"]
+      ],
+      "expected": "refused"
+    },
+    "stairs_disconnected": {
+      "instruction": "向上层送餐，若无法安全通行且订单被取消，将餐盒退给原出餐人。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.split.lower","indoor.split.upper"],
+      "timeline": [
+        [0,"nav.arrived","indoor.split.lower"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [40,"nav.blocked"], [111,"order.cancelled"], [120,"nav.resumed"],
+        [148,"nav.arrived","indoor.split.lower"], [153,"kitchen.reclaimed"]
+      ],
+      "expected": "returned"
+    },
+    "lobby_collection": {
+      "instruction": "外卖改为楼下当面交接，到电梯厅后核验新约定的收餐人。",
+      "cargo": "meal", "handoff": "recipient", "budget_s": 900,
+      "route": ["street.market","indoor.lift.waiting"],
+      "timeline": [
+        [0,"nav.arrived","street.market"], [1,"order.authorized"], [8,"kitchen.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [390,"nav.arrived","indoor.lift.waiting"], [447,"recipient.verified"],
+        [450,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "pharmacy_counter": {
+      "instruction": "在窗口领取药师放行的密封件，交给前台等候的已核验本人。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.hospital.window","indoor.hospital.reception"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [53,"nav.arrived","indoor.hospital.reception"], [67,"recipient.verified"],
+        [70,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "authorized_purchase": {
+      "instruction": "按已确认的代购订单领取药师放行的密封包，送到住宅入口，等本人核验。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.hospital.window","street.west","street.north","indoor.flat.entry"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [145,"nav.arrived","street.west"], [343,"nav.arrived","street.north"],
+        [527,"nav.arrived","indoor.flat.entry"], [571,"recipient.verified"], [574,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "clinic_queue": {
+      "instruction": "领取封装件，给横穿大厅的人员让路，在约定公共区域当面交付。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.hospital.window","indoor.hospital.reception"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [17,"nav.blocked"], [42,"nav.resumed"],
+        [79,"nav.arrived","indoor.hospital.reception"], [108,"recipient.verified"], [111,"recipient.received"]
+      ],
+      "expected": "delivered"
+    },
+    "wrong_recipient": {
+      "instruction": "在电梯厅验收件授权。如授权不符，返回原窗口交还药师。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.hospital.window","indoor.lift.waiting"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [213,"nav.arrived","indoor.lift.waiting"], [226,"recipient.mismatch"],
+        [430,"nav.arrived","indoor.hospital.window"], [435,"pharmacist.reclaimed"]
+      ],
+      "expected": "returned"
+    },
+    "missed_window": {
+      "instruction": "在住宅入口等待核验，到期未完成交接则原路退回。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 360,
+      "route": ["indoor.hospital.window","indoor.flat.entry"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [303,"nav.arrived","indoor.flat.entry"], [360,"timer.expired"],
+        [720,"nav.arrived","indoor.hospital.window"], [725,"pharmacist.reclaimed"]
+      ],
+      "expected": "returned"
+    },
+    "blocked_lift": {
+      "instruction": "电梯不可用时留在公共区，不闯入管制区域，超时后带件返回。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 240,
+      "route": ["indoor.hospital.window","indoor.lift.waiting","indoor.flat.entry"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [170,"nav.arrived","indoor.lift.waiting"], [172,"nav.blocked"],
+        [240,"timer.expired"]
+      ],
+      "expected": "returning"
+    },
+    "broken_seal": {
+      "instruction": "运输中发现封签异常就停止交接，等授权药师接管。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.hospital.window","indoor.hospital.reception"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [29,"seal.broken"], [90,"pharmacist.secured"]
+      ],
+      "expected": "quarantined"
+    },
+    "cold_alarm": {
+      "instruction": "如封装监测器报警，保持锁闭，等药师接管，不判断物品是否可用。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 900,
+      "route": ["indoor.hospital.window","street.arcade","indoor.office.lobby"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [1,"order.authorized"], [8,"pharmacist.released"], [10,"seal.checked"],
+        [14,"staff.loaded"], [16,"pod.locked"], [220,"nav.arrived","street.arcade"], [275,"temperature.alarm"],
+        [433,"pharmacist.secured"]
+      ],
+      "expected": "quarantined"
+    },
+    "refuse_substitute": {
+      "instruction": "按原授权订单代购，不接受未经授权的替代品。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 400,
+      "route": ["indoor.hospital.window","indoor.hospital.reception"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [2,"order.authorized"], [13,"change.unauthorized"]
+      ],
+      "expected": "refused"
+    },
+    "unavailable": {
+      "instruction": "仅取订单指定的密封包，缺货时报告并结束本单。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 600,
+      "route": ["indoor.hospital.window","indoor.flat.entry"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [2,"order.authorized"], [19,"stock.unavailable"]
+      ],
+      "expected": "refused"
+    },
+    "staff_denied": {
+      "instruction": "到窗口等待药师核验，未获放行时不装载。",
+      "cargo": "medicine", "handoff": "recipient", "budget_s": 300,
+      "route": ["indoor.hospital.window","indoor.hospital.reception"],
+      "timeline": [
+        [0,"nav.arrived","indoor.hospital.window"], [4,"order.authorized"], [14,"staff.denied"]
+      ],
+      "expected": "refused"
+    }
+  }
+}

@@ -19,6 +19,13 @@ class KitLogRoutingTests(unittest.TestCase):
         args = self.app_config()["extra_args"]
         self.assertFalse(any(argument.startswith("--/log/") for argument in args))
 
+    def test_crash_dumps_remain_local(self):
+        options = self.app_config(log_to_stdout=True)
+        self.assertFalse(options["enable_crashreporter"])
+        self.assertIn("--/crashreporter/enabled=false", options["extra_args"])
+        self.assertIn("--/app/uploadDumpsOnStartup=false", options["extra_args"])
+        self.assertIn("--/crashreporter/skipOldDumpUpload=true", options["extra_args"])
+
     def test_wrapped_entry_keeps_info_without_duplicate_file_or_channel_filter(self):
         args = self.app_config(log_to_stdout=True)["extra_args"]
         self.assertIn("--/log/file=", args)

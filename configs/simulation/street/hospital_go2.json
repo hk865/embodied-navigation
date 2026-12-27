@@ -1,0 +1,8 @@
+{
+  "spawn": [5.5, 0.0, 0.4],
+  "spawn_yaw": 3.141592653589793,
+  "basement_collision": false,
+  "collision_config_path": null,
+  "route_geometry_provenance": "医院原始静态碰撞与地面，未应用办公楼地下室修复。仅声明出生位，航点来自当前传感器。",
+  "waypoints_xyz": []
+}

@@ -1,0 +1,48 @@
+{
+  "stage": "community",
+  "scene": "Town10HD_Opt",
+  "seed": 42,
+  "vehicles": 8,
+  "bounds_m": [-100, -67, 100, 133],
+  "fps": 10,
+  "image_size": [960, 540],
+  "horizontal_fov_deg": 83,
+  "lidar_channels": 32,
+  "lidar_points_per_turn": 32768,
+  "lidar_range_m": 80,
+  "settle_frames": 60,
+  "rig_height_m": 0.65,
+  "cruise_mps": 1.25,
+  "sidewalk": "sidewalk.json",
+  "profiles": {
+    "ny_morning": {"people": 64, "north": 6, "south": 6, "both_sides_per_hour": 518.5},
+    "ny_evening": {"people": 146, "north": 14, "south": 14, "both_sides_per_hour": 1224.33},
+    "sg_office": {"people": 164, "north": 31, "south": 24, "peak_per_m2": 0.052},
+    "sg_dusk": {"people": 83, "north": 10, "south": 8, "peak_per_m2": 0.016}
+  },
+  "corridors": {"north": [-20, 2, 80, 8], "south": [-20, 33, 80, 39]},
+  "stops": [
+    {"id": "square", "at": 0, "name": "广场寄存点", "look": [[174, 3, 8], [225, 21, 3]]},
+    {"id": "north", "at": 22, "name": "北侧过街点", "look": [[0, 1, 3]]},
+    {"id": "museum", "at": 58.48, "name": "美术馆入口", "look": [[155, 21, 3]]},
+    {"id": "east", "at": 62, "name": "东侧过街点", "look": [[90, 1, 4]]},
+    {"id": "jewelry", "at": 73, "name": "珠宝店橱窗", "look": [[-65, 21, 3]]},
+    {"id": "south", "at": 77, "name": "南侧过街点", "look": [[79, 0, 3]]},
+    {"id": "laundry", "at": 90, "name": "南街门牌", "look": [[-130, 21, 3]]},
+    {"id": "hotel", "at": 118, "name": "酒店对街", "look": [[-168, 17, 4]]},
+    {"id": "market", "at": 129.38, "name": "商铺取餐点", "look": [[120, 21, 3]]},
+    {"id": "arcade", "at": 134, "name": "商业街横道", "look": [[0, 2, 3]]},
+    {"id": "return", "at": 145, "name": "东侧回程", "look": [[-90, 1, 3]]},
+    {"id": "west", "at": 162, "name": "西侧回程", "look": [[180, 1, 3]]},
+    {"id": "revisit", "at": 167, "name": "广场复查", "look": [[174, 3, 6]]}
+  ],
+  "events": [
+    {"id": "departure", "kind": "vehicle_pullout", "after_s": 2},
+    {"id": "impact", "kind": "cone_contact", "cause": "departure"},
+    {"id": "absence", "kind": "remove_out_of_view", "after_s": 80},
+    {"id": "showers", "kind": "rain", "after_s": 245, "duration_s": 120}
+  ],
+  "review": {
+    "min_separation_m": 0.6
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "fps": 20,
+  "frames": 120,
+  "settle_frames": 60,
+  "image_size": [960, 540],
+  "horizontal_fov_deg": 88,
+  "rig_height_m": 0.65,
+  "rig_speed_mps": 0.45,
+  "view_yaw_deg": -10,
+  "lidar_channels": 32,
+  "lidar_points_per_turn": 32768,
+  "lidar_range_m": 80,
+  "road_pose_xyzyaw": [-73.03418, 12.98105, 0.0, 180.15919],
+  "sidewalk_offset_m": 6.85,
+  "walker_start_m": [4, 12],
+  "walker_blueprints": ["walker.pedestrian.0001", "walker.pedestrian.0002"],
+  "shoulder_offset_m": 2.8,
+  "vehicle_start_m": 7
+}
