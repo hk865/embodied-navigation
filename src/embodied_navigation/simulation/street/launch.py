@@ -82,6 +82,16 @@ def dedicated_server(root, port, logfile):
             proc.wait()
 
 
+def validate_scenario(config, case):
+    """冻结后检查同一份剧本契约，社区路线单独按折线子定义校验。"""
+    from jsonschema import Draft202012Validator
+
+    schema = load_json(config / "scenario.schema.json")
+    Draft202012Validator(schema).validate(case)
+    if case["stage"] == "community":
+        Draft202012Validator(schema["$defs"]["sidewalk"]).validate(load_json(config / case["sidewalk"]))
+
+
 def freeze(directory):
     """记录实际代码差异，包含尚未加入 Git 的样板文件。"""
     src = project_root()
@@ -114,7 +124,6 @@ def interrupt(signum, frame):
 
 
 def run(port, episodes, preview):
-    import jsonschema
     from .capture import capture
     from .scene import validate_sample
 
@@ -136,7 +145,7 @@ def run(port, episodes, preview):
             try:
                 config = directory / "config"
                 case = load_json(config / "corner.json")
-                jsonschema.Draft202012Validator(load_json(config / "scenario.schema.json")).validate(case)
+                validate_scenario(config, case)
                 cfg = load_json(config / "capture.json")
                 validate_sample(case, cfg)
                 if index == 0:

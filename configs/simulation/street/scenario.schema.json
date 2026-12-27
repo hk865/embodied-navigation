@@ -3,27 +3,110 @@
   "title": "街道仿真剧本",
   "description": "仅供仿真编排与离线评测。任务指令须单独交付，场景绑定、事件时间、实体和评分目标不得传给智能体。",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["stage", "seed", "scene", "pedestrians", "events", "tasks"],
-  "properties": {
-    "stage": {"enum": ["sample", "target"], "description": "样板或待建设目标。样板不保证已通过实测。"},
-    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-    "scene": {"$ref": "#/$defs/scene"},
-    "pedestrians": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/group"}},
-    "events": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/event"}},
-    "tasks": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/task"}}
-  },
-  "if": {"properties": {"stage": {"const": "sample"}}},
-  "then": {
-    "properties": {
-      "scene": {
+  "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}],
+  "$defs": {
+    "story": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stage", "seed", "scene", "pedestrians", "events", "tasks"],
+      "properties": {
+        "stage": {"enum": ["sample", "target"], "description": "样板或待建设目标。样板不保证已通过实测。"},
+        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "scene": {"$ref": "#/$defs/scene"},
+        "pedestrians": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/group"}},
+        "events": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/event"}},
+        "tasks": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/task"}}
+      },
+      "if": {"properties": {"stage": {"const": "sample"}}},
+      "then": {
         "properties": {
-          "assets": {"additionalProperties": {"properties": {"binding": {"not": {"const": "unbound"}}}}}
+          "scene": {
+            "properties": {
+              "assets": {"additionalProperties": {"properties": {"binding": {"not": {"const": "unbound"}}}}}
+            }
+          }
         }
       }
-    }
-  },
-  "$defs": {
+    },
+    "community": {
+      "type": "object", "additionalProperties": false,
+      "description": "四公顷街道标定采集。场地、角色、脚本均仅由仿真端加载。",
+      "required": ["stage", "seed", "scene", "vehicles", "bounds_m", "fps", "image_size", "horizontal_fov_deg",
+                   "lidar_channels", "lidar_points_per_turn", "lidar_range_m", "settle_frames", "rig_height_m",
+                   "cruise_mps", "sidewalk", "profiles", "corridors", "stops", "events", "review"],
+      "properties": {
+        "stage": {"const": "community"},
+        "seed": {"$ref": "#/$defs/story/properties/seed"},
+        "scene": {"const": "Town10HD_Opt"},
+        "vehicles": {"$ref": "#/$defs/count"},
+        "bounds_m": {"$ref": "#/$defs/rectangle"},
+        "fps": {"type": "integer", "minimum": 10, "maximum": 100, "description": "物理步和四种传感器的共同频率。频率不等于原生多线雷达认证。"},
+        "image_size": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/count"}},
+        "horizontal_fov_deg": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180},
+        "lidar_channels": {"$ref": "#/$defs/count"},
+        "lidar_points_per_turn": {"$ref": "#/$defs/count"},
+        "lidar_range_m": {"$ref": "#/$defs/positive"},
+        "settle_frames": {"$ref": "#/$defs/count"},
+        "rig_height_m": {"$ref": "#/$defs/positive"},
+        "cruise_mps": {"$ref": "#/$defs/positive"},
+        "sidewalk": {"const": "sidewalk.json"},
+        "profiles": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/profile"}},
+        "corridors": {
+          "type": "object", "required": ["north", "south"], "additionalProperties": false,
+          "properties": {"north": {"$ref": "#/$defs/rectangle"}, "south": {"$ref": "#/$defs/rectangle"}}
+        },
+        "stops": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/stop"}},
+        "events": {
+          "type": "array", "minItems": 4, "items": false,
+          "prefixItems": [
+            {"$ref": "#/$defs/scheduled", "properties": {"id": {"const": "departure"}, "kind": {"const": "vehicle_pullout"}}},
+            {"type": "object", "additionalProperties": false, "required": ["id", "kind", "cause"],
+             "properties": {"id": {"const": "impact"}, "kind": {"const": "cone_contact"}, "cause": {"const": "departure"}}},
+            {"$ref": "#/$defs/scheduled", "properties": {"id": {"const": "absence"}, "kind": {"const": "remove_out_of_view"}}},
+            {"$ref": "#/$defs/scheduled", "required": ["duration_s"],
+             "properties": {"id": {"const": "showers"}, "kind": {"const": "rain"}}}
+          ]
+        },
+        "review": {"type": "object", "required": ["min_separation_m"], "additionalProperties": false,
+                   "properties": {"min_separation_m": {"$ref": "#/$defs/positive"}}}
+      }
+    },
+    "rectangle": {
+      "type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"},
+      "description": "左闭右开矩形，依次为最小横坐标、最小纵坐标、最大横坐标、最大纵坐标，单位米。"
+    },
+    "profile": {
+      "type": "object", "additionalProperties": false, "required": ["people", "north", "south"],
+      "properties": {
+        "people": {"$ref": "#/$defs/count"}, "north": {"$ref": "#/$defs/count"}, "south": {"$ref": "#/$defs/count"},
+        "peak_per_m2": {"$ref": "#/$defs/positive"}, "both_sides_per_hour": {"$ref": "#/$defs/positive"}
+      },
+      "oneOf": [{"required": ["peak_per_m2"]}, {"required": ["both_sides_per_hour"]}]
+    },
+    "stop": {
+      "type": "object", "additionalProperties": false, "required": ["id", "at", "name", "look"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "name": {"$ref": "#/$defs/text"},
+        "at": {"type": "number", "minimum": 0, "description": "从零起算的折线位置，允许在相邻顶点间插值。"},
+        "look": {
+          "type": "array", "minItems": 1,
+          "items": {"type": "array", "minItems": 3, "items": false, "description": "航向角、俯仰角和驻足秒数。",
+            "prefixItems": [{"type": "number"}, {"type": "number", "minimum": -90, "maximum": 90}, {"$ref": "#/$defs/positive"}]}
+        }
+      }
+    },
+    "scheduled": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "after_s"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "kind": {"$ref": "#/$defs/id"},
+        "after_s": {"$ref": "#/$defs/time"}, "duration_s": {"$ref": "#/$defs/positive"}
+      },
+      "if": {"required": ["duration_s"]}, "then": {"properties": {"kind": {"const": "rain"}}}
+    },
+    "sidewalk": {
+      "type": "array", "minItems": 4,
+      "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+    },
     "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
     "index": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/id"}},
     "text": {"type": "string", "minLength": 1},

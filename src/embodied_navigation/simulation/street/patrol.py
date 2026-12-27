@@ -11,7 +11,7 @@ import numpy as np
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root
 from .capture import synchronized_world, xyz
-from .launch import check_volume, dedicated_server, freeze, interrupt
+from .launch import check_volume, dedicated_server, freeze, interrupt, validate_scenario
 from .patrol_metrics import summarize_patrol
 from .patrol_route import patrol_frames
 from .patrol_scene import PatrolScene
@@ -21,6 +21,8 @@ from .recording import SensorBag, audit_bag, decode_bgra
 def compile_patrol(config, profile, seconds):
     """拒绝未绑定的剧本类型，避免配置声称发生的事和实际脚本不同。"""
     cfg = load_json(config / "community.json")
+    if cfg["stage"] != "community":
+        raise ValueError("巡逻采集只接受社区剧本")
     jobs = [(ev["id"], ev["kind"]) for ev in cfg["events"]]
     if (cfg["scene"] != "Town10HD_Opt" or cfg["sidewalk"] != "sidewalk.json" or
             jobs != [("departure", "vehicle_pullout"), ("impact", "cone_contact"),
@@ -35,7 +37,18 @@ def compile_patrol(config, profile, seconds):
         raise ValueError("两条商业街人数配额超过本区总数或街段不符")
     if not 10 <= cfg["fps"] <= 100 or cfg["vehicles"] < 1 or cfg["cruise_mps"] <= 0:
         raise ValueError("请核查仿真步长、车辆数与巡航速度")
+    lo, hi = np.reshape(cfg["bounds_m"], (2, 2))
+    if np.any(hi <= lo) or np.prod(hi - lo) != 40000:
+        raise ValueError("巡逻采样区必须覆盖四公顷")
+    for rect in cfg["corridors"].values():
+        a, b = np.reshape(rect, (2, 2))
+        if np.any(a < lo) or np.any(b > hi) or np.any(b <= a):
+            raise ValueError("商业街计数区必须在采样区内且面积为正")
     route = list(patrol_frames(cfg, load_json(config / cfg["sidewalk"])))
+    departure, _, absence, rain = cfg["events"]
+    if not (0 <= departure["after_s"] < absence["after_s"] < rain["after_s"] and
+            rain["after_s"] + rain["duration_s"] < len(route) / cfg["fps"]):
+        raise ValueError("事件顺序或降雨结束时刻超出整圈时间窗")
     stop = len(route) if seconds is None else min(len(route), seconds * cfg["fps"])
     if stop < 2:
         raise ValueError("采集时间不足两个采样点")
@@ -140,8 +153,12 @@ def run_patrol(port, profile, seconds, keep_case):
                    report="experiments/street-game-simulation/REPORT.md", mode="scripted_camera")
     atomic_write_json(manifest, receipt)
     try:
-        cfg, route, stop = compile_patrol(directory / "config", profile, seconds)
-        receipt.update(full_route=stop == len(route), planned_frames=len(route), requested_frames=stop)
+        config = directory / "config"
+        validate_scenario(config, load_json(config / "community.json"))
+        cfg, route, stop = compile_patrol(config, profile, seconds)
+        receipt.update(full_route=stop == len(route), planned_frames=len(route), requested_frames=stop,
+                       imu_hz=cfg["fps"], lidar_kind="carla_ray_cast_xyzi", native_os1=False,
+                       closed_loop=False, point_time=False, ring=False)
         width, height = cfg["image_size"]
         check_volume(base, 2 * 1024**3 + stop * (width * height * 7 + cfg["lidar_points_per_turn"] * 16 + 8192))
         for name in ("carla", "rclpy.serialization", "rosbag2_py", "sensor_msgs.msg", "rosgraph_msgs.msg", "cv2"):

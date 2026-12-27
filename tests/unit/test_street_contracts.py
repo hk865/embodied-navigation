@@ -13,6 +13,7 @@ class StreetScenarioContracts(unittest.TestCase):
     def setUpClass(cls):
         cls.sample = json.loads((STREET / "corner.json").read_text(encoding="utf-8"))
         cls.target = json.loads((STREET / "district.json").read_text(encoding="utf-8"))
+        cls.community = json.loads((STREET / "community.json").read_text(encoding="utf-8"))
         cls.schema = json.loads((STREET / "scenario.schema.json").read_text(encoding="utf-8"))
 
     def test_unbound_assets_are_planning_only(self):
@@ -86,3 +87,49 @@ class StreetScenarioContracts(unittest.TestCase):
             "trajectory", "collision_count", "ttc_distribution_s", "success_rate", "event_latency_s",
             "event_recall", "existence_accuracy", "qa_accuracy", "ocr_exact_match", "psnr_db", "depth_rmse_m",
         }, metrics)
+
+    def test_community_is_a_distinct_variant_of_the_scenario(self):
+        variant = self.schema["$defs"]["community"]
+        self.assertIn({"$ref": "#/$defs/community"}, self.schema["oneOf"])
+        self.assertEqual(self.community["stage"], variant["properties"]["stage"]["const"])
+        self.assertEqual(set(self.community), set(variant["required"]))
+        self.assertEqual(set(self.community), set(variant["properties"]))
+        self.assertFalse(variant["additionalProperties"])
+        self.assertEqual(variant["properties"]["events"]["type"], "array")
+        self.assertEqual([event["id"] for event in self.community["events"]],
+                         ["departure", "impact", "absence", "showers"])
+        self.assertEqual(self.community["events"][1]["cause"], self.community["events"][0]["id"])
+        self.assertEqual(self.community["sidewalk"], variant["properties"]["sidewalk"]["const"])
+        path = json.loads((STREET / self.community["sidewalk"]).read_text(encoding="utf-8"))
+        self.assertEqual(path[0], path[-1])
+        self.assertTrue(all(len(p) == 2 for p in path))
+        stops = self.community["stops"]
+        self.assertEqual((stops[0]["at"], stops[-1]["at"]), (0, len(path) - 1))
+        self.assertEqual(len(set(stop["id"] for stop in stops)), len(stops))
+
+    def test_community_footfall_and_density_have_separate_units(self):
+        area = self.community["corridors"]
+        self.assertEqual(set(area), {"north", "south"})
+        for profile in self.community["profiles"].values():
+            self.assertEqual(len(set(profile) & {"peak_per_m2", "both_sides_per_hour"}), 1)
+            self.assertLessEqual(sum(profile[k] for k in area), profile["people"])
+
+    def test_inconsistent_community_is_rejected_before_start(self):
+        from copy import deepcopy
+        from tempfile import TemporaryDirectory
+        from embodied_navigation.simulation.street.patrol import compile_patrol
+
+        for path, value in [(("stage",), "sample"), (("events", 1, "cause"), "showers"),
+                            (("bounds_m", 0), -99), (("profiles", "sg_office", "north"), 200),
+                            (("events", 3, "duration_s"), 1000), (("corridors", "south", 3), 200),
+                            (("stops", 2, "id"), "square"), (("sidewalk",), "../other.json")]:
+            with self.subTest(path=path), TemporaryDirectory() as root:
+                cfg = deepcopy(self.community)
+                part = cfg
+                for key in path[:-1]:
+                    part = part[key]
+                part[path[-1]] = value
+                (Path(root) / "community.json").write_text(json.dumps(cfg), encoding="utf-8")
+                (Path(root) / "sidewalk.json").write_bytes((STREET / "sidewalk.json").read_bytes())
+                with self.assertRaises(ValueError):
+                    compile_patrol(Path(root), "sg_office", None)

@@ -1,0 +1,60 @@
+"""使用采集环境的 Draft 2020-12 校验器测试真实剧本与反例。"""
+
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from jsonschema import Draft202012Validator, ValidationError
+
+from embodied_navigation.common.runtime_io import load_json
+from embodied_navigation.simulation.street.launch import validate_scenario
+
+
+CONFIG = Path(__file__).resolve().parents[2] / "configs" / "simulation" / "street"
+
+
+class ScenarioSchemaTests(unittest.TestCase):
+    def test_real_cases(self):
+        schema = load_json(CONFIG / "scenario.schema.json")
+        Draft202012Validator.check_schema(schema)
+        for name in ("community", "corner", "district"):
+            with self.subTest(name=name):
+                validate_scenario(CONFIG, load_json(CONFIG / (name + ".json")))
+
+    def test_invalid_community_and_mixed_contracts(self):
+        cfg = load_json(CONFIG / "community.json")
+        for path, value in [
+            (("stops", 0, "look", 1), [0, 0]), (("stops", 1, "look", 0), [0, 91, 1]),
+            (("profiles", "sg_office", "both_sides_per_hour"), 50),
+            (("corridors", "north"), [0, 0, 1]), (("profiles", "sg_office", "south"), -2),
+            (("events", 1, "after_s"), 0), (("events", 0, "duration_s"), 1),
+            (("events", 3, "kind"), "impact"), (("events",), {}), (("stage",), "target"),
+            (("sidewalk",), "../sidewalk.json"), (("tasks",), {}), (("seed",), False),
+        ]:
+            case = deepcopy(cfg)
+            node = case
+            for part in path[:-1]:
+                node = node[part]
+            node[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(ValidationError):
+                validate_scenario(CONFIG, case)
+        for name in ("sidewalk", "stops", "profiles", "events", "corridors"):
+            with self.subTest(missing=name), self.assertRaises(ValidationError):
+                validate_scenario(CONFIG, {k: v for k, v in cfg.items() if k != name})
+
+    def test_forbid_empty_or_three_dimensional_polyline(self):
+        with TemporaryDirectory() as root:
+            folder = Path(root)
+            schema = "scenario.schema.json"
+            (folder / schema).write_bytes((CONFIG / schema).read_bytes())
+            for raw in ("[]", "[[0,0],[1,0,0],[1,2],[0,0]]"):
+                (folder / "sidewalk.json").write_text(raw, encoding="utf-8")
+                with self.assertRaises(ValidationError):
+                    validate_scenario(folder, load_json(CONFIG / "community.json"))
+
+    def test_unbound_sample_remains_invalid(self):
+        case = load_json(CONFIG / "district.json")
+        case["stage"] = "sample"
+        with self.assertRaises(ValidationError):
+            validate_scenario(CONFIG, case)
