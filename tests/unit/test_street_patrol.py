@@ -65,3 +65,14 @@ class StreetPatrolTests(unittest.TestCase):
         self.assertEqual(metrics["proxy_entries"], 2)
         self.assertAlmostEqual(metrics["seconds_in_proximity"], 0.3)
         self.assertEqual(metrics["screenline_crossings_per_h"], 14400)
+
+    def test_departed_walkers_do_not_teleport_or_keep_counting(self):
+        cfg = dict(corridors={"both": [-3, -1, 3, 1]}, bounds_m=[-3, -1, 3, 1],
+                   review={"min_separation_m": 0.6})
+        xy = np.array([[[-1, 0], [-2, 0]], [[-0.5, 0], [-2, 0]], [[np.nan, np.nan], [-2, 0]]])
+        scores = summarize_patrol(cfg, xy, np.zeros((3, 2)), np.arange(3))
+        self.assertEqual(scores["actors_remaining"], 1)
+        self.assertAlmostEqual(scores["people_in_bounds_mean"], 5/3)
+        self.assertEqual(scores["min_center_m"], 0.5)
+        self.assertEqual(scores["corridors"]["both"]["crossings"], 0)
+        self.assertEqual(scores["moving_over_2m"], 0)

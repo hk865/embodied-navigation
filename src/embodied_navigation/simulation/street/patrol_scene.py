@@ -24,7 +24,7 @@ class PatrolScene(StreetScene):
         self.departure = None
         self.removal = None
         self.keep_case = keep_case
-        self.detector = None
+        self.detectors = []
         self.traffic = []
         self.manager = None
 
@@ -70,10 +70,12 @@ class PatrolScene(StreetScene):
         car = self.spawn("car", "vehicle.tesla.model3", api.Transform(api.Location(-77, 10.25, 0.35),
                                                                       api.Rotation(yaw=180)))
         car.apply_control(api.VehicleControl(brake=1))
-        self.detector = self.world.spawn_actor(self.library.find("sensor.other.collision"),
-                                               api.Transform(), attach_to=car)
-        self.detector.listen(self._contact)
         self.start_traffic(port)
+        for vehicle in [car, *self.traffic]:
+            sensor = self.world.spawn_actor(self.library.find("sensor.other.collision"),
+                                            api.Transform(), attach_to=vehicle)
+            self.detectors.append(sensor)
+            sensor.listen(self._contact)
         self.population.setup()
         self.attach_sensors(pose, motion_blur_intensity=0)
         count = self.cfg["settle_frames"]
@@ -84,7 +86,8 @@ class PatrolScene(StreetScene):
 
     def _contact(self, event):
         impulse = event.normal_impulse
-        self.contacts.append(dict(frame=event.frame, timestamp=event.timestamp, other=event.other_actor.type_id,
+        self.contacts.append(dict(frame=event.frame, timestamp=event.timestamp, vehicle=event.actor.id,
+                                  other=event.other_actor.type_id, other_id=event.other_actor.id,
                                   impulse=math.sqrt(impulse.x**2 + impulse.y**2 + impulse.z**2)))
 
     def act_frame(self, t, frame, ahead):
@@ -123,9 +126,10 @@ class PatrolScene(StreetScene):
                 raise RuntimeError(response.error)
 
     def close(self):
-        if self.detector is not None:
-            self.detector.stop()
-            self.detector.destroy()
+        for sensor in self.detectors:
+            if sensor.is_alive:
+                sensor.stop()
+                sensor.destroy()
         self.population.close()
         if self.manager:
             # 先取消登记并停掉交通线程，防止后台仍读取已被销毁的车辆。

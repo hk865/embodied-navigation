@@ -62,8 +62,8 @@ def _collect(scene, directory, route, stop):
         points=np.empty(stop, dtype=np.int32), precipitation=np.empty(stop, np.float32),
     )
     cars = [scene.actors["car"], *scene.traffic]
-    actors = dict(people=[r.body.type_id for r in scene.population.people],
-                  cars=[dict(type=a.type_id, half_size=xyz(a.bounding_box.extent)) for a in cars],
+    actors = dict(people=[dict(id=r.body.id, type=r.body.type_id) for r in scene.population.people],
+                  cars=[dict(id=a.id, type=a.type_id, half_size=xyz(a.bounding_box.extent)) for a in cars],
                   sensors={k: a.attributes for k, a in scene.actors.items() if k in scene.streams},
                   map=scene.world.get_map().name,
                   columns=["x", "y", "z", "roll", "pitch", "yaw"], people_columns=["x", "y"])
@@ -157,6 +157,7 @@ def run_patrol(port, profile, seconds, keep_case):
             finally:
                 scene.close()
             receipt.update(departure_s=scene.departure, removal_s=scene.removal)
+            atomic_write_json(directory / "private/departures.json", scene.population.lost, indent=2)
             atomic_write_json(directory / "private/contacts.json", scene.contacts, indent=2)
         receipt["metrics"] = _verify(cfg, route, paths, stops, scene.contacts)
         receipt["status"] = "auditing"

@@ -25,7 +25,7 @@ def footfall(people, rect):
     x0, y0, x1, y1 = rect
     count = in_bounds(people, rect).sum(axis=1)
     side = people[:, :, 0] < (x0 + x1) / 2
-    inside = (people[1:, :, 1] >= y0) & (people[1:, :, 1] < y1)
+    inside = np.isfinite(people[:-1, :, 0]) & (people[1:, :, 1] >= y0) & (people[1:, :, 1] < y1)
     crossings = np.count_nonzero(inside & (side[1:] != side[:-1]))
     return dict(mean_people=float(count.mean()), min_people=int(count.min()), max_people=int(count.max()),
                 crossings=int(crossings), nominal_density_per_m2=float(count.mean() / ((x1-x0)*(y1-y0))))
@@ -43,12 +43,13 @@ def summarize_patrol(cfg, people, rig, times):
     streets = {zone: footfall(people, rect) for zone, rect in cfg["corridors"].items()}
     crossings = sum(v["crossings"] for v in streets.values())
     seconds = float(times[-1] - times[0])
-    walked = np.linalg.norm(np.diff(people, axis=0), axis=2).sum(axis=0)
+    walked = np.nansum(np.linalg.norm(np.diff(people, axis=0), axis=2), axis=0)
     return dict(
         seconds=seconds, frames=len(times), actors=people.shape[1], corridors=streets,
+        actors_remaining=int(np.isfinite(people[-1, :, 0]).sum()),
         people_in_bounds_mean=float(in_bounds(people, cfg["bounds_m"]).sum(axis=1).mean()),
         screenline_crossings_per_h=crossings * 3600 / seconds, moving_over_2m=int((walked > 2).sum()),
-        distance_walked_median_m=float(np.median(walked)), min_center_m=float(distance.min()),
+        distance_walked_median_m=float(np.median(walked)), min_center_m=float(np.nanmin(distance)),
         proxy_entries=int(np.sum(inside[0]) + np.sum(inside[1:] & ~inside[:-1])),
         seconds_in_proximity=float(np.sum(inside[1:].any(axis=1) * np.diff(times))),
         ttc_nearest_s=dict(under_1_fraction=float((ttc < 1).mean()), infinite_fraction=float(np.isinf(ttc).mean()),

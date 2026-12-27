@@ -27,6 +27,7 @@ class PedestrianPopulation:
         self.rng = random.Random(scene.cfg["seed"])
         self.people = []
         self.zones = {}
+        self.lost = {}
         self.target = scene.cfg["profiles"][profile]
 
     def _walkways(self):
@@ -101,9 +102,9 @@ class PedestrianPopulation:
 
     def update(self, t):
         """接近目的地短暂停留，若导航停滞则在原地重新选点。"""
-        for r in self.people:
-            if not r.body.is_alive or not r.controller.is_alive:
-                raise RuntimeError("仿真中途丢失行人或导航控制器")
+        for index, r in enumerate(self.people):
+            if index in self.lost:
+                continue
             if t < max(r.yield_until, r.rest_until):
                 continue
             p = r.body.get_location()
@@ -148,11 +149,27 @@ class PedestrianPopulation:
             person.yield_until = t + 2.0
 
     def positions(self):
-        return np.array([(p.x, p.y) for p in (r.body.get_location() for r in self.people)], dtype=float)
+        """独立保留每个出生角色的轨迹列。退场后留空，不在原位复制角色。"""
+        points = np.full((len(self.people), 2), np.nan)
+        for index, r in enumerate(self.people):
+            if index in self.lost:
+                continue
+            if not r.body.is_alive:
+                self.lost[index] = dict(frame=self.scene.world.get_snapshot().frame, actor=r.body.id,
+                                        controller_alive=r.controller.is_alive)
+                continue
+            if not r.controller.is_alive:
+                raise RuntimeError(f"行人 {r.body.id} 仍在场但控制器已经失效")
+            p = r.body.get_location()
+            points[index] = p.x, p.y
+        if len(self.lost) == len(self.people):
+            raise RuntimeError("场景内所有行人均已失效")
+        return points
 
     def close(self):
         for r in self.people:
             if r.controller.is_alive:
                 r.controller.stop()
         destroy = self.scene.api.command.DestroyActor
-        self.scene.client.apply_batch_sync([destroy(a) for r in self.people for a in (r.controller, r.body)], False)
+        self.scene.client.apply_batch_sync([destroy(a) for r in self.people for a in (r.controller, r.body)
+                                            if a.is_alive], False)
