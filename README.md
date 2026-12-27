@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-27 独立实验 `exp/street-game-simulation`，从本地 `main @ 20019d7` 建立。[街道仿真选型与复现](experiments/street-game-simulation/ARCHITECTURE.md) · [剧本契约](configs/simulation/street/README.md) · [采集入口](scripts/run_street_sample.py)。CARLA 样板只产出独立传感器包与人类调试材料，Go2 物理验收仍走 DynaNav。以下为历史盘点。
+
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
 
 Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat-Sim HM3D** cognitive/memory benchmarks): simulated sensors → FAST-LIVO2 frontend + V1–V4 Planar BA / dynamic SLAM backend + proprioceptive joint EKF → PCT global + native SCAN local planning → RouteTracker → RoboGauge MoE-CTS locomotion, topped by a unified Embodied Agent runtime (`agent/`), 3D/4D hierarchical hybrid memory (`semantic_mapping/`), offline 3D mesh reconstruction (`offline_recon_assets/`), and multi-camera visualization (`visualization/`).

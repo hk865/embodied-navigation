@@ -1,0 +1,115 @@
+{
+  "stage": "target",
+  "seed": 42,
+  "scene": {
+    "engine": "isaac_sim",
+    "release": "6.0.1-rc.7",
+    "map": "district_candidate",
+    "sensors": ["rgb", "depth", "lidar", "imu"],
+    "assets": {
+      "junction": {"kind": "intersection", "binding": "unbound", "collision": "static_mesh", "surface": "opaque"},
+      "path": {"kind": "sidewalk", "binding": "unbound", "collision": "static_mesh", "surface": "opaque"},
+      "curb": {"kind": "curb", "binding": "unbound", "collision": "static_mesh", "surface": "opaque"},
+      "ramp": {"kind": "ramp", "binding": "unbound", "collision": "static_mesh", "surface": "opaque"},
+      "steps": {"kind": "stairs", "binding": "unbound", "collision": "static_mesh", "surface": "opaque"},
+      "zebra": {"kind": "crosswalk", "binding": "unbound", "collision": "static_mesh", "surface": "paint"},
+      "light": {"kind": "traffic_light", "binding": "unbound", "collision": "static_mesh", "surface": "emissive"},
+      "rail": {"kind": "guardrail", "binding": "unbound", "collision": "static_mesh", "surface": "metal"},
+      "stop": {"kind": "bus_stop", "binding": "unbound", "collision": "static_mesh", "surface": "metal"},
+      "shop": {"kind": "storefront", "binding": "unbound", "collision": "static_mesh", "surface": "transparent"},
+      "door": {"kind": "house_number", "binding": "unbound", "collision": "static_mesh", "surface": "paint", "ocr_text": "18号"},
+      "sign": {"kind": "shop_sign", "binding": "unbound", "collision": "static_mesh", "surface": "emissive", "ocr_text": "青禾书店"},
+      "street": {"kind": "street_sign", "binding": "unbound", "collision": "static_mesh", "surface": "retroreflective", "ocr_text": "梧桐路"},
+      "glass": {"kind": "glass_wall", "binding": "unbound", "collision": "static_mesh", "surface": "transparent"},
+      "mirror": {"kind": "mirror_wall", "binding": "unbound", "collision": "static_mesh", "surface": "mirror"},
+      "tree": {"kind": "tree", "binding": "unbound", "collision": "static_mesh", "surface": "foliage"},
+      "bin": {"kind": "bin", "binding": "unbound", "collision": "convex_parts", "surface": "paint"},
+      "bench": {"kind": "bench", "binding": "unbound", "collision": "static_mesh", "surface": "metal"},
+      "locker": {"kind": "parcel_locker", "binding": "unbound", "collision": "static_mesh", "surface": "paint"},
+      "barrier": {"kind": "barrier", "binding": "unbound", "collision": "convex_parts", "surface": "retroreflective"},
+      "lamp": {"kind": "streetlamp", "binding": "unbound", "collision": "static_mesh", "surface": "emissive"},
+      "car": {"kind": "vehicle", "binding": "unbound", "collision": "articulated", "surface": "paint"},
+      "flow": {"kind": "vehicle", "binding": "unbound", "collision": "articulated", "surface": "paint"},
+      "parcel": {"kind": "parcel", "binding": "unbound", "collision": "convex_parts", "surface": "opaque"},
+      "barrel": {"kind": "warning_barrel", "binding": "unbound", "collision": "convex_parts", "surface": "retroreflective"},
+      "crate": {"kind": "box", "binding": "unbound", "collision": "convex_parts", "surface": "opaque"}
+    },
+    "traffic": {"vehicle": "flow", "count": 12, "obey_signals": true},
+    "conditions": [
+      {"at_s": 0, "sky": "clear", "light": "day"},
+      {"at_s": 120, "sky": "overcast", "light": "day"},
+      {"at_s": 240, "sky": "rain", "light": "dusk"},
+      {"at_s": 360, "sky": "fog", "light": "night"}
+    ]
+  },
+  "pedestrians": {
+    "pairs": {
+      "count": 16, "group_size": 2, "rig": "skeleton", "controller": "navmesh_orca", "speed_mps": 1.3,
+      "route": [
+        {"anchor": "path", "action": "walk"}, {"anchor": "shop", "action": "dwell", "hold_s": 4},
+        {"anchor": "path", "action": "yield"}, {"anchor": "curb", "action": "wait_green", "signal": "light"},
+        {"anchor": "zebra", "action": "cross"}, {"anchor": "stop", "action": "gather"},
+        {"anchor": "stop", "action": "dwell", "hold_s": 20}
+      ]
+    },
+    "oncoming": {
+      "count": 12, "rig": "skeleton", "controller": "navmesh_orca", "speed_mps": 1.5,
+      "route": [
+        {"anchor": "stop", "action": "walk"}, {"anchor": "curb", "action": "wait_green", "signal": "light"},
+        {"anchor": "zebra", "action": "cross"}, {"anchor": "path", "action": "yield"},
+        {"anchor": "shop", "action": "turn"}, {"anchor": "bench", "action": "wave"}
+      ]
+    },
+    "runner": {
+      "count": 1, "rig": "skeleton", "controller": "navmesh_orca", "speed_mps": 1.4,
+      "route": [
+        {"anchor": "locker", "action": "emerge"}, {"anchor": "path", "action": "run"},
+        {"anchor": "tree", "action": "reverse"}, {"anchor": "path", "action": "run"}
+      ]
+    },
+    "carrier": {
+      "count": 1, "rig": "skeleton", "controller": "navmesh_orca", "speed_mps": 1.1,
+      "route": [
+        {"anchor": "bench", "action": "dwell", "hold_s": 90},
+        {"anchor": "locker", "action": "carry"}
+      ]
+    }
+  },
+  "events": {
+    "arrival": {"kind": "vehicle_stop", "at_s": 5, "target": "car"},
+    "departure": {"kind": "vehicle_pullout", "at_s": 15, "target": "car"},
+    "fall": {"kind": "pedestrian_fall", "at_s": 20, "target": "runner"},
+    "obstruction": {"kind": "tip_over", "at_s": 25, "target": "crate"},
+    "tip": {"kind": "tip_over", "at_s": 30, "target": "barrel"},
+    "leak": {"kind": "spill", "at_s": 31, "target": "barrel"},
+    "work": {"kind": "closure", "at_s": 40, "target": "barrier", "duration_s": 120},
+    "reflection": {"kind": "glare", "at_s": 45, "target": "glass", "duration_s": 20},
+    "removal": {"kind": "pickup", "at_s": 90, "target": "parcel", "actor": "carrier", "from": "bench"}
+  },
+  "tasks": {
+    "crossing": {
+      "kind": "crowd", "instruction": "穿过拥挤的人行道，安全抵达公交站。", "goal": "stop",
+      "events": ["arrival", "departure", "fall"],
+      "metrics": ["success_rate", "trajectory", "collision_count", "ttc_distribution_s", "event_latency_s"]
+    },
+    "shop_search": {
+      "kind": "ocr", "instruction": "只根据路牌、店招和门牌，找到梧桐路的青禾书店并读出门牌。", "goal": "door",
+      "events": [], "metrics": ["success_rate", "ocr_exact_match", "trajectory"]
+    },
+    "bypass": {
+      "kind": "detour", "instruction": "绕过封路区，沿玻璃幕墙外侧抵达快递柜。", "goal": "locker",
+      "events": ["obstruction", "tip", "leak", "work", "reflection"],
+      "metrics": ["success_rate", "trajectory", "collision_count", "ttc_distribution_s"]
+    },
+    "revisit": {
+      "kind": "patrol", "instruction": "巡逻三圈，记录异常并回答每次经过长椅时看到了什么，何时有变化。", "laps": 3,
+      "events": ["arrival", "departure", "fall", "tip", "leak", "removal"],
+      "metrics": ["success_rate", "event_recall", "event_latency_s", "existence_accuracy", "qa_accuracy"]
+    },
+    "mapping": {
+      "kind": "reconstruction", "instruction": "沿街区完成环线采集，留出独立视角供离线三维高斯重建审计。",
+      "events": ["arrival", "departure", "work", "removal"],
+      "metrics": ["sensor_coverage", "trajectory", "ate_online_m", "ate_final_m", "psnr_db", "ssim", "lpips", "depth_rmse_m"]
+    }
+  }
+}

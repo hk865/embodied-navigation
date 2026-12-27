@@ -1,0 +1,37 @@
+{
+  "stage": "sample",
+  "seed": 42,
+  "scene": {
+    "engine": "carla",
+    "release": "0.9.16",
+    "map": "Town10HD_Opt",
+    "sensors": ["rgb", "depth", "lidar", "imu"],
+    "assets": {
+      "sidewalk": {"kind": "sidewalk", "binding": "map", "collision": "native", "surface": "opaque"},
+      "curb": {"kind": "curb", "binding": "map", "collision": "native", "surface": "opaque"},
+      "parked_car": {"kind": "vehicle", "binding": "vehicle.tesla.model3", "collision": "native", "surface": "paint"}
+    },
+    "conditions": [{"at_s": 0, "sky": "default", "light": "default"}]
+  },
+  "pedestrians": {
+    "forward": {
+      "count": 1, "rig": "skeleton", "controller": "walker_control", "speed_mps": 1.3,
+      "route": [{"anchor": "sidewalk", "action": "walk"}]
+    },
+    "opposing": {
+      "count": 1, "rig": "skeleton", "controller": "walker_control", "speed_mps": 1.3,
+      "route": [{"anchor": "sidewalk", "action": "walk"}, {"anchor": "sidewalk", "action": "yield"}]
+    }
+  },
+  "events": {
+    "departure": {"kind": "vehicle_pullout", "at_s": 2.0, "target": "parked_car"}
+  },
+  "tasks": {
+    "capture": {
+      "kind": "sensor_check",
+      "instruction": "记录行人交会和临停车起步的同步观测。",
+      "events": ["departure"],
+      "metrics": ["sensor_coverage", "event_displacement_m"]
+    }
+  }
+}

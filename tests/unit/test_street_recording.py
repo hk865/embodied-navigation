@@ -1,0 +1,58 @@
+"""验证 CARLA 原始字节到街道传感器的转换，无需仿真器或 ROS 2。"""
+
+from types import SimpleNamespace
+import unittest
+
+import numpy as np
+
+from embodied_navigation.simulation.street.recording import (
+    _sensor_arrays,
+    _synchronized_stamp,
+    decode_depth,
+)
+
+
+class StreetRecordingTests(unittest.TestCase):
+    def setUp(self):
+        stamp = {"timestamp": 7.125, "frame": 142}
+        camera = dict(stamp, width=2, height=1, fov=75.0)
+        self.rgb = SimpleNamespace(**camera, raw_data=bytes([1, 2, 3, 4, 5, 6, 7, 8]))
+        self.depth = SimpleNamespace(**camera, raw_data=bytes([0, 0, 1, 5, 1, 0, 0, 9]))
+        self.lidar = SimpleNamespace(
+            **stamp, raw_data=np.array([[1, 2, 3, 0.5], [4, -5, 6, 0.2]], dtype="<f4").tobytes()
+        )
+        self.imu = SimpleNamespace(
+            **stamp, accelerometer=SimpleNamespace(x=1.0, y=2.0, z=9.81),
+            gyroscope=SimpleNamespace(x=0.1, y=0.2, z=0.3),
+        )
+        self.batch = (self.rgb, self.depth, self.lidar, self.imu)
+
+    def test_pixel_order_and_depth_bit_significance(self):
+        rgb, depth, *_ = _sensor_arrays(*self.batch)
+        self.assertEqual(rgb.dtype, np.uint8)
+        np.testing.assert_array_equal(rgb, [[[3, 2, 1], [7, 6, 5]]])
+        self.assertEqual(depth.dtype, np.dtype("<f4"))
+        np.testing.assert_allclose(depth, [[1000 / 16777215, 65536000 / 16777215]])
+        self.depth.raw_data = bytes([0, 0, 0, 255, 255, 255, 255, 0])
+        np.testing.assert_array_equal(decode_depth(self.depth), [[0.0, 1000.0]])
+
+    def test_polar_and_axial_vectors_have_opposite_reflection_signs(self):
+        _, _, points, accel, gyro = _sensor_arrays(*self.batch)
+        np.testing.assert_allclose(points, [[1, -2, 3, 0.5], [4, 5, 6, 0.2]])
+        self.assertEqual(accel, (1.0, -2.0, 9.81))
+        self.assertEqual(gyro, (-0.1, 0.2, -0.3))
+
+    def test_cross_frame_and_sub_nanosecond_skew_are_rejected(self):
+        self.assertEqual(_synchronized_stamp(*self.batch), 7_125_000_000)
+        self.lidar.frame -= 1
+        with self.assertRaisesRegex(ValueError, "sensor_frame_or_timestamp_mismatch"):
+            _synchronized_stamp(*self.batch)
+        self.lidar.frame += 1
+        self.imu.timestamp += 1e-10
+        with self.assertRaisesRegex(ValueError, "sensor_frame_or_timestamp_mismatch"):
+            _synchronized_stamp(*self.batch)
+
+    def test_cannot_share_intrinsics_across_different_cameras(self):
+        self.depth.fov = 90.0
+        with self.assertRaisesRegex(ValueError, "rgb_depth_calibration_mismatch"):
+            _synchronized_stamp(*self.batch)
