@@ -453,6 +453,36 @@ class ContactMonitor:
                 )
 
 
+def _align_stage_animation(app, result):
+    """仅当舞台声明由物理时间驱动动画时，在渲染更新前对齐时间。物理步仍由原生管理器独占。"""
+    import omni.usd
+
+    stage = omni.usd.get_context().get_stage()
+    if stage.GetRootLayer().customLayerData.get("animationClock") != "physics":
+        return
+    import omni.kit.app
+    import omni.timeline
+    from isaacsim.core.simulation_manager import SimulationManager
+
+    timeline = omni.timeline.get_timeline_interface()
+    timeline.set_auto_update(False)
+    timeline.commit()
+    record = result["scene_animation"] = dict(samples=0, max_error_s=0.0)
+
+    def before_render(event):
+        if not timeline.is_playing():
+            return
+        seconds = float(SimulationManager.get_simulation_time())
+        timeline.set_current_time(seconds)
+        timeline.commit()
+        record["samples"] += 1
+        record["last_s"] = seconds
+        record["max_error_s"] = max(record["max_error_s"], abs(timeline.get_current_time() - seconds))
+
+    stream = omni.kit.app.get_app().get_pre_update_event_stream()
+    app.stage_animation_subscription = stream.create_subscription_to_pop(before_render, name="场景动画时钟")
+
+
 def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     """Create the articulation/physics views and install the 0.005 s clock."""
     from isaacsim.core.experimental.prims import Articulation
@@ -488,6 +518,7 @@ def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     if rtx_lidar:
         RenderingManager.render()
         RenderingManager.render()
+        _align_stage_animation(app, result)
     result["dof_names"] = art.dof_names
     result["link_names"] = art.link_names
     save()
@@ -602,6 +633,9 @@ def stop(app, previous_delegates):
     """Stop and close the app in the original success-cleanup order."""
     import isaacsim.core.experimental.utils.app as au
 
+    subscription = getattr(app, "stage_animation_subscription", None)
+    if subscription is not None:
+        subscription.unsubscribe()
     au.stop()
     previous_delegates.clear()
     app.close()

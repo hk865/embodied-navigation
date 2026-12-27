@@ -139,7 +139,7 @@ def render_take():
         from .body_collision import check_dynamics
         from .storefront_review import score_storefront
 
-        info = {}
+        info = {"collision_body": "parent_xform"}
         writer = RgbdRecording(directory, full)
         target, tracks, surfaces, matrices, names = _prepare(app, directory, scene, case, full, spec, info)
         transform, stamps = _render(app, target, full, spec, writer)

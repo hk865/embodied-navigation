@@ -1,15 +1,53 @@
 """检验商铺动作的离线几何和时钟。用反例覆盖遮挡、异步与无事发生。"""
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
 
 from embodied_navigation.common.geometry.camera import PinholeCamera
+from embodied_navigation.common.runtime_io import sha256_file
 from embodied_navigation.simulation.street.body_collision import surface_hull, verify_motion
+from embodied_navigation.simulation.street.native import add_cast
 from embodied_navigation.simulation.street.storefront_review import events, observed_surface
 
 
 class StorefrontTests(unittest.TestCase):
+    def test_parent_layer_offset_is_in_native_clock_units(self):
+        with tempfile.TemporaryDirectory() as target:
+            root = Path(target)
+            runs = root / "runs/street-game-simulation"
+            take, out = runs / "take", runs / "out"
+            private = take / "private"
+            private.mkdir(parents=True)
+            out.mkdir()
+            street = runs / "street.usda"
+            cast, sign = private / "cast.usdc", private / "fascia.png"
+            for asset in (street, cast, sign):
+                asset.write_bytes(asset.name.encode("ascii"))
+            summary = dict(cast_sha256=sha256_file(cast), sign=dict(sha256=sha256_file(sign)))
+            manifest = dict(status="rendered", kit_exit=0, fps=30, episode="parcel",
+                            scene=str(street.relative_to(root)), scene_sha256=sha256_file(street))
+            (take / "manifest.json").write_text(json.dumps(manifest))
+            proof = private / "summary.json"
+            proof.write_text(json.dumps(summary))
+            with self.assertRaises(ValueError):
+                add_cast(root, out, street, take, 45)
+            summary["collision_body"] = "parent_xform"
+            proof.write_text(json.dumps(summary))
+            layer, rec = add_cast(root, out, street, take, 45)
+            text = layer.read_text()
+            self.assertIn("timeCodesPerSecond = 200", text)
+            self.assertIn(f"offset = {rec['requested_offset_s'] * 200}", text)
+            self.assertIn('animationClock = "physics"', text)
+            self.assertNotIn("events.jsonl", text)
+            self.assertIsNone(rec["motion_verified"])
+            cast.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                add_cast(root, out, street, take, 45)
+
     def test_static_or_missing_colliders_do_not_prove_motion(self):
         row = dict(first_hit=True, last_hit=True, last_at_initial_site=False,
                    initial_site_left=2, min_z_m=0.79, max_z_m=1.5)

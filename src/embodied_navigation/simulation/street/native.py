@@ -90,7 +90,7 @@ def select_stage(root, urbanverse):
     return "urbanverse", scene
 
 
-def add_cast(root, folder, street, take):
+def add_cast(root, folder, street, take, seconds):
     """只挂接已验收的动作层，不把真值表或回放相机载入机器人舞台。"""
     take = take.resolve()
     runs = root / "runs/street-game-simulation"
@@ -99,6 +99,7 @@ def add_cast(root, folder, street, take):
     cast = take / "private/cast.usdc"
     summary = load_json(take / "private/summary.json")
     if (meta["status"] != "rendered" or meta["kit_exit"] != 0 or meta["fps"] != 30
+            or summary.get("collision_body") != "parent_xform"
             or meta["scene"] != str(street.relative_to(root)) or meta["scene_sha256"] != sha256_file(street)
             or summary["cast_sha256"] != sha256_file(cast)
             or sha256_file(take / "private/fascia.png") != summary["sign"]["sha256"]):
@@ -109,18 +110,21 @@ def add_cast(root, folder, street, take):
     if any(set("@\r\n").intersection(name) for name in names):
         raise ValueError("无法编码舞台层路径")
     scene = folder / "actors.usda"
-    end = delay_s * meta["fps"] + meta["rendered"] - 1
+    # 原生启动器设置每秒 200 个时间码。层偏移量用父层单位，子层仍保留原始帧率。
+    rate = 200
+    end = (seconds + 6) * rate
     scene.write_text(f"""#usda 1.0
 (
+    customLayerData = {{ string animationClock = "physics" }}
     defaultPrim = "World"
     endTimeCode = {end}
-    framesPerSecond = 30
+    framesPerSecond = {rate}
     metersPerUnit = 1
     subLayers = [
-        @{names[0]}@ (offset = {delay_s * 30}),
+        @{names[0]}@ (offset = {delay_s * rate}),
         @{names[1]}@
     ]
-    timeCodesPerSecond = 30
+    timeCodesPerSecond = {rate}
     upAxis = "Z"
 )
 """, encoding="utf-8")
@@ -154,7 +158,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
               "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
     meta = freeze(folder)
     if storefront:
-        scene, meta["actors"] = add_cast(root, folder, scene, storefront)
+        scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds)
         launch_env["SIMULATION_SCENE"] = str(scene)
     manifest = folder / "manifest.json"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",

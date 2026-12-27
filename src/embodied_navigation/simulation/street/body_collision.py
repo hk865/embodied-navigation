@@ -49,7 +49,9 @@ def surface_hull(points):
 def _animate_hull(stage, path, points, faces, poses):
     from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, Vt
 
-    geom = UsdGeom.Mesh.Define(stage, path)
+    # Fabric 会跳过不可见网格自身的变换采样。运动刚体挂在父节点，只隐藏碰撞网格。
+    body = UsdGeom.Xform.Define(stage, path)
+    geom = UsdGeom.Mesh.Define(stage, path + "/Shape")
     geom.CreateSubdivisionSchemeAttr("none")
     geom.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points.astype(np.float32)))
     geom.CreateFaceVertexCountsAttr([3] * len(faces))
@@ -59,9 +61,9 @@ def _animate_hull(stage, path, points, faces, poses):
     UsdPhysics.CollisionAPI.Apply(prim)
     UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("convexHull")
     PhysxSchema.PhysxConvexHullCollisionAPI.Apply(prim).CreateHullVertexLimitAttr(128)
-    UsdPhysics.RigidBodyAPI.Apply(prim).CreateKinematicEnabledAttr(True)
-    location = geom.AddTranslateOp()
-    orientation = geom.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)
+    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim()).CreateKinematicEnabledAttr(True)
+    location = body.AddTranslateOp()
+    orientation = body.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)
     for i, matrix in enumerate(poses):
         pose = Gf.Matrix4d(matrix.tolist()).RemoveScaleShear()
         location.Set(pose.ExtractTranslation(), i)
