@@ -1,4 +1,4 @@
-"""启动医院原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
+"""启动原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
 
 from datetime import datetime, timezone
 import json
@@ -9,7 +9,7 @@ import subprocess
 import sys
 import traceback
 
-from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
+from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
 from .native_review import review_native_motion
@@ -73,30 +73,47 @@ def _run_pair(folder, launch, environment, recorder_env):
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
 
 
-def run_hospital(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path):
+def select_stage(root, urbanverse):
+    """防止误载原始调试层，或以别的街区出生位打开先前检查的地图。"""
+    if urbanverse is None:
+        return "hospital", root / "runtime_assets/street/indoor/Isaac/Environments/Hospital/hospital.usd"
+    folder = urbanverse.resolve()
+    folder.relative_to(root / "runs/street-game-simulation")
+    meta = load_json(folder / "manifest.json")
+    scene = folder / "street.usda"
+    if (meta["status"] != "verified" or meta["visual_markers_active"] is not False
+            or sha256_file(scene) != meta["scene_sha256"]
+            or sha256_file(folder / "source/World0.usd") != meta["source_sha256"]):
+        raise ValueError("街区场景未通过独立支撑检查，或已与检查时不同")
+    return "urbanverse", scene
+
+
+def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path, urbanverse=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
     check_volume(root, 2 * 1024**3 + seconds * 40 * 1024**2)
     _available(domain)
-    scene = root / "runtime_assets/street/indoor/Isaac/Environments/Hospital/hospital.usd"
+    kind, scene = select_stage(root, urbanverse)
     if not scene.is_file():
-        raise FileNotFoundError("请先准备医院 USD 及其依赖")
+        raise FileNotFoundError("请先准备原生 USD 及其依赖")
     launch_env = dict(os.environ, ROS_DOMAIN_ID=str(domain), SIMULATION_SCENE=str(scene),
                       DURATION_SIM_S=str(seconds), SPEED_MPS=str(speed), BUILD_PREFIX=str(lio_prefix.resolve()))
     record_env = recorder_environment(domain, lio_prefix.resolve())
     subprocess.run([sys.executable, "-B", "-c",
                     "import rosbag2_py; from dynanav_sensor_msgs.msg import CompleteLidarScan"],
                    env=record_env, check=True)
-    folder = root / "runs/street-game-simulation" / datetime.now(timezone.utc).strftime("go2-hospital-%Y%m%dT%H%M%SZ")
+    folder = root / "runs/street-game-simulation" / datetime.now(timezone.utc).strftime(f"go2-{kind}-%Y%m%dT%H%M%SZ")
     folder.mkdir(parents=True)
     print(folder, flush=True)
     native = folder / "native"
+    profile = "config/" + kind + "_go2.json"
     launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
-              "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / "config/hospital_go2.json")]
+              "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
     meta = freeze(folder)
     manifest = folder / "manifest.json"
-    meta.update(scene=str(scene.relative_to(root)), hospital_sha256=sha256_file(scene), status="starting",
+    meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
+                stage=kind, profile=profile,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
@@ -105,6 +122,8 @@ def run_hospital(*, domain: int, seconds: int, speed: float, scan_prefix: Path, 
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
+        if urbanverse and sha256_file(folder / profile) != sha256_file(scene.parent / profile):
+            raise ValueError("街区出生位或场景配置已变更，请重新检查支撑")
         _run_pair(folder, launch, launch_env, record_env)
         private = folder / "private"
         private.mkdir(mode=0o700)

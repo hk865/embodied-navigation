@@ -85,7 +85,7 @@ class NativeRecordingEnvironmentTests(unittest.TestCase):
         import os
         from pathlib import Path
         from tempfile import TemporaryDirectory
-        from embodied_navigation.simulation.street.hospital import recorder_environment
+        from embodied_navigation.simulation.street.native import recorder_environment
 
         before = dict(os.environ)
         with TemporaryDirectory() as temp:

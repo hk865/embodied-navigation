@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""离线核验原生医院录包的来源时钟、完整扫描证明和逐帧点云。"""
+"""离线核验原生录包的来源时钟、完整扫描证明和逐帧点云。"""
 
 import argparse
 import json

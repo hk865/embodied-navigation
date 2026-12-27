@@ -9,6 +9,10 @@ from embodied_navigation.common.geometry import quaternion_matrix
 from embodied_navigation.common.runtime_io import load_json
 from embodied_navigation.simulation.dynanav.experiment_summary import navigation_metrics
 from .rtx_audit import source_rows
+from .urbanverse import STREET_SURFACES
+
+
+SUPPORT = (*STREET_SURFACES, "/Root/GroundPlane/CollisionPlane")
 
 
 def contacts_without_floor(summary):
@@ -17,7 +21,7 @@ def contacts_without_floor(summary):
     for pair in summary["pairs"]:
         scene = [path for path in pair["colliders"] if not path.startswith("/World/Go2/")]
         for path in scene:
-            if path == "/Root/GroundPlane/CollisionPlane":
+            if path in SUPPORT:
                 continue
             row = contacts.setdefault(path, dict(headers=0, first_s=pair["first_physics_s"],
                                                  last_s=pair["last_physics_s"], max_impulse=0.0, pairs=0))
@@ -63,6 +67,7 @@ def review_native_motion(native: Path):
             if first is None:
                 first = last
     pairs = result["contact_pair_summary"]
+    surfaces = sorted({path for pair in pairs["pairs"] for path in pair["colliders"] if path in SUPPORT})
     # 用尽运动预算时原生记录可以没有停车字段，保留未知状态并单列失败原因。
     termination = navigation_metrics(result)
     return dict(end_reason=termination["end_reason"], navigation=termination,
@@ -82,5 +87,6 @@ def review_native_motion(native: Path):
                     base_xy_path_m=float(moved.sum()), max_tilt_deg=float(tilt.max()),
                     min_base_z_m=float(state[:, 3].min()), max_abs_yaw_rate_rad_s=float(abs(state[:, 13]).max()),
                     pair_evictions=pairs["pair_evictions"], non_floor_colliders=contacts_without_floor(pairs),
+                    support_colliders=surfaces,
                     contact_contract_validated=result["contact_contract_validated"],
                     report_only=result["contact_observation"]["body_contact_report_only"]))

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""使用既有启动器运行医院 Go2，单独录制并校验传感器。"""
+"""使用既有启动器在医院或街区运行 Go2，单独录制并校验传感器。"""
 
 import argparse
 from pathlib import Path
 
-from embodied_navigation.simulation.street.hospital import run_hospital
+from embodied_navigation.simulation.street.native import run_go2
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--urbanverse", type=Path, help="已核查支撑的派生街区目录，省略时使用医院")
     parser.add_argument("--domain", type=int, required=True, help="独占的 ROS 2 域")
     parser.add_argument("--seconds", type=int, default=180, help="仿真秒数上限")
     parser.add_argument("--speed", type=float, default=0.5, help="请求的速度上限，单位米每秒")
@@ -17,7 +18,7 @@ def main():
     args = parser.parse_args()
     if not 8 <= args.seconds <= 1800 or not 0 < args.speed <= 1:
         parser.error("原生时长须在 8 至 1800 秒之间，速度须大于零且不超过 1 米每秒")
-    return 0 if run_hospital(**vars(args)) else 1
+    return 0 if run_go2(**vars(args)) else 1
 
 
 if __name__ == "__main__":
