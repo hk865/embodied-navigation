@@ -10,14 +10,14 @@
 
 | 优先级 | 落地路径 | 现在能证明什么 | 扩大投入的条件 |
 | --- | --- | --- | --- |
-| 1 | CARLA 0.9.16 + 低机位运动传感器架 | 核查骨骼活动、让行、起步、同步 ROS 2 记录 | 交会与坐标回放复核后增加车流、信号与高密度脚本 |
-| 2 | Isaac 6 + 原生 UrbanVerse USD + 行人行为库 | 先查真实 USD、依赖与 RTX 画面 | 逐块实测地面/台阶/玻璃，足端接触、行人碰撞、传感器时序均合格再接原启动器 |
+| 1 | CARLA 0.9.16 + 低机位运动传感器架 | [两集实录和回放](REPORT.md#街角实测)验证双人交替迈步、错身和临停车起步，单集六路各 120 帧 | 完成旋转和非零外参标定，增加车流、信号与高密度脚本 |
+| 2 | Isaac 6 + 原生 UrbanVerse USD + 行人行为库 | 实开伊斯坦布尔街景，修复副本贴图并复拍四视角 RGB-D，尚未载入人物 | 逐块实测地面/台阶/玻璃，足端接触、行人碰撞、传感器时序均合格再接原启动器 |
 | 3 | CARLA 1.0、离线 SimReady 导出或实拍重建 | 官方支持范围与迁移成本预研 | 同一批路线在纹理、行人、深度/反射、显存和帧延迟上实测获益才替换 |
 
 ### 本机与证据位置
 
 - Ubuntu 24.04.4，Core Ultra 7 265KF，20 逻辑核，内存 62 GiB，初查可用 46 GiB。单卡 RTX 5070 Ti，驱动 580.196.07，`nvidia-smi` 初查占用 1,769 / 16,303 MiB，显示 CUDA 13.0 驱动能力。
-- `findmnt -T` 和 `df -h` 核对项目卷为独立 NVMe 分区、ntfs3，804 GiB，开跑前可用 181 GiB。主目录分区余 236 GiB。以下记 `D=$PROJECT_DATA_ROOT/embodied-navigation`，`A=$D/runtime_assets/street`，`R=$D/runs/street-game-simulation`。大包、引擎、原始数据和录像均在数据卷。
+- `findmnt -T` 和 `df -h` 核对项目卷为独立 NVMe 分区、ntfs3，804 GiB，开跑前可用 181 GiB。主目录分区余 236 GiB。以下记 `D=$PROJECT_DATA_ROOT/embodied-navigation`，`A=$D/runtime_assets/street`，`R=$D/runs/street-game-simulation`。街道发行包、引擎、原始数据和录像均在数据卷。完成采集后可用 140 GiB，街道资产目录约 38 GiB，含下载分片和原始归档。
 - `VERSION` 为 `6.0.1-rc.7+release.42383.32955d8d.gl`。本地扩展 `isaacsim.ros2.bridge` 5.1.2、`isaacsim.replicator.agent.core` 1.6.8、`omni.anim.navigation.core` 110.1.4。系统 Python 3.12.3，Jazzy 环境下已导入 `rclpy`、`rosbag2_py`，`ros2 bag list storage` 列出 mcap、sqlite3。
 - 本机以 `ls` 核查扩展目录，实际命中行为库与导航扩展。旧教程中的 `omni.anim.people` 未命中，采用 [6.0.1 人物行为配置](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/action_and_event_data_generation/ext_replicator-agent/ext_isaacsim_replicator_agent_configuration.html)。先在单卡上分开测场景、视觉后端，再看共同峰值。3DGS 训练移到离线。
 
@@ -39,13 +39,13 @@ CARLA 接入分三步。① 运动学代理只检验观测与脚本。② [0.9.1
 
 [传统 ROS 桥](https://carla.readthedocs.io/projects/ros-bridge/en/latest/ros_installation_ros2/) 文档列 Foxy，不能直接推断本机 Jazzy 已兼容。0.9.16 同时提供原生 ROS 2。样板采用 Python 原生回调 + Jazzy 的顺序写包器，避免全世界对象和绝对 TF 混入回放。后续切实时发布必须保留相同白名单，只有一个时钟发布者。
 
-## 实测的第二条路：Isaac 原生街景
+## Isaac 原生街景实测
 
 选自 UCLA-VAIL / Liu 等的 [UrbanVerse 训练集固定修订](https://huggingface.co/datasets/UCLA-VAIL/UrbanVerse-Training-Scenes-Sim-Ready/tree/0a818e0711a49c71f25a6fd58c5822003ebaf785)，`Asia_Turkey_Istanbul_walk_04_Cousin_12`，CC BY 4.0。实取 563,456,000 B，SHA-256 `8f4604126e051a8eda3df85a41a6ec83da6059723dc3761fe8910c671d5bf631`，解包 288 文件。仅供本地研究，发布时附作者、许可、版本与以下派生改动。
 
 1. `$R/urbanverse-20261227T063832Z` 保存归属、下载脚本和 USD 审计。OpenUSD 0.25.11 实开 `World0.usd`，Z 向上，1 米/单位，包围盒约 42.32 × 51.94 × 8.56 米。35 层，906 个图元，19 网格共 762,898 面，0 合成错误。离线解析有 7 个未解项，包括 Kit 内置材质标识、3 个 MDL 与 2 个 PNG。详见 `dependencies.json`、`binding.json`。
 2. 19 个网格声明启用碰撞。另有 21 个共面碰撞平面和 15 个运动学刚体。接入前在会话层去重地面，逐材质用落球、脚掌与台阶扫描复核接触和可通行性。原场景 `/Visuals/RayCaster` 含 187 个调试点，传感器加载前须屏蔽该层，禁止依赖视角碰巧看不到。
-3. `$R/isaac-20261227T064107Z` 用仓库的 `start_simulation_app` 实启无头 RTX，采集 4 组 1280×720 的 RGB 与 `distance_to_image_plane`。原版车道发黑，日志出现 8 条材质体贴图解析警告。检查 `Concrete_Rough.mdl` 发现同时引用了 `./textures` 和 `../textures`。
+3. `$R/isaac-20261227T064107Z` 用仓库的 `start_simulation_app` 实启无头 RTX，采集 4 组 1280×720 的 RGB 与 `distance_to_image_plane`。原版车道发黑，日志出现 8 条贴图解析警告。检查 `Concrete_Rough.mdl` 发现同时引用了 `./textures` 和 `../textures`。
 4. `$R/isaac-textures-20261227T064422Z` 的 `prepare.sh` 在**副本**内令 `SubUSDs/materials/textures` 指向 `../textures`，`render.py` 在会话层停用 `/Visuals`，四视角重拍。上述警告降为 0。前视路面区域 `[580:700,320:800]` 的 RGB 均值从 0 升至 229.55，标准差从 0 升至 8.48。四对深度矩阵逐元素相等。仍有局部过曝和白色立牌，样本只有两栋楼，不能代表完整商业街，更不能据此确认人物、碰撞、LiDAR 反射或四足物理通过。
 
 复核时从仓库根执行，先把 `ISAAC_SIM_ROOT` 指向本地安装，源数据路径见下节。保留已有收据，每次复拍到新目录。
@@ -94,13 +94,13 @@ test -f Collected_export_version/export_version.usd
 | 店招找店 | 只给文字指令，禁地址查询和带标签地图，换视角与光照 | 文本精确率、门牌绑定、目标到达、误店率 |
 | 围挡与玻璃 | 固定起终点，分别改变封路和镜面 | 重规划时延、绕行长度、碰撞、跟踪丢失 |
 | 三圈巡逻 | 区分拿走、遮挡、未观察，跨圈保持地图版本 | 事件召回、检出延迟、存在性、带帧证据问答 |
-| 3DGS 审计 | 保留原生采集图和独立留出路线，禁止用训练视角或合成补帧代测 | 静态/动态遮罩分列 PSNR、SSIM、LPIPS、深度 RMSE、残影；轨迹 Online 与 Final 分列 |
+| 3DGS 审计 | 保留原生采集图和独立留出路线，禁止用训练视角或合成补帧代测 | 静态/动态遮罩分列 PSNR、SSIM、LPIPS、深度 RMSE、残影。轨迹 Online 与 Final 分列 |
 
 完整评测另存估计/真值两条时间轴。碰撞按实体对从分离到接触计一次，跨帧持续接触合并。水平圆足迹近似下，用相对位置、速度和半径和求 `||p + tv||² = r²` 的首个非负根，已相交取 0，静止或远离且未相交记无穷。按每帧最近风险报有限 TTC 直方图、P05、低于 1 秒占比及无穷比例，车辆再用定向包围盒复核。任务成功率分母为全部计划集，另报中断、触发失败、覆盖和空观测。检出延迟为首个匹配报告减物理生效时刻，同时报告从首次可见起算的时延、漏报和提前误报。采集代理无 Go2 碰撞几何，相关指标留空。
 
 ## 接口与真值隔离
 
-**现有树与拟接线分开**。在父提交执行 `git grep -n WorldTransport 20019d7 -- src tests` 仅命中 `tests/unit/test_world_transport_conformance.py:19`。实际为 [world.py 的端口组](../../src/embodied_navigation/agent/contracts/world.py)。场景进程持有世界句柄，仅单向输出传感器。调试面板、剧本、绝对位姿、骨骼、碰撞对象、导航网、种子、信号、语义标签和评分键单独留存。样板不启动 Agent；将来只允许消费端挂载 `bag/`，隔离服务器端口、文件权限和 DDS 域，拒绝全量桥和调试 TF。每次改桥后反序列化审计并注入污染样本做负测。
+**现有树与拟接线分开**。在父提交执行 `git grep -n WorldTransport 20019d7 -- src tests` 仅命中 `tests/unit/test_world_transport_conformance.py:19`。实际为 [world.py 的端口组](../../src/embodied_navigation/agent/contracts/world.py)。场景进程持有世界句柄，仅单向输出传感器。调试面板、剧本、绝对位姿、骨骼、碰撞对象、导航网、种子、信号、语义标签和评分键单独留存。样板不启动 Agent。将来只允许消费端挂载 `bag/`，隔离服务器端口、文件权限和 DDS 域，拒绝全量桥和调试 TF。每次改桥后反序列化审计并注入污染样本做负测。
 
 1. [DynaNavAdapter](../../src/embodied_navigation/agent/adapters/dynanav_adapter.py) 的 `SensorPerceptionPort.read_observation()` 读邮箱，生产者须白名单构造估计位姿 `pose.position_xyz_m/yaw_rad`、感知和动作状态。以 [StateProvenance](../../src/embodied_navigation/common/state_contract.py) 和 `validate_state_provenance(..., purpose=NAVIGATION)` 核来源、时钟、run_id、样本时间和 `SLAM_ESTIMATE`。禁用 `--truth-pose`、真值去畸变与预先移除动态物的真值点云。
 2. `LocomotionActuatorPort.submit_goto(goal_xyz)` 输入估计地图米制坐标，`WaypointActuator` 回执 `goal_xyz_m`，检查 `run_id/ttl_s/action_epoch`。仅准入航点、限幅转向、取消和停止，预案 ID 由执行侧白名单翻译。走 PCT → SCAN → RouteTracker → MoE-CTS。保留 `LoopClearanceGate`，任务结束只提醒。`EpisodeHostPort.close()` 释放，`SpatialMemoryPort` 只读估计图和版本，评分另走 `BenchmarkSpec`。
@@ -123,4 +123,15 @@ test -f Collected_export_version/export_version.usd
 | S2 语义记忆 | `6ed1ed3`，`semantic_mapping/dynamic_tag_bridge.py` 的 `DynamicTrackTagger.tag_step_output`、`sync_quarantine_to_memory` | 估计坐标统一后将 2A 的 `center_odom/velocity_odom` 映射为 `center_xyz/velocity_xyz`，保留生命周期与体素键。动态物隔离，标牌保留原始图块、OCR 与观测 ID，禁止注入答案 |
 | S3 常识工具与评测 | `1ec170e`，`agent/tools/embodied_tools/commonsense.py` 的 `handle_inspect_signage`、`handle_query_memory_schema` | 慢脑按证据读牌、查记忆、更新子目标。仅评分端关联事件与任务真值。找店基准禁外部问路工具，单列人工辅助条件 |
 
-命名依据为 `907b2cc:docs/design/fast-embodied-agent-harness.md` 第 256–258 行的 Stream 1–3。该文件 `git grep -E 'S0|S1|S2|S3'` 无匹配，故显式约定 S0 为共享入口，S1–S3 按三路职责记。运行优先级仍按本地反射、快选、慢脑仲裁，勿与 `20019d7:docs/plan/BRANCH_EXPERIMENTS.md:92` 的历史视觉消融混用。影子跟踪结果的 `tracks` 与普通分割的 `track_snapshots` 须显式适配。预案式 `submit_maneuver` 与 DynaNav 的关键字接口须先翻译，不能直接透传。
+表中大脑职责依据 `907b2cc:docs/design/fast-embodied-agent-harness.md` 第 256–258 行的 Stream 1–3。该文件 `git grep -E 'S0|S1|S2|S3'` 无匹配，故显式约定 S0 为共享入口，S1–S3 按三路职责记。运行优先级仍按本地反射、快选、慢脑仲裁。影子跟踪结果的 `tracks` 与普通分割的 `track_snapshots` 须显式适配。预案式 `submit_maneuver` 与 DynaNav 的关键字接口须先翻译，不能直接透传。
+
+### 同名的视觉消融如何复用
+
+父提交 [E-MEM-2](../../docs/plan/BRANCH_EXPERIMENTS.md) 第 92 行另有明确的 S0–S3 累积实验。独立记录实验臂与大脑职责，避免把能力增益归给错误的模块。按该定义对接时，冻结同一组路线、估计位姿来源、检索与计算预算。
+
+| 实验臂 | 街道输入与现有调用位置 |
+| --- | --- |
+| S0 | 前向 RGB-D → SAM3 → 单视角入库，参照 `agent/adapters/habitat_daemon_ingest.py:519` 的 `ingest_sensor_frame`。替换世界位姿读取为 SLAM 估计。样板只有这组相机，尚未跑 SAM3 |
+| S1 | 再装左、右、后同步 RGB-D，各自有内外参，按 `agent/tools/observation_views.py` 的 `ingest_views=surround4` 逐视角入库。禁止用调试俯视图补齐 |
+| S2 | 在 `world.occ_grid.extract_frontiers` 的可通行候选上按目标文本与已观测图块的 SigLIP 相似度重排。街道侧需新增打分接线，不读取地图标签 |
+| S3 | 再接 B3 遮挡和 B4 检索，参考 `occlusion_eval.check_occlusion_mesh_first_hit` 和 `TreeGraphRetriever.retrieve(query_text, as_of_ns=..., pose_revision=...)`，仅使用截至当时已估计的网格与记忆 |
