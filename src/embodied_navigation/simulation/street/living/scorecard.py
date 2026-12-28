@@ -18,6 +18,7 @@ from ..launch import check_volume, git
 from ..rtx_audit import DEPTH, audit_native_bag, source_rows
 from .anatomy import verify_motion
 from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, startle_attribution
+from .progress import execution_record
 from .qa import EMERGENCIES, alarms, category, grade, prompts, revisit, sheet
 from .visibility import MIN_PIXELS, freeze_probe, read_geometry, review_depth, review_lidar
 
@@ -570,7 +571,7 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
     rows = ledger.events(commands)
     checks = _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows, commands, phase,
                         submitted["reports"][0] if reports is not None else None)
-    checks.update(episode=plan["episode"], anatomy=anatomy,
+    checks.update(episode=plan["episode"], anatomy=anatomy, execution=execution_record(run, meta),
                   unconfirmed=ledger.unconfirmed, interruptions=ledger.interruptions,
                   interrupted_segments=len(ledger.interruptions),
                   interrupted_commands=len({(r["index"], r["command_s"]) for r in ledger.interruptions}))
