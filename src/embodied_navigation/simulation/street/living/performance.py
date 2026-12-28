@@ -18,6 +18,7 @@ from ..launch import check_volume, git
 from ..native_curation import camera_views, image_index
 from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, RGB, SCAN, compare_stamps, source_rows
 from .anatomy import quantiles
+from .mount_audit import verify_mount
 
 
 PERIOD_NS = {IMU: 5_000_000, CLOCK: 5_000_000, RGB: 100_000_000, DEPTH: 100_000_000,
@@ -261,6 +262,9 @@ def _collect(run, meta):
     paths += [private / k for k in ("gpu.csv", "gpu_process.csv", "renderer.json", "gpu_sampling.json")
               if (private / k).exists()]
     plan = load_json(private / "plan.json")
+    motion, lidar = private / "motion_samples.npz", capture / "rtx_lidar_frames.jsonl"
+    if motion.exists():
+        paths.extend((motion, lidar))
     for name in plan["inputs"]:
         if Path(name).name != name:
             raise ValueError("冻结配置须为本场文件名")
@@ -279,7 +283,12 @@ def _collect(run, meta):
             raise ValueError("封存的演员或骨架帧数量与运行收据不符")
     audit = load_json(run / "audit.json")
     stamps = [round(row["published_time"]*1e9) for row in source_rows(capture / "camera_frames.jsonl")]
-    sensors = sensor_rates(audit, native, timing, ticks, stamps, camera_views(capture))
+    views = camera_views(capture)
+    sensors = sensor_rates(audit, native, timing, ticks, stamps, views)
+    if motion in paths:
+        sensors["mount"] = verify_mount(motion, ticks, native, views, lidar, audit["stamps"][SCAN])
+    elif "camera_exposure" in native:
+        raise ValueError("缺少锁存式曝光对应的物理基座档案")
     gpu = _gpu(private, episode)
     profile = dict(stage=plan["stage"], layout=plan["layout"], episode=plan["episode"], seed=plan["seed"],
                    scene=meta["scene_sha256"], source=plan["source_sha256"], bank=plan["bank"], inputs=plan["inputs"],
@@ -347,6 +356,16 @@ def _report(row, table):
     if s["tail_published"] is not None:
         tail = s["tail_published"]
         lines.append(f"末段排空补发 RGB {tail['rgb']} 帧、完整扫描 {tail['rtx_complete_scan']} 帧，已计入上表。")
+    if "mount" in s:
+        lines += ["", "## 安装复核", "",
+                  "整拍曝光用原始视图矩阵，扫描用首末坐标帧自报时刻。各自对照同场同戳物理基座，不校正延迟。"
+                  "结果只约束渲染元数据和坐标帧，不能证明逐像素、逐束的采样时刻或场景姿态。",
+                  "", "| 设备 | 样本数 | 平移均方根 mm | 最大平移 mm | 转角均方根 ° | 最大转角 ° |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for name, item in s["mount"].items():
+            pos, ang = item["position_m"], item["angle_deg"]
+            lines.append(f"| {name} | {pos['n']} | {pos['rmse']*1000:.6f} | {pos['maximum']*1000:.6f} "
+                         f"| {ang['rmse']:.6f} | {ang['maximum']:.6f} |")
     lines += ["", "## 人物循环成本", "",
               f"人物墙钟 {_v(w['episode_wall_s'])} 秒，实时因子 {_v(w['episode_rtf'], 4)}。"
               f"决策 {w['decision_steps']} 次，每墙钟秒 {_v(w['decision_per_wall_s'])} 次，"
@@ -395,7 +414,8 @@ def audit_performance(runs):
     sources = [(run, _sealed(run)) for run in paths]
     records = [_collect(run, meta) for run, meta in sources]
     table = comparison([item[0] for item in records])
-    scripts = (repo / "scripts/audit_living_performance.py", Path(__file__).resolve())
+    scripts = (repo / "scripts/audit_living_performance.py", Path(__file__).resolve(),
+               Path(__file__).resolve().with_name("mount_audit.py"))
     code = {str(p.relative_to(repo)): sha256_file(p) for p in scripts}
     group = {row["run"]: hashes for row, hashes, _ in records}
     common = dict(branch=git("branch", "--show-current"), commit=git("rev-parse", "HEAD"),
