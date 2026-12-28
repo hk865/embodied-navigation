@@ -339,19 +339,23 @@ def callback_span(summary, tail, executed_steps, required):
 
 
 def _pair_totals(pairs):
-    headers, points = Counter(), Counter()
+    headers, points, spans = Counter(), Counter(), {}
     for row in pairs:
         key = tuple(sorted(zip(row["colliders"], row["actors"])))
         headers[key] += row["header_count"]
         points[key] += row["contact_point_count"]
-    return headers, points
+        spans[key] = (row["first_physics_s"], row["last_physics_s"])
+    return headers, points, spans
 
 
-def _counted_rows(rows, headers, points):
+def _counted_rows(rows, headers, points, spans):
     for row in rows:
         key = tuple(sorted(zip(row["paths"], row["actors"])))
         headers[key] += 1
         points[key] += row["contacts"]
+        stamp = row["sim_time_s"]
+        first, last = spans.get(key, (stamp, stamp))
+        spans[key] = min(first, stamp), max(last, stamp)
         yield row
 
 
@@ -359,14 +363,26 @@ def _prefix_matches(summary, prefix, start, observed):
     """按碰撞体和刚体配对守恒，既不凭首末跨窗猜测次数，也不允许相同总数下的错配。"""
     counts = summary.get("callback_counts")
     if (not counts or counts[0] != prefix["callback_count"] or prefix["pair_evictions"]
-            or abs(prefix["end_s"]+.005-start) > 1e-8
-            or any(row["last_physics_s"] > prefix["end_s"]+1e-8 for row in prefix["pairs"])):
+            or not abs(prefix["end_s"]+.005-start) <= 1e-8
+            or any(not row["first_physics_s"] <= row["last_physics_s"] <= prefix["end_s"]+1e-8
+                   for row in prefix["pairs"])):
         return False
-    before = _pair_totals(prefix["pairs"])
-    total = _pair_totals(summary["pairs"])
-    for name, full, prior, current in zip(("robot_contact_headers", "robot_contact_points"), total, before, observed):
+    before_n, before_pts, old = _pair_totals(prefix["pairs"])
+    total_n, total_pts, all_steps = _pair_totals(summary["pairs"])
+    seen_n, seen_pts, recorded = observed
+    for name, full, prior, current in (("robot_contact_headers", total_n, before_n, seen_n),
+                                       ("robot_contact_points", total_pts, before_pts, seen_pts)):
         if (sum(full.values()) != summary[name] or sum(prior.values()) != prefix[name]
                 or full != prior + current):
+            return False
+    # 两路记录来自同一个 PhysX 回调。只对总数会把采样期触碰误抵成启动期接触。
+    if (len(old) != len(prefix["pairs"]) or len(all_steps) != len(summary["pairs"])
+            or all_steps.keys() != old.keys() | recorded.keys()):
+        return False
+    for key, (first, last) in all_steps.items():
+        expected_first = old[key][0] if key in old else recorded[key][0]
+        expected_last = recorded[key][1] if key in recorded else old[key][1]
+        if not (first <= last and abs(first-expected_first) <= 1e-8 and abs(last-expected_last) <= 1e-8):
             return False
     return True
 
@@ -374,7 +390,7 @@ def _prefix_matches(summary, prefix, start, observed):
 def reconcile_contacts(rows, summary, start, end, *, callback_rows=(), executed_steps=None, require_span=False):
     """把原生全时段接触与本次逐步账本按同一物理窗复核，不把启动期落地算成采样丢失。"""
     prefix = summary.get("recording_prefix")
-    observed = Counter(), Counter()
+    observed = Counter(), Counter(), {}
     report = contacts(rows if prefix is None else _counted_rows(rows, *observed), start, end)
     before = [r for r in summary["pairs"] if r["last_physics_s"] < start - 1e-8]
     after = [r for r in summary["pairs"] if r["first_physics_s"] > end + 1e-8]
