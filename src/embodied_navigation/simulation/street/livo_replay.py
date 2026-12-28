@@ -111,7 +111,12 @@ def _freeze_input(source, config):
     return {k: old[k] for k in ("core_sha256", "runner_sha256", "parameter_sha256", "camera_config_sha256")}
 
 
-def replay(source: Path, domain: int, prefix: Path):
+def replay_budget(camera_frames, *, indexed_views=False):
+    """实录 1581 对的四路估计与索引单帧未压缩峰值 1290658 字节。索引模式按 2 MiB 估并另留 2 GiB。"""
+    return 2 * 1024**3 + camera_frames * (2 if indexed_views else 4) * 1024**2
+
+
+def replay(source: Path, domain: int, prefix: Path, *, indexed_views=False):
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
     runs = root / "runs/street-game-simulation"
@@ -132,7 +137,7 @@ def replay(source: Path, domain: int, prefix: Path):
     files = {p.name: dict(bytes=p.stat().st_size, sha256=sha256_file(p)) for p in (source / "sensors").glob("*.mcap")}
     if not files or files != audit["files"]:
         raise ValueError("原始录包已改变")
-    check_volume(root, 2 * 1024**3 + audit["stamps"][RGB]["received"] * 4 * 1024**2)
+    check_volume(root, replay_budget(audit["stamps"][RGB]["received"], indexed_views=indexed_views))
     folder = runs / datetime.now(timezone.utc).strftime("replay-%Y%m%dT%H%M%S.%fZ")
     folder.mkdir()
     print(folder, flush=True)
@@ -148,7 +153,7 @@ def replay(source: Path, domain: int, prefix: Path):
     try:
         meta["original"] = _freeze_input(source, folder / "config")
         _play(source, folder, domain, prefix.resolve(), meta)
-        meta["comparison"] = review(source, folder, audit)
+        meta["comparison"] = review(source, folder, audit, indexed_views=indexed_views)
         evidence = input_evidence(source / "native", folder)
         meta.update(status="replayed", fast_livo_complete_scan=True, input_evidence=evidence,
                     same_input_comparable=evidence["same_input_comparable"])
