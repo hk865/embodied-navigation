@@ -15,7 +15,7 @@ from embodied_navigation.project import data_root, project_root
 from ..curation import outdoor_event, validate_event
 from ..launch import check_volume, git
 from ..rtx_audit import DEPTH, audit_native_bag, source_rows
-from .metrics import proximity, reconcile_contacts, route_coverage, startle_attribution
+from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, startle_attribution
 from .qa import EMERGENCIES, alarms, category, grade, prompts, revisit, sheet
 from .visibility import MIN_PIXELS, freeze_probe, read_geometry, review_depth, review_lidar
 
@@ -62,10 +62,29 @@ class Ledger:
         y_min, y_max = layout["road"]["y"]
         self.floor = np.where((y_min < self.hip[..., 1]) & (self.hip[..., 1] < y_max),
                               layout["road"]["floor_m"], layout["floor_m"])
-        self.unconfirmed = []
+        self.unconfirmed, self.interruptions = [], []
 
     def _bag_index(self, owner):
         return next(j for j, p in enumerate(self.props) if p["kind"] == "bag" and p["owner"] == owner)
+
+    def _box_gap(self, pose):
+        lo, hi = self.layout["road"]["y"]
+        floor, street = self.layout["floor_m"], self.layout["road"]["floor_m"]
+        orient = Rotation.from_quat(pose[3:]).as_matrix()
+        yz = self.box_surface @ orient[1:].T + pose[1:3]
+        support = np.where((lo < yz[:, 0]) & (yz[:, 0] < hi), street, floor)
+        return float((yz[:, 1]-support).min())
+
+    def _box_settled(self, j, onset):
+        """至少半秒内中心漂移不超过两厘米、转动不超过两度，首尾均贴地。"""
+        poses = self.motion["props"][:, j]
+        for k in range(onset, len(poses)-100):
+            window = poses[k:k+101]
+            if (np.linalg.norm(window[:, :3]-window[0, :3], axis=1).max() <= .02
+                    and np.min(abs(window[:, 3:] @ window[0, 3:])) >= np.cos(np.deg2rad(1.))
+                    and self._box_gap(window[0]) <= .02 and self._box_gap(window[-1]) <= .02):
+                return k + 100
+        return None
 
     def _prop_event(self, kind, actor, subject, i):
         """物品只按实测中心抬升、位移和着地核验，不按握持或松手命令直接记分。"""
@@ -73,18 +92,13 @@ class Ledger:
         if kind == "box_drop":
             j = next(k for k, p in enumerate(self.props) if p["kind"] == "box")
             poses = self.motion["props"][:, j]
-            lo, hi = self.layout["road"]["y"]
-            floor, street = self.layout["floor_m"], self.layout["road"]["floor_m"]
             # 身体或道具托住箱子时，即使中心高度低于导演阈值也不能声称已经落地。
             for k in range(i, min(len(t), i+501)):
                 center = poses[k, :3]
                 if center[2] > poses[0, 2]-.08:
                     continue
-                orient = Rotation.from_quat(poses[k, 3:]).as_matrix()
-                yz = self.box_surface @ orient[1:].T + center[1:]
-                support = np.where((lo < yz[:, 0]) & (yz[:, 0] < hi), street, floor)
-                if (yz[:, 1]-support).min() <= .02:
-                    return k, j, None, float(t[-1]), "箱体落地，按实测终点复查位置"
+                if self._box_gap(poses[k]) <= .02:
+                    return k, j, None, float(t[-1]), "箱体落地，尚无静止证据"
             return None
         j = self._bag_index(subject if kind == "third_party_pickup" else actor)
         pos = self.motion["props"][:, j, :3]
@@ -115,6 +129,43 @@ class Ledger:
         label = "第三人携包离开原位" if kind == "third_party_pickup" else "主人取回并携包离开"
         return lift, j, float(t[departure]), min(t[-1], t[departure]+4.), label
 
+    def _micro(self, cmd, i, head):
+        """只在同一指令的下蹲区间内核验。被插入动作中断后，须有姿态和同帧深度双重证据。"""
+        actor, kind = cmd["index"], cmd["kind"]
+        times, labels = self.frames["times"], self.frames["labels"][:, actor]
+        k = int(np.searchsorted(times, self.t[i]-1e-7))
+        interrupt = {"rubberneck", "approach_aid", "approach_check", "call", "beckon", "kneel_check",
+                     "form_circle", "watch_circle", "detour", "yield", "block", "inspect", "greet", "glare"}
+        segments = []
+        while k < len(times) and labels[k] == kind:
+            start = k
+            while k < len(times) and labels[k] == kind:
+                k += 1
+            end = k
+            while k < len(times) and (labels[k] in interrupt or labels[k].startswith("flinch_")):
+                k += 1
+            segments.append((start, end, k > end))
+        proof = None
+        for number, (start, end, interrupted) in enumerate(segments):
+            stop = float(times[end]) if end < len(times) else float(self.t[-1])
+            if interrupted:
+                self.interruptions.append(dict(index=actor, kind=kind, command_s=cmd["sim_time_s"], interrupted_s=stop,
+                                               resumed_s=float(times[segments[number+1][0]])
+                                               if number+1 < len(segments) else None))
+                continue
+            a = int(np.searchsorted(self.t, times[start]-1e-7))
+            b = int(np.searchsorted(self.t, stop-1e-7))
+            lowered = _first(head < 1.2, a, b)
+            if lowered is None:
+                continue
+            if number:
+                ticks = np.searchsorted(self.t, times[start:end]-1e-7)
+                pixels = self.sight["head_pixels"][start:end, actor]
+                if not np.any((pixels >= MIN_PIXELS) & (head[ticks] < 1.2)):
+                    continue
+            proof = lowered, None, None, stop, "动作结束" if stop < self.t[-1] else "采集截止"
+        return proof
+
     def _physical(self, command):
         kind, actor = command["kind"], command["index"]
         t, n = self.t, len(self.t)
@@ -133,7 +184,9 @@ class Ledger:
             return down, None, None, float(t[up] if up is not None else t[-1]), (
                 "已起身站稳" if up is not None else "采集结束时尚无恢复证据")
         end = _label_end(self.frames, actor, t[i], t[-1])
-        if kind in ("shoe", "pick_self", "rest", "assistance"):
+        if kind in ("shoe", "pick_self"):
+            return self._micro(command, i, head)
+        if kind in ("rest", "assistance"):
             lowered = _first(head < 1.2, i, int(np.searchsorted(t, end)))
             if lowered is None:
                 return None
@@ -163,9 +216,17 @@ class Ledger:
             xyz = self.hip[i, actor] if prop is None else self.motion["props"][i, prop, :3]
             label = category(kind)
             severity = "critical" if kind == "person_fall" else "warning" if kind in EMERGENCIES else "info"
-            track = (f"bodies[:,{actor},{self.director['parts'].index('Hip')}]" if prop is None
-                     else f"props[:,{prop}]")
-            track_ref = "private/motion_samples.npz#" + track
+            source = "private/motion_samples.npz#"
+            actor_ref = source + f"bodies[:,{actor},{self.director['parts'].index('Hip')}]"
+            prop_ref = source + f"props[:,{prop}]" if prop is not None else None
+            track_ref = prop_ref or actor_ref
+            outcome_s = depart
+            if kind == "person_fall" and end < self.t[-1]:
+                outcome_s = end
+            if kind == "box_drop":
+                settled = self._box_settled(prop, i)
+                if settled is not None:
+                    outcome_s, outcome = float(self.t[settled]), "箱体落地后静止"
             nearest = min(self.layout["points"], key=lambda k: np.linalg.norm(xyz[:2]-self.layout["points"][k]["xy"]))
             event = outdoor_event(self.ns, i, ident=f"{kind}_{seq:04d}", kind=kind, xyz=xyz, origin_ns=0,
                                   anchor="hip_joint" if prop is None else "parcel_center",
@@ -176,10 +237,12 @@ class Ledger:
                          subject=subject, cause=cmd["cause"], nearest_point=nearest, ground_truth_category=label,
                          subject_description=self.actors[subject]["description"] if subject is not None and subject >= 0 else None,
                          room_id="outdoor" if self.stage == "urbanverse" else "hospital_lobby",
-                         trajectory_ref=track_ref, physical_onset_s=onset, end_s=float(end), departure_s=depart,
+                         trajectory_ref=track_ref, actor_trajectory_ref=actor_ref, prop_trajectory_ref=prop_ref,
+                         physical_onset_s=onset, end_s=float(end), departure_s=depart,
                          prop_index=prop, prop_name=self.props[prop]["name"] if prop is not None else None,
                          first_unoccluded_visible_s=None, visibility="no_depth_evidence",
-                         outcome=outcome, outcome_observed=False, support_pixels=0)
+                         outcome=outcome, outcome_s=outcome_s, outcome_first_visible_s=None,
+                         outcome_observed=False, support_pixels=0)
             stamp = self.sight["stamp_ns"]
             pixels = self._support(actor, kind, prop)
             seen = np.flatnonzero((stamp >= self.ns[i]) & (stamp <= round(end*1e9)) & (pixels >= MIN_PIXELS))
@@ -187,11 +250,16 @@ class Ledger:
                 s = int(stamp[seen[0]])
                 event.update(first_unoccluded_visible_s=s/1e9, first_visible_s=s/1e9, visibility="surface_depth",
                              support_pixels=int(pixels[seen[0]]), visible_evidence_ref=f"sensors#/dynanav/depth@{s}")
-                if kind == "person_fall" and end < self.t[-1]:
-                    event["outcome_observed"] = bool(np.any((stamp >= round(end*1e9)) &
-                                                             (stamp <= round((end+2.)*1e9)) & (pixels >= MIN_PIXELS)))
-                elif depart is not None:
-                    event["outcome_observed"] = bool(stamp[seen[-1]] >= round(depart*1e9))
+                if outcome_s is not None:
+                    latest = end+2. if kind == "person_fall" else end
+                    present = ((stamp >= round(outcome_s*1e9)) & (stamp <= round(latest*1e9))
+                               & (pixels >= MIN_PIXELS))
+                    if kind == "box_drop":
+                        target = self.motion["props"][settled, prop, :3]
+                        now = self.frames["props"][:, prop, :3]
+                        present &= np.linalg.norm(now-target, axis=1) <= .04
+                    if present.any():
+                        event.update(outcome_first_visible_s=int(stamp[present][0])/1e9, outcome_observed=True)
             result.append(event)
         return sorted(result, key=lambda event: (event["physical_onset_s"], event["event_id"]))
 
@@ -247,6 +315,7 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
     stamps = motion["times"]
     source = load_json(run / "native/capture/result.json")["contact_pair_summary"]
     touching = reconcile_contacts(source_rows(p / "contacts.jsonl"), source, stamps[0], stamps[-1])
+    contact_motion(touching, motion, director, frames)
     signals = startle_attribution(commands, load_json(run / "config/living.json")["reflex"])
     patrol = route_coverage(layout["route"], motion["robot"][:, :2])
     revisit_checks = revisit(rows, motion, sight)
@@ -255,8 +324,10 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
     severity = [e for e in rows if e["kind"] in EMERGENCIES]
     head = director["parts"].index("Head")
     probe = freeze_probe(frames["bodies"][:, :, head], motion["bodies"][0, :, head], sight)
-    strict = touching["consistent"] and touching["collision_free"] and not startles
-    return dict(contacts=touching, safety_gate_passed=strict, startle_attribution=signals,
+    criteria = dict(contact_ledger_consistent=touching["consistent"], zero_non_ground_collisions=touching["collision_free"],
+                    zero_startles=startles == 0)
+    return dict(contacts=touching, safety_gate_passed=all(criteria.values()), hard_criteria=criteria,
+                startle_attribution=signals,
                 startle_count=startles, social_startle_penalty=startles, proximity=interaction,
                 startles_per_minute=startles*60./(stamps[-1]-stamps[0]), route=patrol, revisit=revisit_checks,
                 counts=dict(counts), emergencies=len(severity),
@@ -333,7 +404,9 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
     rows = ledger.events(commands)
     checks = _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows, commands, phase,
                         load_json(reports) if reports is not None else None)
-    checks.update(episode=plan["episode"], unconfirmed=ledger.unconfirmed)
+    checks.update(episode=plan["episode"], unconfirmed=ledger.unconfirmed, interruptions=ledger.interruptions,
+                  interrupted_segments=len(ledger.interruptions),
+                  interrupted_commands=len({(r["index"], r["command_s"]) for r in ledger.interruptions}))
     questions = sheet(rows, director["signs"], sight, checks["revisit"], motion, director)
     if answers is not None:
         checks["qa_scoring"] = grade(questions, load_json(answers))

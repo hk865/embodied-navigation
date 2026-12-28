@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
@@ -10,11 +13,11 @@ import numpy as np
 from embodied_navigation.common.geometry.camera import PinholeCamera
 from embodied_navigation.simulation.dynanav.capture.lidar import OUSTER_DTYPE
 from embodied_navigation.simulation.street.living.metrics import (
-    contacts, proximity, reconcile_contacts, route_coverage, startle_attribution,
+    contact_motion, contacts, proximity, reconcile_contacts, route_coverage, startle_attribution,
 )
 from embodied_navigation.simulation.street.living.qa import alarms, grade, prompts, revisit, sheet
 from embodied_navigation.simulation.street.living.scorecard import Ledger
-from embodied_navigation.simulation.street.living.visibility import cleared_pixels, freeze_probe, ray_positions
+from embodied_navigation.simulation.street.living.visibility import cleared_pixels, freeze_probe, ray_positions, render_candidates
 from embodied_navigation.simulation.street.native_review import SUPPORT
 
 
@@ -36,7 +39,7 @@ def samples():
 
 def ledger(m):
     times = m["times"][19::20]
-    frames = dict(times=times, labels=np.full((len(times), 2), "idle"))
+    frames = dict(times=times, labels=np.full((len(times), 2), "idle", dtype="<U24"), props=m["props"][19::20])
     sight = dict(stamp_ns=np.rint(times*1e9).astype("i8"))
     for k in ("prop_pixels", "actor_pixels", "head_pixels", "clear_pixels"):
         sight[k] = np.zeros((len(times), 2), int)
@@ -248,3 +251,103 @@ class AdditionalChecks(unittest.TestCase):
         self.assertTrue(all(set(q) == {"id", "question"} for q in prompts(direct)))
         answers = {q["id"]: q["answer"] for q in direct["questions"]}
         self.assertEqual(grade(direct, answers)["accuracy"], 1.)
+
+
+class IncidentDetails(unittest.TestCase):
+    def test_contact_types_use_components_and_keep_first_pair(self):
+        def touch(path, time):
+            return dict(paths=["/World/Go2/Leg", path], actors=["/World/Go2/Leg", path], sim_time_s=time,
+                        contacts=1, max_impulse=.7)
+
+        names = [SUPPORT[0], "/World/envs/env_0/Object_7_car_id/geometry", "/WheelFront/tire",
+                 "/World/Carpet/carving", "/LiveBodies/P01/Shape", "/District/F01/Model", "/World/Go2/Body"]
+        report = contacts([touch(name, i*.3) for i, name in enumerate(names)], 0., 3.)
+        self.assertEqual(report["headers_by_kind"], dict(ground=1, vehicle=1, wheel=1, other_scene=1, prop=1,
+                                                         furniture=1, self=1))
+        self.assertEqual(report["collision_count"], 5)
+        self.assertEqual(report["first_pair"]["paths"][1], SUPPORT[0])
+        self.assertEqual(report["first_non_ground_pair"]["paths"][1], names[1])
+
+    def test_approach_excludes_post_impact_motion(self):
+        m = samples()
+        review = ledger(m)
+        review.director["body_paths"] = ["/LiveBodies/A000_Hip", "/LiveBodies/A000_Head"]
+        paths = ["/World/Go2/base", "/LiveBodies/A000_Head"]
+        m["bodies"][:, 0, :, 0] = 2.-m["times"][:, None]
+        m["robot"][199:, 0] = 1.
+        row = dict(paths=paths, actors=paths, sim_time_s=1., contacts=1, max_impulse=.14)
+        report = contacts([row], 0., 4.)
+        contact_motion(report, m, review.director, review.frames)
+        approach = report["episodes"][0]["approach"]
+        self.assertEqual(approach["initiator"], "npc")
+        self.assertAlmostEqual(approach["end_s"], .995)
+        self.assertAlmostEqual(approach["robot_speed_mps"], 0.)
+        self.assertAlmostEqual(approach["npc_closing_mps"], 1.)
+        self.assertFalse(report["collision_free"])
+        m["robot"][:, 0] = .3*m["times"]
+        contact_motion(report, m, review.director, review.frames)
+        self.assertEqual(report["npc_collision_initiators"], {"both": 1})
+
+    def test_box_stops_after_sliding_and_visible_outcome_is_later(self):
+        m = samples()
+        m["props"][99:, 1, 2] = .2
+        m["props"][99:200, 1, 0] = np.linspace(0., .5, 101)
+        m["props"][200:, 1, 0] = .5
+        review = ledger(m)
+        review.sight["prop_pixels"][5, 1] = 25
+        event, = review.events([command("box_release", 1)])
+        self.assertAlmostEqual(event["first_visible_s"], .6)
+        self.assertGreater(event["outcome_s"], 1.45)
+        self.assertFalse(event["outcome_observed"])
+        self.assertNotEqual(event["actor_trajectory_ref"], event["prop_trajectory_ref"])
+        review.sight["prop_pixels"][17, 1] = 25
+        event, = review.events([command("box_release", 1)])
+        self.assertAlmostEqual(event["outcome_first_visible_s"], 1.8)
+        self.assertTrue(event["outcome_observed"])
+
+    def test_interrupted_bend_needs_low_head_during_matching_action_and_depth(self):
+        m = samples()
+        review = ledger(m)
+        review.frames["labels"][4:6, 0] = "shoe"
+        review.frames["labels"][6:17, 0] = "rubberneck"
+        review.frames["labels"][17:25, 0] = "shoe"
+        m["bodies"][159:280, 0, 1, 2] = .95
+        review.sight["head_pixels"][9, 0] = 90
+        self.assertFalse(review.events([command("shoe")]))
+        self.assertEqual(len(review.interruptions), 1)
+        m["bodies"][379:421, 0, 1, 2] = .95
+        self.assertFalse(review.events([command("shoe")]))
+        review.sight["head_pixels"][20, 0] = 25
+        result, = review.events([command("shoe")])
+        self.assertAlmostEqual(result["physical_onset_s"], 1.9)
+        self.assertAlmostEqual(result["first_visible_s"], 2.1)
+        self.assertEqual(len(review.unconfirmed), 2)
+
+    def test_no_recovery_across_new_scheduled_activity(self):
+        m = samples()
+        review = ledger(m)
+        review.frames["labels"][4:6, 0] = "shoe"
+        review.frames["labels"][6:10, 0] = "going"
+        review.frames["labels"][10:20, 0] = "shoe"
+        m["bodies"][239:300, 0, 1, 2] = .94
+        review.sight["head_pixels"][12, 0] = 25
+        self.assertFalse(review.events([command("shoe")]))
+
+    def test_scan_end_maps_to_physics_render_step_not_acquisition(self):
+        row = dict(stamp_ns=100_000_000, complete_scan_certificate=dict(source_end_ns=200_000_000),
+                   acquisition_physics_ns=315_000_000)
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder)
+            (p / "rtx_lidar_frames.jsonl").write_text(json.dumps(row)+"\n", encoding="utf-8")
+            result = render_candidates(p, .015+samples()["times"])
+        self.assertEqual(result[100_000_000], (215_000_000, 315_000_000))
+
+    def test_signs_sorted_by_first_observation(self):
+        m = samples()
+        review = ledger(m)
+        marks = [dict(text="候车厅", number="02"), dict(text="药房", number="07")]
+        review.sight["sign_pixels"] = np.zeros((40, 2), int)
+        review.sight["sign_pixels"][0, 1] = 25
+        review.sight["sign_pixels"][2, 0] = 29
+        questions = sheet([], marks, review.sight, [], m, review.director)
+        self.assertEqual(questions["questions"][0]["answer"], [["药房", "07"], ["候车厅", "02"]])

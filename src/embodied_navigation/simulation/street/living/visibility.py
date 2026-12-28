@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from embodied_navigation.common.runtime_io import load_json, sha256_file
 from embodied_navigation.simulation.dynanav.capture.lidar import OUSTER_DTYPE
 from ..native_curation import camera_views, image_index, native_depth_pairs
-from ..rtx_audit import LIDAR, message_stamp_ns
+from ..rtx_audit import LIDAR, message_stamp_ns, source_rows
 from ..storefront_review import observed_surface
 
 
@@ -198,6 +198,37 @@ def ray_positions(stamp, cloud, t0, robot, rotations, mount):
     return tick, xyz
 
 
+def render_candidates(capture, samples):
+    """按原生完整扫描证书找到本次采集的渲染物理步。每二十步渲染，不取主机读取时间。"""
+    # 原生 capture/physics.py 按 (i+1)%20 渲染，回调可能合并两次曝光，不能用回调时刻替代。
+    clocks = np.rint(samples[19::20]*1e9).astype("i8")
+    candidates = {}
+    for row in source_rows(capture / "rtx_lidar_frames.jsonl"):
+        end = row["complete_scan_certificate"]["source_end_ns"]
+        i = int(np.searchsorted(clocks, end))
+        if i < len(clocks):
+            candidates[row["stamp_ns"]] = (int(clocks[i]), row["acquisition_physics_ns"])
+    return candidates
+
+
+def _bin_summary(by_time, rays):
+    rows = []
+    for i, (counts, n) in enumerate(zip(by_time, rays)):
+        peak = int(counts.max())
+        rows.append(dict(start_ms=i*10, end_ms=(i+1)*10, roi_rays=int(n), peak=peak,
+                         zero_offset=int(counts[len(OFFSETS)//2]),
+                         peak_offsets_ms=(OFFSETS[counts == peak]*5).tolist() if peak else []))
+    return rows
+
+
+def _scan_support(xyz, poses, indices, tree):
+    rotations = Rotation.from_quat(poses[:, 3:]).as_matrix()
+    for off in OFFSETS:
+        current = indices + off
+        local = np.einsum("ni,nij->nj", xyz-poses[current, :3], rotations[current])
+        yield tree.query(local, distance_upper_bound=.02)[0] < .02
+
+
 def review_lidar(run, motion, director, surfaces):
     """仅对照运动头部。每个窗口固定一个人、一组回波和一个空间范围，避免同一束多计。"""
     info = load_json(run / "native/capture/result.json")["sensor_installation"]
@@ -210,6 +241,11 @@ def review_lidar(run, motion, director, surfaces):
     heads = motion["bodies"][:, :, director["parts"].index("Head")]
     counts = np.zeros_like(OFFSETS)
     windows, subjects, rays = 0, set(), 0
+    renders = render_candidates(run / "native/capture", motion["times"])
+    by_time = np.zeros((10, len(OFFSETS)), np.int64)
+    bins = np.zeros(10, np.int64)
+    render_counts, render_baseline = np.zeros_like(counts), np.zeros_like(counts)
+    render_lags, callback_lags, render_subjects = [], [], set()
     stride = max(1, (len(motion["times"])+3199)//3200)
     for seq, (stamp, cloud) in enumerate(clouds(run / "sensors")):
         if seq % stride:
@@ -225,13 +261,33 @@ def review_lidar(run, motion, director, surfaces):
         poses = heads[lo:hi+1, j]
         valid = np.all((xyz >= poses[:, :3].min(0)-.28) & (xyz <= poses[:, :3].max(0)+.28), axis=1)
         xyz, tick = xyz[valid], tick[valid] - lo
-        rot = Rotation.from_quat(poses[:, 3:]).as_matrix()
-        for k, off in enumerate(OFFSETS):
-            index = tick + off
-            local = np.einsum("ni,nij->nj", xyz-poses[index, :3], rot[index])
-            gap = trees[models[j]].query(local, distance_upper_bound=.02)[0]
-            counts[k] += np.count_nonzero(gap < .02)
+        firing = (cloud["t"][valid] // 10_000_000).astype(int)
+        bins += np.bincount(firing, minlength=10)
+        tree = trees[models[j]]
+        totals = np.zeros_like(counts)
+        for k, match in enumerate(_scan_support(xyz, poses, tick, tree)):
+            by_time[:, k] += np.bincount(firing[match], minlength=10)
+            totals[k] = np.count_nonzero(match)
+        counts += totals
+        # 只改变假设的人物表面时间，不更换回波、机器人姿态或目标。候选边缘不够时不补帧。
+        if stamp in renders:
+            rendered, acquired = renders[stamp]
+            frame = round((rendered-t0)/5_000_000)
+            a, b = frame+OFFSETS[0], frame+OFFSETS[-1]
+            if a >= 0 and b < len(robot):
+                fixed = np.full_like(tick, frame-a)
+                render_counts += [np.count_nonzero(m) for m in _scan_support(xyz, heads[a:b+1, j], fixed, tree)]
+                render_baseline += totals
+                render_lags.append(int(rendered-stamp))
+                callback_lags.append(int(acquired-stamp))
+                render_subjects.add(int(j))
         windows += 1
         subjects.add(int(j))
         rays += len(xyz)
-    return dict(_sweep(counts, windows, len(subjects)), roi_rays=rays)
+    render = _sweep(render_counts, len(render_lags), len(render_subjects))
+    render.update(source_start_delta_ns=sorted(set(render_lags)), callback_delta_ns=sorted(set(callback_lags)),
+                  unavailable_windows=windows-len(render_lags),
+                  description="末束所在渲染周期的实际物理步作为整帧人体姿态候选，保持逐束自车变换。只作诊断。",
+                  matched_ray_time=_sweep(render_baseline, len(render_lags), len(render_subjects)))
+    return dict(_sweep(counts, windows, len(subjects)), roi_rays=rays,
+                by_firing_time=_bin_summary(by_time, bins), render_step_candidate=render)

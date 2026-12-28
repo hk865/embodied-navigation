@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
+import re
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -25,11 +26,92 @@ def _entity(path):
     return path
 
 
+def _contact_kind(path):
+    """仅按碰撞体本身的组件名归类。整车网格没有分轮数据时不推测撞到哪个零件。"""
+    if path in SUPPORT:
+        return "ground"
+    if path.startswith("/LiveBodies/A"):
+        return "npc"
+    if path.startswith("/LiveBodies/"):
+        return "prop"
+    if path.startswith("/District/"):
+        return "furniture"
+    words = set(re.findall("[a-z]+", re.sub("([a-z])([A-Z])", r"\1_\2", path).lower()))
+    if words & {"wheel", "tyre", "tire"}:
+        return "wheel"
+    if words & {"car", "suv", "vehicle", "van", "bus", "truck", "sedan"}:
+        return "vehicle"
+    return "other_scene"
+
+
+def _pair(row, j):
+    return dict(row, evidence_ref=f"private/contacts.jsonl#line={j+1}")
+
+
+def _approach(event, motion, director, frames):
+    """用碰撞前的骨盆与基座实测速率辨明谁在靠近。摆腿单列，不推断行人主观意图。"""
+    stamp = event["first_s"]
+    pair = event["first_pair"]
+    body = next(a for a in pair["actors"] if a.startswith("/LiveBodies/A"))
+    parts = director["parts"]
+    person, segment = divmod(director["body_paths"].index(body), len(parts))
+    hip = parts.index("Hip")
+    item = dict(index=person, segment=parts[segment], description=director["actors"][person]["description"],
+                initiator="indeterminate", npc_approached=None, threshold_mps=.05)
+    times = motion["times"]
+    # 不用接触后已经受冲量影响的样本。缺少完整的接触前时窗时不给出方向判断。
+    last = int(np.searchsorted(times, stamp-1e-7)) - 1
+    start = last - 40
+    if start < 0:
+        return item
+    dt = times[last] - times[start]
+    robot = motion["robot"][[start, last], :2]
+    pelvis = motion["bodies"][[start, last], person, hip, :2]
+    limb = motion["bodies"][[start, last], person, segment, :2]
+    delta = pelvis[0] - robot[0]
+    distance = np.linalg.norm(delta)
+    if distance < 1e-6:
+        return item
+    direction = delta / distance
+    dog, npc, part = [(x[1] - x[0]) / dt for x in (robot, pelvis, limb)]
+    dog_in, npc_in, part_in = [float(v @ direction) for v in (dog, -npc, -part)]
+    limits = item["threshold_mps"]
+    approaching = (dog_in > limits, npc_in > limits)
+    source = {(True, True): "both", (False, True): "npc", (True, False): "robot",
+              (False, False): "indeterminate"}[approaching]
+    label = int(np.searchsorted(frames["times"], stamp-1e-7)) - 1
+    item.update(initiator=source, npc_approached=approaching[1],
+                action=str(frames["labels"][label, person]) if label >= 0 else None,
+                start_s=float(times[start]), end_s=float(times[last]),
+                robot_speed_mps=float(np.linalg.norm(dog)), npc_speed_mps=float(np.linalg.norm(npc)),
+                robot_closing_mps=dog_in, npc_closing_mps=npc_in, limb_closing_mps=part_in,
+                range_decrease_m=float(distance-np.linalg.norm(pelvis[1]-robot[1])),
+                evidence_ref=f"private/motion_samples.npz#robot,bodies[{start}:{last+1}]")
+    return item
+
+
+def contact_motion(report, motion, director, frames):
+    """补齐首个接触对的来向和所属实体。无论哪方主动，碰撞硬门均不放行。"""
+    for event in report["episodes"]:
+        if event["kind"] == "npc":
+            event["approach"] = _approach(event, motion, director, frames)
+        elif event["kind"] == "prop":
+            side = next(a for a in event["first_pair"]["actors"] if a.startswith("/LiveBodies/"))
+            prop = director["body_paths"].index(side) - len(director["actors"])*len(director["parts"])
+            event["prop"] = director["props"][prop]
+    report["npc_collision_initiators"] = dict(Counter(e["approach"]["initiator"] for e in report["episodes"]
+                                                        if e["kind"] == "npc"))
+    report["approach_definition"] = ("以接触前二百毫秒的基座至骨盆连线为轴，双方平均速度向对方投影超过"
+                                     "每秒五厘米记为靠近。仅说明运动学方向，不推断意图或责任。")
+
+
 def contacts(rows, start, end):
     """同物体断开四十个物理步以上才另起一段。非足端触地另列，不混入非地面碰撞。"""
     recent, episodes = {}, []
     ground = nonfoot = external = self_pairs = before = after = 0
     total = 0
+    headers, first_by_kind = Counter(), {}
+    first_pair = None
     for j, row in enumerate(rows):
         total += 1
         s = row["sim_time_s"]
@@ -41,14 +123,20 @@ def contacts(rows, start, end):
             raise ValueError("接触账本出现空接触头")
         is_robot = [a.startswith("/World/Go2/") or p.startswith("/World/Go2/")
                     for a, p in zip(row["actors"], row["paths"])]
-        if all(is_robot):
-            self_pairs += 1
-            continue
         if not any(is_robot):
             raise ValueError("接触不涉及本机 Go2")
-        i = is_robot.index(False)
+        i = 0 if all(is_robot) else is_robot.index(False)
         scene, robot = row["paths"][i], row["paths"][1-i]
-        if scene in SUPPORT:
+        kind = "self" if all(is_robot) else _contact_kind(scene)
+        headers[kind] += 1
+        if kind not in first_by_kind:
+            first_by_kind[kind] = _pair(row, j)
+            if first_pair is None:
+                first_pair = first_by_kind[kind]
+        if kind == "self":
+            self_pairs += 1
+            continue
+        if kind == "ground":
             ground += 1
             if not (robot.endswith("/sphere") and row["actors"][1-i].endswith("_calf")):
                 nonfoot += 1
@@ -56,7 +144,8 @@ def contacts(rows, start, end):
         external += 1
         key = _entity(scene)
         if key not in recent or s - recent[key]["last_s"] > .200001:
-            recent[key] = dict(entity=key, first_s=s, last_s=s, headers=0, max_impulse=0.,
+            recent[key] = dict(entity=key, kind=kind, first_pair=_pair(row, j),
+                               first_s=s, last_s=s, headers=0, max_impulse=0.,
                                evidence_ref=f"private/contacts.jsonl#line={j+1}")
             episodes.append(recent[key])
         event = recent[key]
@@ -64,6 +153,9 @@ def contacts(rows, start, end):
         event["last_s"] = max(s, event["last_s"])
         event["max_impulse"] = max(event["max_impulse"], row["max_impulse"])
     return dict(collision_count=len(episodes), collision_free=not episodes, episodes=episodes,
+                first_pair=first_pair, first_by_kind=first_by_kind, headers_by_kind=dict(headers),
+                first_non_ground_pair=episodes[0]["first_pair"] if episodes else None,
+                collision_counts_by_kind=dict(Counter(e["kind"] for e in episodes)),
                 headers=total, non_ground_headers=external, support_headers=ground,
                 non_foot_support_headers=nonfoot, self_headers=self_pairs,
                 before_sampling_headers=before, after_sampling_headers=after, merge_gap_s=.2)

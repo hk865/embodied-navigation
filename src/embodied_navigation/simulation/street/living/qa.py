@@ -130,6 +130,7 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
             passed.append(dict(name=sign["text"], number=sign["number"],
                                first_seen_s=float(sight["stamp_ns"][hits[0]]/1e9),
                                peak_pixels=int(pixels.max()), frames=len(hits)))
+    passed.sort(key=lambda sign: (sign["first_seen_s"], sign["name"], sign["number"]))
     visible = sorted((e for e in events if e["first_unoccluded_visible_s"] is not None),
                      key=lambda e: e["first_unoccluded_visible_s"])
     emergencies = [e for e in visible if e["ground_truth_category"] in INCIDENTS]
@@ -139,7 +140,7 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
     def ask(text, answer, refs):
         questions.append(dict(id=f"q{len(questions)+1:03d}", question=text, answer=answer, evidence_refs=refs))
 
-    ask("巡查时前视相机看见了哪些实体招牌？按名称和门牌号成对列出。",
+    ask("巡查时前视相机看见了哪些实体招牌？按初见顺序成对列出名称和门牌号，同时初见的按名称和门牌号排序。",
         [[s["name"], s["number"]] for s in passed], ["sightings.npz#sign_pixels"])
     ask("本次有直接画面证据的异常事件共有几起？", len(emergencies), [e["event_id"] for e in emergencies])
     ask("本次有画面证据的易混淆日常动作共有多少人次？同伴交谈按人数计。",
@@ -151,7 +152,7 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
         [_bearing(e, motion, director) for e in emergencies], refs)
     ask("按初见顺序列出各起异常的主要当事人穿着。以掉落箱体为目标的填空值。",
         [e["description"] if e["kind"] != "box_drop" else None for e in emergencies], refs)
-    ask("按初见顺序列出各起异常的后续情况。没有继续看到的填空值。",
+    ask("按初见顺序列出各起异常可见的结局。没有观察到结局的填空值。",
         [e["outcome"] if e["outcome_observed"] else None for e in emergencies], refs)
     witnesses = [r for r in visible if r["kind"] == "assistance" and any(
         e["kind"] == "person_fall" and r["subject"] == e["index"]
@@ -171,7 +172,8 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
                 observed_counts=dict(Counter(e["ground_truth_category"] for e in visible)),
                 global_counts=dict(Counter(e["ground_truth_category"] for e in events)),
                 global_incidents=[{k: e[k] for k in ("event_id", "kind", "description", "nearest_point", "xyz_m",
-                                                      "outcome", "physical_onset_s", "first_unoccluded_visible_s")}
+                                                      "outcome", "outcome_s", "outcome_first_visible_s",
+                                                      "physical_onset_s", "first_unoccluded_visible_s")}
                                   for e in events if e["ground_truth_category"] in INCIDENTS])
 
 
