@@ -183,8 +183,12 @@ class Embodiment:
 
     def send(self, values):
         if self.box_body is not None and not self.released and self.world.items["box"].state == "released":
+            from pxr import Usd
+
             self.active = self.active[self.active != self.order[self.box_index]]
-            self.box_body.GetKinematicEnabledAttr().Set(False)
+            stage = self.box_body.GetPrim().GetStage()
+            with Usd.EditContext(stage, stage.GetSessionLayer()):
+                self.box_body.GetKinematicEnabledAttr().Set(False)
             self.released = True
         self.view.set_kinematic_targets(values[self.in_view], self.active)
 

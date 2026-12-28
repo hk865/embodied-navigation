@@ -91,6 +91,7 @@ class Crowd:
         self.facts = assemble(stage, self.assets, self.private, self.layout, self.sign, self.city)
 
     def finish(self, stage):
+        self.stage = stage
         obstacles, sight = geometry(stage, self.layout, self.facts, self.city)
         atomic_write_json(self.private / "facts.json", self.facts, ensure_ascii=False)
         self.world = LivingWorld(self.spec, self.layout, self.motion, self.plan["episode"],
@@ -170,7 +171,14 @@ class Crowd:
         self.drive = drive
         # 原生渲染前一步锁存动画时间，关节样本由刚完成的感知决策计算。
         sample = round(self.now * 200) - start_step + self.stride - 1
-        commit_skins(self.cast.skins, self.frame, time_code=sample)
+        from pxr import Usd
+
+        # 出生姿态位于匿名会话层。写回较弱的根层会被出生姿态完全盖住。
+        with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
+            commit_skins(self.cast.skins, self.frame, time_code=sample)
+        resolved = self.cast.skins[0][0].Get(sample)
+        if not np.allclose(np.asarray(resolved), self.frame.t[0], rtol=0., atol=1e-5):
+            raise RuntimeError("合成舞台上的关节属性与决策帧不符")
         self.loop_cost.append(time.perf_counter() - start)
 
     def before(self, i):

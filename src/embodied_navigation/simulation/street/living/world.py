@@ -32,6 +32,10 @@ class LivingWorld:
         self.activities = Activities(self.schedule, spec["episodes"][episode]["incidents"],
                                      self.announce, self.bus, spec)
         self.intents = [Intent("new") for _ in self.people]
+        for p in self.people:
+            if p.phase_name == "seated":
+                p.label, p.label_since = "seated", p.phase_since
+                self.intents[p.index] = Intent("seated", pose="chair", duration=p.due - p.phase_since)
         self.observed = []
         self.reroutes = 0
         self.counters = {}
@@ -161,7 +165,9 @@ class LivingWorld:
             if p.phone_active and action in ("move", "idle"):
                 overlay = "phone"
             held = next((i for i in self.items.values() if i.holder == p.index), None)
-            if held is not None and action not in ("grip", "place", "fall"):
+            if held is not None and action in ("left", "right", "back"):
+                overlay = "lift"
+            elif held is not None and action not in ("grip", "place", "fall"):
                 action = "carry" if action == "move" else "lift"
                 overlay = ""
             elapsed = max(0., (self.time if now is None else now) - p.label_since)
