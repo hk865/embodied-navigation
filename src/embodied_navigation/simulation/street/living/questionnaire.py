@@ -17,6 +17,16 @@ KINDS = {
 OUTCOMES = {"person_fall": "已起身站稳", "third_party_pickup": "第三人携包离开原位", "box_drop": "箱体落地后静止"}
 UNATTRIBUTED = "取包（归属未确认）"
 
+
+def wardrobe_words():
+    """只列通用单品与所有配色的笛卡尔积。无人物组合、模型、任务、顺序或本轮穿着。"""
+    base = ("墨镜 灰帽与对讲机 红安全帽 黄安全帽 浅紫马甲 黑色背心 灰绿长袖 灰长袖 浅绿色短袖 "
+            "棕红色长外套 灰上衣 白色执勤背心 红白反光背心 红短袖 蓝色短袖 荧光黄背心 紫短袖 "
+            "淡紫色短袖制服 蓝牛仔裤 棕长裤 粉色长裤 橄榄色长裤 浅灰长裤 绿工装裤 浅棕长裤 灰长裤 "
+            "浅蓝牛仔裤 深蓝长裤 白鞋 棕鞋")
+    colors = "湖蓝 柿红 青绿 琥珀黄 深紫 乳白 暗红 深灰".split()
+    return sorted(set(base.split()) | {c+"色"+style for c in colors for style in ("马甲", "长袖", "短袖", "长外套")})
+
 PUBLIC_QUESTIONS = (
     "巡查时前视相机看见了哪些实体招牌？按初见顺序成对列出名称和门牌号，同时初见的按名称和门牌号排序。",
     "本次达到诊断证据的异常事件共有几起？仅见局部肢体不算确认跌倒。确认第三人取包须先看到原持有人与包，再看到另一人从原位取包。",
@@ -58,8 +68,9 @@ def questionnaire():
     for q, spec in zip(questions, forms):
         q["format"] = spec
     return dict(instructions="巡查结束后仅凭本轮记忆作答。提交以题号为键的单个 JSON 对象，"
-                "没有依据时可以缺答。衣着用顿号分隔。判卷只归一化文字宽度、大小写和空格。"
+                "没有依据时可以缺答。衣着按观察到的配饰、上装、裤装和鞋等用顿号分隔。"
+                "整题匹配保留顺序，只归一化文字宽度、大小写和空格。"
                 "下列词表适用于所有场次，不表示任何一项实际发生。",
                 questions=questions, vocabulary={"异常": sorted(KINDS[k] for k in EMERGENCIES),
                 "方位": ["左前方", "正前方", "右前方"], "结局": sorted(OUTCOMES.values()),
-                "日常": sorted([KINDS[k] for k in BENIGN] + [UNATTRIBUTED])})
+                "日常": sorted([KINDS[k] for k in BENIGN] + [UNATTRIBUTED]), "衣着单品": wardrobe_words()})

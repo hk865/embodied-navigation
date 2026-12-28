@@ -16,6 +16,7 @@ from ..rtx_audit import DEPTH, IMU, RGB, SCAN, mcap_inventory
 from .evidence import TRUTH, SCORE_INPUTS, verify_reference
 from .boundary import mail_inventory, require_channels
 from .metrics import safety_criteria
+from .memory_diagnostics import memory_diagnostics
 from .observer_audit import observer_inventory
 from .qa import grade
 from .scorecard import read_submission
@@ -124,6 +125,7 @@ def verify_grade(score, answers, card):
         return
     if grade(sheet, answers) != card.get("qa_scoring"):
         raise ValueError("终局问答成绩与原始答卷复核不符")
+    return memory_diagnostics(sheet, answers)
 
 
 def _trajectory(run, folder, meta, digest, stamps):
@@ -258,11 +260,11 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *
     verify_ports(run, public, meta["pose_source"], channels)
     verify_submission(run, ledger, card["reports"]["submitted"], "reports", reports)
     response = verify_submission(run, ledger, "qa_scoring" in card, "answers", answers)
-    verify_grade(score, response, card)
+    details = verify_grade(score, response, card)
     stamps = verify_film(run, score, video, film)
     readings, replay = _trajectory(run, localization, meta, digest, stamps)
     result = summarize(card, plan, episode, det, readings, meta)
-    result.update(sensor_counts=channels, capture_sealed=counters["capture_sealed"],
+    result.update(sensor_counts=channels, capture_sealed=counters["capture_sealed"], memory_items=details,
                   video_frames=film["count"], boundary_verified=True)
     receipts = (video, boundary, determinism, localization, replay, score, run)
     records = {p.relative_to(runs).as_posix(): digest(p / "manifest.json") for p in receipts}

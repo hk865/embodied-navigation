@@ -314,14 +314,14 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
                                   for e in events if e["ground_truth_category"] in INCIDENTS])
 
 
-def _normalized(answer):
+def normalized_answer(answer):
     if isinstance(answer, str):
         return "".join(unicodedata.normalize("NFKC", answer).casefold().split())
     if isinstance(answer, list):
-        return [_normalized(x) for x in answer]
+        return [normalized_answer(x) for x in answer]
     if isinstance(answer, dict):
         # 按键排序并保留每一项，防止宽度或空格不同的同名答案覆盖错误计数。
-        pairs = [(_normalized(k), _normalized(v)) for k, v in answer.items()]
+        pairs = [(normalized_answer(k), normalized_answer(v)) for k, v in answer.items()]
         return ("object", sorted(pairs, key=lambda pair: pair[0]))
     if isinstance(answer, bool):
         return ("boolean", answer)
@@ -342,7 +342,7 @@ def grade(sheet, answers):
             excluded.append(key)
         elif key not in answers:
             missing.append(key)
-        elif type(answers[key]) is type(expected) and _normalized(answers[key]) == _normalized(expected):
+        elif type(answers[key]) is type(expected) and normalized_answer(answers[key]) == normalized_answer(expected):
             correct.append(key)
         else:
             incorrect.append(key)

@@ -133,6 +133,18 @@ def _summary(folder, folders, result):
                    link("复播", "replay", "manifest.json"), link("位姿评分", "localization", "private/scores.json"),
                    link("交叉核对", "verification", "checks.json"))),
     ]
+    if result.get("memory_items"):
+        lines.extend(["", "### 记忆分项复查", "",
+                      "整题判分不变。分项忽略门牌对与异常的排列，衣着按同一人的单品匹配。未作答和格式错误不折算命中。",
+                      "", "| 项目 | 证据总数 | 命中 | 遗漏 | 多报 |", "|---|---:|---:|---:|---:|"])
+        names = {"q001": "店名门牌对", "q004": "异常种类与次数", "q006": "当事人衣着",
+                 "q008": "查看者衣着", "q011": "各类日常人次"}
+        for key, row in result["memory_items"].items():
+            if row["status"] == "compared":
+                counts = f"{row['matched']} | {row['omitted']} | {row['extra']}"
+            else:
+                counts = ("未答" if row["status"] == "missing" else "格式不符") + " | — | —"
+            lines.append(f"| {names[key]} | {row['expected']} | {counts} |")
     if "reading" in folders:
         lines.extend(["", link("全帧招牌识字", "reading", "summary.json") + " · "
                       + link("招牌问答证据", "reading", "qa_signs.json"), ""])

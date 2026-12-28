@@ -47,6 +47,18 @@ class FixedQuestionsTests(unittest.TestCase):
             self.assertEqual(grade(book, {"c": wrong})["incorrect"], ["c"])
         self.assertEqual(grade(book, {"c": {" 招 手 ": 1}})["correct"], ["c"])
 
+    def test_word_list_is_unpaired_and_covers_every_public_color(self):
+        path = Path(__file__).resolve().parents[2] / "configs/simulation/street/living_motion.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        words = questionnaire()["vocabulary"]["衣着单品"]
+        self.assertEqual(words, sorted(set(words)))
+        self.assertFalse(any("、" in word or "_" in word for word in words))
+        for descriptor in data["models"].values():
+            self.assertLessEqual(set(descriptor.split("、")), set(words))
+        for color in data["palette"]:
+            for cut in ("马甲", "短袖", "长袖", "长外套"):
+                self.assertIn(color["name"] + "色" + cut, words)
+
 
 class OriginalAnswerTests(unittest.TestCase):
     def setUp(self):
@@ -108,3 +120,39 @@ class OriginalAnswerTests(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ValueError, "重复题号"):
             verify_grade(self.score, None, {})
+
+
+class MemoryItemTests(unittest.TestCase):
+    def breakdown(self, key, truth, reply):
+        from embodied_navigation.simulation.street.living.memory_diagnostics import memory_diagnostics
+
+        sheet = dict(questions=[dict(id=key, answer=truth)])
+        return memory_diagnostics(sheet, {key: reply})[key]
+
+    def test_keep_name_number_together_and_preserve_front_zero(self):
+        truth = [["Town", "07"], ["Tea", "32"]]
+        row = self.breakdown("q001", truth, [["TE A", "３２"], ["Town", "7"], ["Tea", "32"]])
+        self.assertEqual(row, dict(status="compared", expected=2, matched=1, omitted=1, extra=2))
+        mixed = self.breakdown("q001", truth, [["Town", "32"], ["Tea", "07"]])
+        self.assertEqual(mixed["matched"], 0)
+
+    def test_clothing_cannot_be_reassigned_to_another_person(self):
+        truth = ["短袖、长裤", None, "白鞋"]
+        row = self.breakdown("q006", truth, ["长裤、短袖、白鞋", None, ""])
+        self.assertEqual((row["expected"], row["matched"], row["omitted"]), (3, 2, 1))
+        self.assertEqual(self.breakdown("q008", ["红帽", "白鞋"], ["白鞋", "红帽"])["matched"], 0)
+
+    def test_counts_extras_invalid_and_empty_are_distinct(self):
+        truth = {"招手": 2, "谈话": 3}
+        row = self.breakdown("q011", truth, {"招手": 7, "谈话": 1})
+        self.assertEqual((row["matched"], row["omitted"], row["extra"]), (3, 2, 5))
+        self.assertEqual(self.breakdown("q011", truth, {})["omitted"], 5)
+        for invalid in ({"招手": 1, "招 手": 2}, {"招手": 0}, {"招手": True}, [], None):
+            self.assertEqual(self.breakdown("q011", truth, invalid)["status"], "invalid")
+        self.assertEqual(self.breakdown("q004", ["跌倒"], ["跌倒", "跌倒"])["extra"], 1)
+
+    def test_unscored_not_confused_with_missing(self):
+        from embodied_navigation.simulation.street.living.memory_diagnostics import memory_diagnostics
+
+        sheet = dict(questions=[dict(id="q004", answer=["跌倒"]), dict(id="q006", answer=[], scorable=False)])
+        self.assertEqual(memory_diagnostics(sheet, {}), dict(q004=dict(status="missing", expected=1)))
