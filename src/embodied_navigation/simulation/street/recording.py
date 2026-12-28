@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import math
+from itertools import zip_longest
 from pathlib import Path
 
 import numpy as np
+
+
+def matched_rows(*streams):
+    """同步耗尽多个观测流，兼容旧版解释器。任一尾段有多帧或缺帧都须报错。"""
+    absent = object()
+    for row in zip_longest(*streams, fillvalue=absent):
+        if any(value is absent for value in row):
+            raise ValueError("观测流长度不一致")
+        yield row
 
 
 def decode_bgra(image) -> np.ndarray:
@@ -185,8 +195,8 @@ def exact_groups(messages, topics, stamp_of):
         raise ValueError("录制结束时有未配齐的观测")
 
 
-def read_whitelist(path: Path, topics):
-    """先核对整包话题、类型与序列化格式，再按存储顺序读取。"""
+def read_whitelist(path: Path, topics, *, with_cdr=False):
+    """整包核对话题、类型和序列化格式。按需在消息处同时返回原始 CDR，默认三元组不变。"""
     import rosbag2_py as bag
     from rclpy.serialization import deserialize_message
 
@@ -200,7 +210,7 @@ def read_whitelist(path: Path, topics):
         while reader.has_next():
             topic, data, ns = reader.read_next()
             msg = deserialize_message(data, topics[topic])
-            yield topic, msg, ns
+            yield topic, (msg, data) if with_cdr else msg, ns
     finally:
         reader.close()
 

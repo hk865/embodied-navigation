@@ -50,7 +50,7 @@
 
 | 分支 | 负责人 | 与本地 `main` 的共同祖先 | 假设与验收 | 消费者与复盘 |
 | --- | --- | --- | --- | --- |
-| `exp/street-game-simulation` | 主控、Codex | `20019d7`（创建时亦为父提交） | 验证四公顷社区密度、导览、事件复查与室内外配送。CARLA 人流与 Isaac 同场观测、移动闭环、交接契约分验。[架构与收据](../../experiments/street-game-simulation/ARCHITECTURE.md)、[剧本](../../configs/simulation/street/) | 仿真、SLAM 中端、具身导航评测，2027-01-03 复盘，经独立验收后再议转功能分支 |
+| `exp/street-game-simulation` | 主控、Codex | `20019d7`（创建时亦为父提交） | 验证四公顷社区密度、导览、事件复查与室内外配送。CARLA 人流与 Isaac 同场观测、移动闭环、交接契约分验。续自 `6a9c2ad` 的[在线人群与原生闭环](../../experiments/street-game-simulation/LIVING.md)验收同场感知、响应、物理接触及跨时重访。[架构与收据](../../experiments/street-game-simulation/ARCHITECTURE.md)、[剧本](../../configs/simulation/street/) | 仿真、SLAM 中端、具身导航评测，2027-01-03 复盘，经独立验收后再议转功能分支 |
 
 ## 分支与合龙状态登记表（2026-12-11）
 

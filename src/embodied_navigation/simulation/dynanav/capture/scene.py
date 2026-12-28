@@ -113,7 +113,7 @@ def resolve_spawn(experiment):
     return spawn, spawn_yaw, sim_rtf
 
 
-def prepare_rtx_scene_stage(scene):
+def prepare_rtx_scene_stage(scene, *, session_actor=None):
     """Populate static scene geometry before Fabric observes the stage.
 
     RC7 Fabric can omit Office instance-proxy geometry when the original stage
@@ -135,6 +135,8 @@ def prepare_rtx_scene_stage(scene):
         raise RuntimeError("Cannot prepare the RTX source scene")
     expanded = []
     with Usd.EditContext(stage, stage.GetSessionLayer()):
+        if session_actor is not None:
+            session_actor.populate(stage)
         # Expanding an outer instance can expose nested instance roots.
         while True:
             instances = [str(prim.GetPath()) for prim in stage.Traverse() if prim.IsInstance()]
@@ -148,6 +150,8 @@ def prepare_rtx_scene_stage(scene):
                 if not prim or not prim.SetInstanceable(False):
                     raise RuntimeError(f"Cannot expand RTX scene instance {path}")
                 expanded.append(path)
+        if session_actor is not None:
+            session_actor.finish(stage)
     after_hash = hashlib.sha256(Path(scene).read_bytes()).hexdigest()
     if after_hash != source_hash:
         raise RuntimeError("RTX scene source changed during session preparation")
@@ -160,8 +164,8 @@ def prepare_rtx_scene_stage(scene):
         "source_sha256_before": source_hash,
         "source_sha256_after": after_hash,
         "source_saved": False,
-        "geometry_authored": False,
-        "collision_attributes_authored": False,
+        "geometry_authored": session_actor is not None,
+        "collision_attributes_authored": session_actor is not None,
         "robot_and_sensor_instances_included": False,
     }
 
@@ -203,14 +207,14 @@ def attach_prepared_rtx_stage(context, stage_id, *, update=None, timeout_s=120.0
         raise
 
 
-def open_stage(scene, experiment, result, save):
+def open_stage(scene, experiment, result, save, **session):
     """Open the USD scene and establish Z-up metre world axes."""
     import omni.usd
     from pxr import UsdGeom
 
     context = omni.usd.get_context()
     if experiment.get("point_cloud_source", "rgbd") == "rtx_lidar":
-        stage_id, preparation = prepare_rtx_scene_stage(scene)
+        stage_id, preparation = prepare_rtx_scene_stage(scene, **session)
         attach_prepared_rtx_stage(context, stage_id)
         result["rtx_scene_preparation"] = preparation
         save()
@@ -310,6 +314,7 @@ class ContactMonitor:
         self.contact_events = []
         self.dynamic_contact_events = []
         self.contact_paths = {}
+        self.contact_observer = None
         self.callback_count = 0
         self.contact_pair_summary = {
             "version": 1, "pair_capacity": 128, "pair_evictions": 0,
@@ -376,6 +381,15 @@ class ContactMonitor:
     def begin_step(self):
         self.contact_state[:] = [0, 0, 0, 0, 0]
 
+    def mark_recording_start(self, seconds):
+        """冻结采集前已触发的接触。启动落地和正常行走可能报告同一个足端与地面配对。"""
+        src = self.contact_pair_summary
+        src["recording_prefix"] = dict(end_s=seconds, callback_count=self.callback_count,
+                                       pair_evictions=src["pair_evictions"],
+                                       robot_contact_headers=src["robot_contact_headers"],
+                                       robot_contact_points=src["robot_contact_points"],
+                                       pairs=[pair.copy() for pair in src["pairs"]])
+
     def on_contact(self, headers, data, anchors=None):
         from pxr import PhysicsSchemaTools, UsdGeom
         from isaacsim.core.simulation_manager import SimulationManager
@@ -396,6 +410,8 @@ class ContactMonitor:
             if any(path.startswith("/World/Go2") for path in paths + actors):
                 self._summarize_pair(paths, actors, h, data,
                                      float(SimulationManager.get_simulation_time()))
+                if self.contact_observer is not None:
+                    self.contact_observer(paths, actors, h, data, float(SimulationManager.get_simulation_time()))
             for j, path in enumerate(paths):
                 if not path.startswith("/World/Go2"):
                     continue
@@ -458,7 +474,7 @@ def _align_stage_animation(app, result):
     import omni.usd
 
     stage = omni.usd.get_context().get_stage()
-    if stage.GetRootLayer().customLayerData.get("animationClock") != "physics":
+    if stage.GetRootLayer().customLayerData.get("animationClock") not in ("physics", "living"):
         return
     import omni.timeline
     from isaacsim.core.simulation_manager import SimulationManager
@@ -502,7 +518,7 @@ def _align_stage_animation(app, result):
 
 
 def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
-    """Create the articulation/physics views and install the 0.005 s clock."""
+    """建立物理视图，设定五毫秒时钟和渲染同步方式。"""
     from isaacsim.core.experimental.prims import Articulation
     from isaacsim.core.simulation_manager import SimulationManager
     import isaacsim.core.experimental.utils.app as au
@@ -515,8 +531,7 @@ def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
 
     settings = carb.settings.get_settings()
     if rtx_lidar:
-        # RTX uses Fabric motion history. Keep the native USD result mirror
-        # current too for the existing RGB render-product pipeline.
+        # 原生惯导首次读数依赖启动期逐步写回。在线人群在首帧后切换到曝光同步。
         settings.set_bool("/physics/updateToUsd", True)
     result["runtime_render_path"] = {
         "requested": "fabric" if use_fabric else "usd",

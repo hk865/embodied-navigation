@@ -49,7 +49,7 @@ from embodied_navigation.simulation.dynanav.capture.imu_noise import (
     ImuNoiseConfig,
     ImuNoiseInjector,
 )
-from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper
+from embodied_navigation.simulation.dynanav.capture.physics import MountedShutter, PhysicsStepper
 from embodied_navigation.simulation.dynanav.capture.policy import (
     compute_torque,
     load_policy,
@@ -220,6 +220,12 @@ def _restore_signal_handlers(handlers):
 
 def run_capture(config):
     """Orchestrate config -> session -> ROS -> physics/control loop -> receipts."""
+    scene_path = pathlib.Path(config.scene)
+    living = scene_path.name == "district.usda" and (scene_path.parent / "private/plan.json").is_file()
+    if living:
+        from embodied_navigation.simulation.street.living.launch import claim_session
+
+        claim_session(config)
     receipts = Receipts(
         config.output,
         config.experiment,
@@ -272,14 +278,20 @@ def run_capture(config):
         cancellation.check()
         spawn, spawn_yaw, sim_rtf = resolve_spawn(config.experiment)
         cancellation.check()
-        stage = open_stage(
-            config.scene, config.experiment, receipts.result, receipts.save
-        )
+        session = {}
+        crowd = None
+        if living:
+            from embodied_navigation.simulation.street.living.runtime import Crowd
+
+            crowd = session["session_actor"] = Crowd(config.scene)
+        stage = open_stage(config.scene, config.experiment, receipts.result, receipts.save, **session)
         cancellation.check()
         roots = spawn_articulation_asset(
             stage, spawn, config.experiment, receipts.result, receipts.save
         )
         contact_monitor = ContactMonitor()
+        if crowd is not None:
+            contact_monitor.contact_observer = crowd.on_contact
         receipts.result["contact_pair_summary"] = contact_monitor.install(stage)
         context.dynamic_contact_events = contact_monitor.dynamic_contact_events
 
@@ -297,6 +309,7 @@ def run_capture(config):
 
         cancellation.check()
         camera_rig = create_camera_rig(stage, config.experiment)
+        shutter = MountedShutter(camera_rig.camera, receipts.result) if crowd is not None and rtx_lidar_enabled else None
         imu_sensor = create_imu_sensor(camera_rig)
         if rtx_lidar_enabled:
             from embodied_navigation.simulation.dynanav.capture.lidar import RtxLidar
@@ -489,6 +502,8 @@ def run_capture(config):
             mount=camera_rig.mount,
             sync_usd_for_camera=rtx_lidar is not None,
             capture_render_outputs=capture_render_outputs if rtx_lidar is not None else None,
+            mirror_at_exposure=crowd is not None,
+            shutter=shutter,
         )
         truth_pose_buffer = None
         if config.experiment.get("slam_pose_source") == "simulation_truth":
@@ -525,6 +540,12 @@ def run_capture(config):
                 init_r.numpy()[0],
             )
         last_truth_vio_stamp_ns = None
+        if crowd is not None:
+            epoch = float(SimulationManager.get_simulation_time())
+            contact_monitor.mark_recording_start(epoch)
+            crowd.attach(art, roots[0], epoch)
+            # 保留每个物理步回调的累计量，便于区分零撞击和订阅静默，不参与运动决策。
+            contact_counts = [contact_monitor.callback_count]
 
         def pause_counters():
             return {
@@ -605,6 +626,8 @@ def run_capture(config):
                     "dynamic_pedestrians_truth.jsonl",
                     {"iteration": i, "sim_time_s": ped_sim_t, "actors": ped_rows},
                 )
+            if crowd is not None:
+                crowd.before(i)
             measurement = stepper.step(
                 iteration=i,
                 tau=tau,
@@ -613,6 +636,9 @@ def run_capture(config):
                 contact_state=contact_monitor.contact_state,
                 sensor_rows=sensor_rows,
             )
+            if crowd is not None:
+                crowd.after(i, measurement)
+                contact_counts.append(contact_monitor.callback_count)
             if truth_pose_buffer is not None:
                 actual_ns = round(measurement.actual_time * 1e9)
                 truth_pos_wi, truth_quat_wi_wxyz = truth_pose_buffer.record(
@@ -774,6 +800,9 @@ def run_capture(config):
             ):
                 break
 
+        if crowd is not None:
+            crowd.freeze()
+            receipts.result["contact_pair_summary"]["callback_counts"] = contact_counts
         if rtx_lidar is not None:
             # Flush completed native RGB/scan queues at the final frozen pose.
             # Rendering does not advance physics, clock, IMU or truth timestamps.
@@ -804,6 +833,8 @@ def run_capture(config):
                 "current_body_stamp_substituted": False,
             }
             rgbd_annotators.rtx_listener = None
+        if crowd is not None:
+            crowd.close()
         if rtx_lidar is not None and ros.published.get("rtx_lidar", 0) == 0:
             raise RuntimeError("RTX source emitted no verified complete scans; RGB-D fallback is disabled")
         if (rtx_lidar is not None and ros.published.get("rgb", 0) == 0

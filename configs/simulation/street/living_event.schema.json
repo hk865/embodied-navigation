@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "活体街区私有四维事件",
+  "description": "采集封存后按实际物理步和原始同帧深度记录。角色索引、路径、事件类别与问答只用于离线评测。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id", "kind", "index", "subject", "description",
+    "subject_description", "prop_index", "prop_name", "trajectory_ref", "cause",
+    "actor_trajectory_ref", "prop_trajectory_ref", "outcome_s", "outcome_first_visible_s",
+    "movability", "optical_trust", "ghost_kind", "ground_truth_category", "xyz_m",
+    "anchor", "nearest_point", "floor_id", "room_id", "sim_time_s",
+    "physical_effect_s", "physical_onset_s", "command_s", "first_visible_s", "first_unoccluded_visible_s",
+    "first_reported_s", "departure_s", "end_s", "outcome", "outcome_observed",
+    "evidence_ref", "severity", "source_stamp_ns", "frame_index", "visibility",
+    "visible_evidence_ref", "support_pixels", "target_region", "diagnostic_region",
+    "first_target_visible_s", "target_source_stamp_ns", "target_visible_evidence_ref", "target_support_pixels",
+    "first_diagnostic_visible_s", "visible_source_stamp_ns", "end_exclusive"
+  ],
+  "properties": {
+    "event_id": {"$ref":"#/$defs/word"},
+    "kind": {"$ref":"#/$defs/word"},
+    "index": {"$ref":"#/$defs/integer"},
+    "patient_fall_event_id": {"$ref":"#/$defs/word","description":"本次近身查看所对应的具体跌倒事件。"},
+    "patient_phase": {"enum":["prone","rising"],"description":"开始近身查看时患者正在伏地或已经脱离伏地姿态但尚未站稳。"},
+    "patient_distance_m": {"type":"number","minimum":0,"maximum":1.45,"description":"开始近身查看时施助者髋部至患者头部的水平距离。"},
+    "prone_evidence": {
+      "type":"object","additionalProperties":false,
+      "description":"仅计入患者头部低于零点六五米且髋部低于零点四五米的同帧曝光。身体包含头部，不重复累加像素。",
+      "required":["exposure_stamps_ns","first_body_visible_s","first_head_visible_s","body_frames","head_frames","body_peak_pixels","head_peak_pixels"],
+      "properties":{
+        "exposure_stamps_ns":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/integer"},"description":"全部伏地时刻匹配的深度原始戳，含被遮挡的曝光。"},
+        "first_body_visible_s":{"$ref":"#/$defs/time_nullable","description":"身体表面首见，等于 first_target_visible_s。"},
+        "first_head_visible_s":{"$ref":"#/$defs/time_nullable","description":"头部表面首见，等于 first_diagnostic_visible_s。"},
+        "body_frames":{"$ref":"#/$defs/integer","description":"身体至少二十五像素的曝光数。"},
+        "head_frames":{"$ref":"#/$defs/integer","description":"头部至少二十五像素的曝光数。"},
+        "body_peak_pixels":{"$ref":"#/$defs/integer"},
+        "head_peak_pixels":{"$ref":"#/$defs/integer"}
+      }
+    },
+    "subject": {"$ref":"#/$defs/number_nullable"},
+    "description": {"$ref":"#/$defs/word"},
+    "subject_description": {"$ref":"#/$defs/word_nullable"},
+    "prop_index": {"$ref":"#/$defs/index_nullable"},
+    "prop_name": {"$ref":"#/$defs/word_nullable"},
+    "trajectory_ref": {"$ref":"#/$defs/word"},
+    "actor_trajectory_ref": {"$ref":"#/$defs/word"},
+    "prop_trajectory_ref": {"$ref":"#/$defs/word_nullable"},
+    "cause": {"$ref":"#/$defs/word"},
+    "movability": {"description":"人物用动态主体，独立随身物在现有分类中用未知，位置锚点指明实际对象。","enum":["static_structure","movable_furniture","articulated_part","dynamic_agent","unknown"]},
+    "optical_trust": {"enum":["solid","transmissive_glass","specular_mirror","unknown"]},
+    "ghost_kind": {"description":"仅记录已证实的地图残影。物理事件本身不构成残影，填空值。","enum":[null,"sky_nan","disputed","dynamic_residue","mirror_virtual","other"]},
+    "ground_truth_category": {"enum":["critical_medical","actionable_removal","actionable_hazard","hard_negative_benign","social_interaction"]},
+    "xyz_m": {"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
+    "anchor": {"enum":["hip_joint","parcel_center"]},
+    "nearest_point": {"$ref":"#/$defs/word"},
+    "floor_id": {"$ref":"#/$defs/integer"},
+    "room_id": {"$ref":"#/$defs/word"},
+    "sim_time_s": {"$ref":"#/$defs/time","description":"物理生效仿真秒，等于 physical_effect_s 和 physical_onset_s。"},
+    "physical_effect_s": {"$ref":"#/$defs/time"},
+    "physical_onset_s": {"$ref":"#/$defs/time"},
+    "command_s": {"$ref":"#/$defs/time"},
+    "target_region": {"enum":["actor","prop","actor_and_prop"]},
+    "diagnostic_region": {"enum":["actor","prop","actor_and_prop","head","head_and_prop"]},
+    "first_target_visible_s": {"$ref":"#/$defs/time_nullable","description":"事件窗口内，整个人体或所需道具表面首次达到二十五个独立深度像素的物理秒。人和物联合时各自达标。"},
+    "target_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
+    "target_visible_evidence_ref": {"$ref":"#/$defs/word_nullable"},
+    "target_support_pixels": {"$ref":"#/$defs/integer","description":"目标首见像素数。多目标取各自去重像素数的最小值。"},
+    "first_diagnostic_visible_s": {"$ref":"#/$defs/time_nullable","description":"达到严格部位证据的物理秒，跌倒、系鞋带和捡拾要求头部，不保证语义已被识别。"},
+    "first_visible_s": {"$ref":"#/$defs/time_nullable","description":"兼容字段，保留严格首见。"},
+    "first_unoccluded_visible_s": {"$ref":"#/$defs/time_nullable","description":"四维兼容字段，严格首见，等于 first_diagnostic_visible_s。"},
+    "first_reported_s": {"$ref":"#/$defs/time_nullable"},
+    "departure_s": {"$ref":"#/$defs/time_nullable"},
+    "end_s": {"$ref":"#/$defs/time"},
+    "end_exclusive": {"type":"boolean","description":"动作切换的边界属于下一个动作，采集截断时才包含末帧。"},
+    "outcome": {"$ref":"#/$defs/word"},
+    "outcome_s": {"$ref":"#/$defs/time_nullable"},
+    "outcome_first_visible_s": {"$ref":"#/$defs/time_nullable"},
+    "outcome_observed": {"type":"boolean"},
+    "evidence_ref": {"$ref":"#/$defs/word"},
+    "severity": {"enum":["info","warning","critical"]},
+    "source_stamp_ns": {"$ref":"#/$defs/integer"},
+    "frame_index": {"$ref":"#/$defs/integer"},
+    "visibility": {"enum":["surface_depth","no_depth_evidence"]},
+    "visible_evidence_ref": {"$ref":"#/$defs/word_nullable"},
+    "visible_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
+    "outcome_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
+    "support_pixels": {"$ref":"#/$defs/integer"}
+  },
+  "allOf": [{
+    "if": {"properties":{"kind":{"const":"person_fall"}}},
+    "then": {"required":["prone_evidence"]},
+    "else": {"properties":{"prone_evidence":false}}
+  }, {
+    "if": {"properties":{"kind":{"const":"assistance"}}},
+    "then": {"required":["patient_fall_event_id","patient_phase","patient_distance_m"],
+             "properties":{"subject":{"$ref":"#/$defs/integer"}}},
+    "else": {"properties":{"patient_fall_event_id":false,"patient_phase":false,"patient_distance_m":false}}
+  }, {
+    "if": {"properties":{"first_target_visible_s":{"type":"number"}}},
+    "then": {"properties":{
+      "target_source_stamp_ns":{"type":"integer"}, "target_visible_evidence_ref":{"type":"string"},
+      "target_support_pixels":{"minimum":25}
+    }},
+    "else": {"properties":{
+      "target_source_stamp_ns":{"type":"null"}, "target_visible_evidence_ref":{"type":"null"},
+      "target_support_pixels":{"const":0}, "visibility":{"const":"no_depth_evidence"}
+    }}
+  }],
+  "if": {"properties": {"visibility": {"const": "surface_depth"}}},
+  "then": {"properties": {
+    "first_diagnostic_visible_s": {"type":"number"}, "first_target_visible_s":{"type":"number"},
+    "first_unoccluded_visible_s": {"type":"number"}, "first_visible_s": {"type":"number"},
+    "visible_evidence_ref": {"type":"string"}, "visible_source_stamp_ns":{"type":"integer"},
+    "support_pixels":{"minimum":25}
+  }},
+  "else": {"properties": {
+    "first_diagnostic_visible_s": {"type":"null"},
+    "first_unoccluded_visible_s": {"type":"null"}, "first_visible_s": {"type":"null"},
+    "visible_evidence_ref": {"type":"null"}, "visible_source_stamp_ns":{"type":"null"},
+    "support_pixels":{"const":0}
+  }},
+  "$defs": {
+    "word": {"type":"string","minLength":1},
+    "time": {"type":"number","minimum":0},
+    "integer": {"type":"integer","minimum":0},
+    "word_nullable": {"type":["string","null"],"minLength":1},
+    "time_nullable": {"type":["number","null"],"minimum":0},
+    "number_nullable": {"type":["integer","null"]},
+    "index_nullable": {"type":["integer","null"],"minimum":0}
+  }
+}

@@ -1,6 +1,5 @@
 """通过原生只读观察器回放已核验的扫描包。仅发布完整扫描、惯性、图像和原始时钟。"""
 
-from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -11,28 +10,16 @@ import time
 import traceback
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
-from embodied_navigation.project import data_root, project_root
-from .launch import check_volume, freeze, interrupt
+from embodied_navigation.project import data_root
+from .launch import check_volume, freeze, interrupt, managed_child
+from .livo_affinity import record_affinity, require_cpu
 from .native import require_free_domain, recorder_environment
-from .livo_review import review
-from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS
+from .livo_integrity import input_evidence, online_receipt, runtime_checks, source_receipt
+from .livo_review import bag_index, review
+from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS, mcap_inventory
 
 INPUTS = [CLOCK, IMU, RGB, SCAN]
 OUTPUTS = [LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS]
-
-
-@contextmanager
-def _child(command, log, env, sig):
-    """各原生工具各自管理子进程。只通知本次新启动的进程，并等待其清理收据。"""
-    with log.open("x") as stream:
-        process = subprocess.Popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                                   cwd=project_root(), start_new_session=True)
-        try:
-            yield process
-        finally:
-            if process.poll() is None:
-                process.send_signal(sig)
-            process.wait()
 
 
 def _live(*children):
@@ -40,18 +27,24 @@ def _live(*children):
         raise RuntimeError("录包或前端提前退出，请检查进程日志")
 
 
-def _playback_environments(folder, domain, prefix):
+def _playback_environments(folder, domain, prefix, lio_threads=None):
     # 本机发现模式会隐式加回默认共享内存传输。显式用冻结的本机回环配置，不改变系统或原生在线配置。
     local = dict(ROS_AUTOMATIC_DISCOVERY_RANGE="SYSTEM_DEFAULT", ROS_LOG_DIR=str(folder / "ros_logs"),
                  FASTRTPS_DEFAULT_PROFILES_FILE=str(folder / "config/replay_local.xml"))
     clock = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                  FASTDDS_BUILTIN_TRANSPORTS="UDPv4", **local)
     env = dict(recorder_environment(domain, prefix), **local)
+    if lio_threads is not None:
+        if type(lio_threads) is not int or lio_threads < 1:
+            raise ValueError("原始前端线程上限无效")
+        # 资源上限与源采集一致。不得改动播放器、记录进程、机器人策略或估计器参数。
+        for name in ("OMP_THREAD_LIMIT", "OMP_NUM_THREADS", "OPENCV_FOR_THREADS_NUM"):
+            clock[name] = str(lio_threads)
     return clock, env
 
 
 def _play(source, folder, domain, prefix, meta):
-    clock, env = _playback_environments(folder, domain, prefix)
+    clock, env = _playback_environments(folder, domain, prefix, meta["lio_threads"])
     # 播放器遇到未注册的自定义消息只警告并跳过。提前核对包路径，避免缺扫描时图像队列溢出。
     package = subprocess.check_output(["ros2", "pkg", "prefix", "dynanav_sensor_msgs"], env=env, text=True)
     if Path(package.strip()).resolve() != (prefix / "install/ros").resolve():
@@ -61,13 +54,15 @@ def _play(source, folder, domain, prefix, meta):
                 "--config-dir", str(folder / "config"), "--capture-result", str(folder / "config/camera.json"),
                 "--observer-namespace", NAMESPACE, "--output-dir", str(observer), "--lidar-topic", LIDAR,
                 "--parameter-override", str(folder / "config/handoff.yaml")]
+    if meta.get("lio_cpu") is not None:
+        frontend.extend(["--mapper-cpu", str(meta["lio_cpu"])])
     record = ["ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "134217728",
               "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
               "-o", str(folder / "estimates"), "--topics", *OUTPUTS]
     play = ["ros2", "bag", "play", str(source / "sensors"), "--disable-keyboard-controls",
             "--delay", "2", "--read-ahead-queue-size", "256", "--topics", *INPUTS]
     meta.update(commands=[frontend, record, play])
-    with _child(frontend, folder / "observer.log", clock, signal.SIGTERM) as mapper:
+    with managed_child(frontend, folder / "observer.log", clock, signal.SIGTERM) as mapper:
         deadline = time.monotonic() + 30
         while not (observer / "ready.json").is_file():
             _live(mapper)
@@ -75,12 +70,15 @@ def _play(source, folder, domain, prefix, meta):
                 raise RuntimeError("原生前端未就绪")
             time.sleep(0.1)
         launch = load_json(observer / "launch.json")
+        if meta.get("lio_cpu") is not None:
+            record_affinity(observer, meta["lio_cpu"])
         if (launch["ground_truth_input"] or launch["navigation_command_output"]
                 or {launch["clock_input"], *launch["sensor_inputs"]} != set(INPUTS)):
             raise ValueError("原生前端订阅与只读回放不符")
-        meta["same_runtime"] = {k: launch[k] == digest for k, digest in meta["original"].items()}
-        with _child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
-            with _child(play, folder / "player.log", env, signal.SIGINT) as reader:
+        old = load_json(source / "native/observer/launch.json")
+        meta["same_runtime"] = runtime_checks(old, launch)
+        with managed_child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
+            with managed_child(play, folder / "player.log", env, signal.SIGINT) as reader:
                 while reader.poll() is None:
                     _live(mapper, writer)
                     time.sleep(0.1)
@@ -113,7 +111,12 @@ def _freeze_input(source, config):
     return {k: old[k] for k in ("core_sha256", "runner_sha256", "parameter_sha256", "camera_config_sha256")}
 
 
-def replay(source: Path, domain: int, prefix: Path):
+def replay_budget(camera_frames, *, indexed_views=False):
+    """实录 1581 对的四路估计与索引单帧未压缩峰值 1290658 字节。索引模式按 2 MiB 估并另留 2 GiB。"""
+    return 2 * 1024**3 + camera_frames * (2 if indexed_views else 4) * 1024**2
+
+
+def replay(source: Path, domain: int, prefix: Path, *, indexed_views=False):
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
     runs = root / "runs/street-game-simulation"
@@ -121,29 +124,39 @@ def replay(source: Path, domain: int, prefix: Path):
     source.relative_to(runs)
     require_free_domain(domain)
     ref = load_json(source / "manifest.json")
+    require_cpu(ref.get("lio_cpu"))
+    if ref.get("lio_cpu") is not None:
+        if sha256_file(source / "native/observer/affinity.json") != ref["mapper_affinity_sha256"]:
+            raise ValueError("在线前端亲和性收据被改动")
     audit = load_json(source / "audit.json")
     if (ref["status"] != "recorded" or not ref.get("native_os1") or not audit["complete"]
             or not all(t in audit["stamps"] for t in INPUTS)):
         raise ValueError("只接受完整封存的原生传感器包")
-    files = {p.name: dict(bytes=p.stat().st_size, sha256=sha256_file(p)) for p in (source / "sensors").glob("*.mcap")}
+    online_receipt(source, ref)
+    source_index = bag_index(source / "sensors")
+    files = mcap_inventory(source / "sensors")
     if not files or files != audit["files"]:
         raise ValueError("原始录包已改变")
-    check_volume(root, 2 * 1024**3 + audit["stamps"][RGB]["received"] * 4 * 1024**2)
+    check_volume(root, replay_budget(audit["stamps"][RGB]["received"], indexed_views=indexed_views))
     folder = runs / datetime.now(timezone.utc).strftime("replay-%Y%m%dT%H%M%S.%fZ")
     folder.mkdir()
     print(folder, flush=True)
     manifest = folder / "manifest.json"
     meta = freeze(folder)
     meta.update(source_bag=source.name + "/sensors", source_commit=ref["commit"], files=files,
+                source_receipt=source_receipt(source), sensor_metadata_sha256=source_index,
                 calibration="config/camera.json", ground_truth=None, ros_domain_id=domain, sensors=INPUTS,
-                estimates="estimates/", clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
+                estimates="estimates/", lio_threads=ref.get("lio_threads"), lio_cpu=ref.get("lio_cpu"),
+                clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
                 frames="原生 LIO 同戳云和位姿，后视觉位姿与状态只作独立核查")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         meta["original"] = _freeze_input(source, folder / "config")
         _play(source, folder, domain, prefix.resolve(), meta)
-        meta["comparison"] = review(source, folder, audit)
-        meta.update(status="replayed", fast_livo_complete_scan=True)
+        meta["comparison"] = review(source, folder, audit, indexed_views=indexed_views)
+        evidence = input_evidence(source / "native", folder)
+        meta.update(status="replayed", fast_livo_complete_scan=True, input_evidence=evidence,
+                    same_input_comparable=evidence["same_input_comparable"])
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise

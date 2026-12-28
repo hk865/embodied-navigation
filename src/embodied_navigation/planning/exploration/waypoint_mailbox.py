@@ -248,6 +248,36 @@ def build_request(
     return payload
 
 
+class LegSuperseded(RuntimeError):
+    """避险协作者观察到的目标已被操作者撤销、替换或排队覆盖。"""
+
+
+def exclusive_goto(observation, *, run_id, pose_source, action_epoch):
+    """只有已接收且没有排队者的同代航点才能由单段协作者撤销。暂停不等于释放航点。"""
+    if (not isinstance(observation, dict) or type(observation.get("protocol_version")) is not int
+            or observation["protocol_version"] != PROTOCOL_VERSION or observation.get("run_id") != run_id
+            or observation.get("pose_source") != pose_source or observation.get("no_gt_pose_used") is not True
+            or observation.get("status") not in ("tracking", "hold")
+            or type(action_epoch) is not int or action_epoch < 0):
+        return None
+    active = observation.get("waypoints")
+    if (not isinstance(active, dict) or active.get("active_action") != "goto"
+            or type(active.get("active_seq")) is not int or active["active_seq"] <= 0
+            or type(active.get("queued")) is not int or active["queued"] != 0
+            or any(type(active.get(k)) is not int or active[k] != action_epoch
+                   for k in ("current_epoch", "active_action_epoch"))):
+        return None
+    return active["active_seq"]
+
+
+def _require_local_leg_paths(mailbox):
+    """各场次末级目录可能同名。在开锁、读取代次及投递前拒绝跨目录重定向。"""
+    targets = (lock_path_for(mailbox), state_path_for(mailbox), inbox_dir_for(mailbox),
+               mailbox / "observation.json", mailbox / "receipts.jsonl", mailbox / "request.json")
+    if mailbox.absolute() != mailbox.resolve() or any(path.is_symlink() for path in targets):
+        raise ValueError("定向撤销仅允许本场次的原生邮箱")
+
+
 def submit(
     mailbox: str | Path,
     *,
@@ -257,8 +287,9 @@ def submit(
     pose_source: str | None = None,
     run_id: str | None = None,
     extra: dict[str, Any] | None = None,
+    cancel_if_last: int | None = None,
 ) -> dict[str, Any]:
-    """Serialize seq allocation and write both the ordered inbox entry and request.json."""
+    """在同一把写锁内分配序号并投递。指定目标的取消不能误清除后来排队的新指令。"""
     mailbox_path = Path(mailbox)
     if not mailbox_path.is_dir():
         raise FileNotFoundError(f"mailbox does not exist: {mailbox_path}")
@@ -269,10 +300,21 @@ def submit(
         if frozen_ceiling is not None:
             resolved_extra["max_yaw_rate_rps"] = frozen_ceiling
 
+    if cancel_if_last is not None:
+        if action != "cancel" or type(cancel_if_last) is not int or cancel_if_last <= 0:
+            raise ValueError("定向撤销仅接受一个正整数航点序号")
+        _require_local_leg_paths(mailbox_path)
     with lock_path_for(mailbox_path).open("a+", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
+            if cancel_if_last is not None:
+                _require_local_leg_paths(mailbox_path)
             seq = _next_sequence_unlocked(mailbox_path)
+            if cancel_if_last is not None:
+                active = exclusive_goto(read_observation(mailbox_path), run_id=run_id, pose_source=pose_source,
+                                        action_epoch=resolved_extra.get("action_epoch"))
+                if seq != cancel_if_last + 1 or run_id != run_id_for(mailbox_path) or active != cancel_if_last:
+                    raise LegSuperseded("已结算或出现后续动作，不撤销")
             payload = build_request(
                 seq=seq,
                 action=action,
@@ -283,6 +325,9 @@ def submit(
                 created_wall_s=time.perf_counter(),
                 extra=resolved_extra or None,
             )
+            if cancel_if_last is not None:
+                _require_local_leg_paths(mailbox_path)
+                payload["pose_source"] = pose_source
             payload["delivery"] = "inbox"
             inbox_dir = inbox_dir_for(mailbox_path)
             inbox_dir.mkdir(parents=True, exist_ok=True)

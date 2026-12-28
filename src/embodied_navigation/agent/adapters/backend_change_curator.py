@@ -60,6 +60,28 @@ _VALID_CHANNELS = frozenset(
     ("medical_emergency", "security_dispatch", "facility_maintenance", "operator")
 )
 _VALID_SEVERITIES = frozenset(("info", "warning", "critical"))
+_VALID_BENIGN_ACTIVITIES = frozenset(
+    (
+        "系鞋带",
+        "弯腰捡拾",
+        "坐下休息",
+        "长椅旁有包",
+        "本人放包",
+        "本人取包",
+        "拍照",
+        "交谈",
+        "招手",
+        "拉伸",
+        "看时间",
+        "驻足观看",
+        "通过路口",
+        "排队",
+        "取包（归属未确认）",
+    )
+)
+_VALID_BEARING_VIEWS = frozenset(("左前方", "正前方", "右前方"))
+_SHIFT_DX_CANDIDATES = (-12, -8, -4, 0, 4, 8, 12)
+_SHIFT_DY_CANDIDATES = (-4, 0, 4)
 
 _CURATOR_SYSTEM_PROMPT = (
     "你是具身巡逻机器人的后台视觉时序变化研判器。"
@@ -81,6 +103,13 @@ _CURATOR_SYSTEM_PROMPT = (
     "- hazard_or_blockage：新增积液/散落障碍/通道阻塞或物理安全隐患。"
     "设 contact_channel=\"facility_maintenance\"。\n"
     "若为 none 或 routine_pedestrian，contact_channel 必须为 null 且 request_safety_hold=false。\n"
+    "附加零剧透观察字段（仅填客观可见内容，不确定则留空串 \"\"）："
+    "benign_activity（日常非异常动作可填 \"系鞋带\"|\"弯腰捡拾\"|\"坐下休息\"|\"长椅旁有包\"|\"本人放包\"|\"本人取包\"|"
+    "\"拍照\"|\"交谈\"|\"招手\"|\"拉伸\"|\"看时间\"|\"驻足观看\"|\"通过路口\"|\"排队\"|\"取包（归属未确认）\"，否则 \"\"）、"
+    "bearing_view（\"左前方\"|\"正前方\"|\"右前方\"，或 \"\"）、"
+    "actor_clothing（当事人配饰、上装、裤装、鞋等顿号分隔，无则 \"\"）、"
+    "helper_clothing（近身蹲下查看倒地者人员衣着，无则 \"\"）、"
+    "outcome_note（片段末可见结局，如 \"已起身站稳\"|\"第三人携包离开原位\"|\"箱体落地后静止\"，无则 \"\"）。\n"
     "请输出简洁的过去片段总结 summary，并只回复 1 个紧凑 JSON 对象：\n"
     '{"change_kind":"none"|"routine_pedestrian"|"person_fall"|"item_removed_or_displaced"|"hazard_or_blockage",'
     '"severity":"info"|"warning"|"critical",'
@@ -89,7 +118,12 @@ _CURATOR_SYSTEM_PROMPT = (
     '"contact_channel":null|"medical_emergency"|"security_dispatch"|"facility_maintenance"|"operator",'
     '"contact_message":"派单或联络内容（含位置与可读文字）",'
     '"request_safety_hold":false,'
-    '"confidence":0.0}'
+    '"confidence":0.0,'
+    '"benign_activity":"",'
+    '"bearing_view":"",'
+    '"actor_clothing":"",'
+    '"helper_clothing":"",'
+    '"outcome_note":""}'
 )
 
 
@@ -249,10 +283,38 @@ def _extract_estimated_pose_xyz(
     return [round(v, 3) for v in vals]
 
 
+def _aligned_abs_diff(ref_gray: np.ndarray, cur_gray: np.ndarray) -> np.ndarray:
+    """在离散二维整数平移网格上取重叠区中位绝对差最小位移，抑制转向背景视差。"""
+    h, w = ref_gray.shape
+    best_score = float("inf")
+    best_norm = 10**6
+    best_diff: np.ndarray | None = None
+    for dy in _SHIFT_DY_CANDIDATES:
+        ref_y0 = max(0, -dy)
+        ref_y1 = h - max(0, dy)
+        cur_y0 = max(0, dy)
+        cur_y1 = h - max(0, -dy)
+        for dx in _SHIFT_DX_CANDIDATES:
+            ref_x0 = max(0, -dx)
+            ref_x1 = w - max(0, dx)
+            cur_x0 = max(0, dx)
+            cur_x1 = w - max(0, -dx)
+            ov_diff = np.abs(cur_gray[cur_y0:cur_y1, cur_x0:cur_x1] - ref_gray[ref_y0:ref_y1, ref_x0:ref_x1])
+            score = float(np.median(ov_diff))
+            norm = abs(dx) + abs(dy)
+            if score < best_score - 1e-7 or (abs(score - best_score) <= 1e-7 and norm < best_norm):
+                best_score = score
+                best_norm = norm
+                aligned = np.zeros((h, w), dtype=np.float32)
+                aligned[ref_y0:ref_y1, ref_x0:ref_x1] = ov_diff
+                best_diff = aligned
+    return best_diff if best_diff is not None else np.abs(cur_gray - ref_gray)
+
+
 def compute_episode_motion_roi(
     frames: Sequence[_SensorFrame],
 ) -> tuple[tuple[float, float, float, float], dict[str, Any]]:
-    """聚合窗口内相对首帧的 `6×8` 斑块最大变化热力图，定位 `2×2` 主变化区与运动统计。"""
+    """先做轻量 2D 平移对齐补偿自车视差，再聚合 `6×8` 斑块热力图定位主变化区。"""
     default_half = _ROI_BOX_SIZE * 0.5
     default_box = (
         round(0.5 - default_half, 4),
@@ -278,7 +340,7 @@ def compute_episode_motion_roi(
         indexing="ij",
     )
     for frame in frames[1:]:
-        diff = np.abs(frame.gray - f_before.gray).reshape(_PATCH_ROWS, cell_h, _PATCH_COLS, cell_w)
+        diff = _aligned_abs_diff(f_before.gray, frame.gray).reshape(_PATCH_ROWS, cell_h, _PATCH_COLS, cell_w)
         patch = diff.mean(axis=(1, 3))
         heat = np.maximum(heat, patch)
         total_e = float(patch.sum())
@@ -391,6 +453,11 @@ def parse_curator_finding(raw_text: str | None) -> dict[str, Any]:
             "contact_message": "",
             "request_safety_hold": False,
             "confidence": 0.0,
+            "benign_activity": "",
+            "bearing_view": "",
+            "actor_clothing": "",
+            "helper_clothing": "",
+            "outcome_note": "",
             "parse_ok": False,
         }
 
@@ -399,6 +466,20 @@ def parse_curator_finding(raw_text: str | None) -> dict[str, Any]:
         kind = "none"
     summary = str(obj.get("summary") or "").strip()[:240]
     signage_text = str(obj.get("signage_text") or "").strip()[:120]
+    raw_benign = str(obj.get("benign_activity") or "").strip()
+    benign_activity = raw_benign if raw_benign in _VALID_BENIGN_ACTIVITIES else ""
+    raw_bearing = str(obj.get("bearing_view") or "").strip()
+    bearing_view = raw_bearing if raw_bearing in _VALID_BEARING_VIEWS else ""
+    actor_clothing = str(obj.get("actor_clothing") or "").strip()[:120]
+    helper_clothing = str(obj.get("helper_clothing") or "").strip()[:120]
+    outcome_note = str(obj.get("outcome_note") or "").strip()[:120]
+    obs_fields = {
+        "benign_activity": benign_activity,
+        "bearing_view": bearing_view,
+        "actor_clothing": actor_clothing,
+        "helper_clothing": helper_clothing,
+        "outcome_note": outcome_note,
+    }
     raw_conf = obj.get("confidence", 0.0)
     try:
         conf = float(raw_conf) if not isinstance(raw_conf, bool) else 0.0
@@ -416,6 +497,7 @@ def parse_curator_finding(raw_text: str | None) -> dict[str, Any]:
             "contact_message": "",
             "request_safety_hold": False,
             "confidence": round(conf, 3),
+            **obs_fields,
             "parse_ok": True,
         }
 
@@ -459,6 +541,7 @@ def parse_curator_finding(raw_text: str | None) -> dict[str, Any]:
         "contact_message": contact_msg or (summary or kind),
         "request_safety_hold": hold_flag,
         "confidence": round(conf, 3),
+        **obs_fields,
         "parse_ok": True,
     }
 
@@ -554,7 +637,7 @@ class BackendChangeCurator:
                 provider=provider,
                 model=model,
                 timeout_s=self.timeout_s,
-                max_tokens=360,
+                max_tokens=480,
                 temperature=0.0,
                 supports_vision=True,
                 stream=True,
@@ -1074,7 +1157,7 @@ class BackendChangeCurator:
                 {"role": "system", "content": _CURATOR_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
-            "max_tokens": 360,
+            "max_tokens": 480,
             "temperature": 0.0,
             "stream": True,
         }
@@ -1090,20 +1173,26 @@ class BackendChangeCurator:
             with self._stats_lock:
                 self._analyses_errors += 1
             return
-        try:
-            raw_text = self._transport.complete(
-                payload,
-                deadline=time.monotonic() + self.timeout_s,
-                is_complete=lambda txt: _extract_json_object(txt) is not None,
-            )
-        except Exception as exc:
-            with self._stats_lock:
-                if _is_timeout_exc(exc):
-                    self._analyses_timeouts += 1
-                else:
-                    self._analyses_errors += 1
-            _logger.warning("后台变化研判请求失败 (win=%d): %s", meta["win_id"], type(exc).__name__)
-            return
+        raw_text = ""
+        for attempt in range(2):
+            try:
+                raw_text = self._transport.complete(
+                    payload,
+                    deadline=time.monotonic() + self.timeout_s,
+                    is_complete=lambda txt: _extract_json_object(txt) is not None,
+                )
+                break
+            except Exception as exc:
+                if _is_timeout_exc(exc) and attempt == 0:
+                    _logger.warning("后台变化研判请求超时，快速重试一次 (win=%d)", meta["win_id"])
+                    continue
+                with self._stats_lock:
+                    if _is_timeout_exc(exc):
+                        self._analyses_timeouts += 1
+                    else:
+                        self._analyses_errors += 1
+                _logger.warning("后台变化研判请求失败 (win=%d): %s", meta["win_id"], type(exc).__name__)
+                return
 
         finding = parse_curator_finding(raw_text)
         kind = str(finding["change_kind"])
@@ -1117,6 +1206,11 @@ class BackendChangeCurator:
             "change_kind": kind,
             "summary": str(finding["summary"]),
             "signage_text": str(finding["signage_text"]),
+            "benign_activity": str(finding.get("benign_activity") or ""),
+            "bearing_view": str(finding.get("bearing_view") or ""),
+            "actor_clothing": str(finding.get("actor_clothing") or ""),
+            "helper_clothing": str(finding.get("helper_clothing") or ""),
+            "outcome_note": str(finding.get("outcome_note") or ""),
             "notify_s2": notify_s2,
             "evidence_ref": str(strip_path),
             "roi_evidence_ref": roi_ref,

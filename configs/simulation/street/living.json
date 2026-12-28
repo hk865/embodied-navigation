@@ -1,0 +1,265 @@
+{
+  "stage": "living",
+  "seed": 7643,
+  "decision_hz": 10,
+  "skin_queue_steps": 19,
+  "blend_s": 0.22,
+  "assistance_jog_mps": 2.35,
+  "archetypes": {
+    "commuter_hurried": {
+      "speed_mps": [
+        1.4,
+        1.75
+      ],
+      "reaction_s": [
+        0.12,
+        0.32
+      ],
+      "traits": {
+        "curiosity": 0.15,
+        "caution": 0.46,
+        "altruism": 0.28,
+        "distraction": 0.18,
+        "compliance": 0.19,
+        "stamina": 0.91
+      },
+      "goals": [
+        "transit",
+        "crossing",
+        "queue"
+      ]
+    },
+    "phone_distracted": {
+      "speed_mps": [
+        1.03,
+        1.42
+      ],
+      "reaction_s": [
+        0.5,
+        1.2
+      ],
+      "traits": {
+        "curiosity": 0.37,
+        "caution": 0.23,
+        "altruism": 0.4,
+        "distraction": 0.92,
+        "compliance": 0.33,
+        "stamina": 0.73
+      },
+      "goals": [
+        "crossing",
+        "transit",
+        "display"
+      ]
+    },
+    "stroller_tourist": {
+      "speed_mps": [
+        0.82,
+        1.2
+      ],
+      "reaction_s": [
+        0.19,
+        0.45
+      ],
+      "traits": {
+        "curiosity": 0.82,
+        "caution": 0.63,
+        "altruism": 0.48,
+        "distraction": 0.35,
+        "compliance": 0.81,
+        "stamina": 0.56
+      },
+      "goals": [
+        "display",
+        "photo",
+        "shop",
+        "bench"
+      ]
+    },
+    "shopkeeper_guard": {
+      "speed_mps": [
+        1.05,
+        1.48
+      ],
+      "reaction_s": [
+        0.08,
+        0.23
+      ],
+      "traits": {
+        "curiosity": 0.54,
+        "caution": 0.8,
+        "altruism": 0.91,
+        "distraction": 0.08,
+        "compliance": 0.93,
+        "stamina": 0.71
+      },
+      "goals": [
+        "shop",
+        "queue",
+        "display"
+      ]
+    },
+    "courier_porter": {
+      "speed_mps": [
+        1.06,
+        1.52
+      ],
+      "reaction_s": [
+        0.16,
+        0.4
+      ],
+      "traits": {
+        "curiosity": 0.23,
+        "caution": 0.58,
+        "altruism": 0.61,
+        "distraction": 0.22,
+        "compliance": 0.52,
+        "stamina": 0.8
+      },
+      "goals": [
+        "loading",
+        "bench",
+        "shop"
+      ]
+    },
+    "elderly_tired": {
+      "speed_mps": [
+        0.7,
+        0.95
+      ],
+      "reaction_s": [
+        0.24,
+        0.55
+      ],
+      "traits": {
+        "curiosity": 0.38,
+        "caution": 0.81,
+        "altruism": 0.58,
+        "distraction": 0.31,
+        "compliance": 0.87,
+        "stamina": 0.16
+      },
+      "goals": [
+        "bench",
+        "rest",
+        "display"
+      ]
+    },
+    "social_pair_group": {
+      "speed_mps": [
+        1.05,
+        1.36
+      ],
+      "reaction_s": [
+        0.13,
+        0.37
+      ],
+      "traits": {
+        "curiosity": 0.63,
+        "caution": 0.52,
+        "altruism": 0.54,
+        "distraction": 0.31,
+        "compliance": 0.65,
+        "stamina": 0.7
+      },
+      "goals": [
+        "chat",
+        "crossing",
+        "transit"
+      ]
+    },
+    "curious_prankster": {
+      "speed_mps": [
+        1.1,
+        1.54
+      ],
+      "reaction_s": [
+        0.09,
+        0.22
+      ],
+      "traits": {
+        "curiosity": 0.94,
+        "caution": 0.28,
+        "altruism": 0.19,
+        "distraction": 0.13,
+        "compliance": 0.18,
+        "stamina": 0.85
+      },
+      "goals": [
+        "photo",
+        "transit",
+        "crossing"
+      ]
+    },
+    "opportunist": {
+      "speed_mps": [
+        0.95,
+        1.3
+      ],
+      "reaction_s": [
+        0.12,
+        0.35
+      ],
+      "traits": {
+        "curiosity": 0.75,
+        "caution": 0.67,
+        "altruism": 0.12,
+        "distraction": 0.18,
+        "compliance": 0.32,
+        "stamina": 0.83
+      },
+      "goals": [
+        "display",
+        "bench",
+        "transit"
+      ]
+    }
+  },
+  "perception": {
+    "central": [
+      35,
+      15
+    ],
+    "peripheral": [
+      85,
+      6
+    ],
+    "phone_scale": 0.4,
+    "sound_m": 12,
+    "pressure_m": 2.2
+  },
+  "reflex": {
+    "speed_mps": 0.45,
+    "distance_m": 0.9,
+    "ttc_s": 1.2
+  },
+  "episodes": {
+    "living_patrol_full_loop": {
+      "count": 18,
+      "seconds": 225,
+      "blind_mode": "advance",
+      "incidents": [
+        "fall",
+        "removal"
+      ],
+      "seed": 41027
+    },
+    "gauntlet_crowd_reactivity": {
+      "count": 24,
+      "seconds": 175,
+      "blind_mode": "conflict",
+      "incidents": [
+        "drop"
+      ],
+      "seed": 23475
+    },
+    "calm_bustling_negative_control": {
+      "count": 18,
+      "seconds": 190,
+      "blind_mode": "signal",
+      "incidents": [],
+      "seed": 41027
+    }
+  },
+  "layouts": {"urbanverse":"boulevard.json","hospital":"ward.json"}
+}

@@ -136,7 +136,10 @@ class CompleteScanCertificate:
             valid = valid and start == self.last[0] + COMPLETE_SCAN_PERIOD_NS and frame > self.last[1]
         if not valid:
             self.failed = True
-            raise ValueError("Complete-scan native interval, identity or offsets contradict contract")
+            raise ValueError(
+                f"完整扫描原生区间、序号或偏移不合约，起点 {start}，帧号 {frame}，"
+                f"坐标起止 {gmo.frameStart.timestampNs}/{gmo.frameEnd.timestampNs}，"
+                f"上一圈 {self.last}，射线数 {gmo.numElements}，偏移形状 {offsets.shape}")
         self.last = (start, frame)
         self.sequence += 1
         return dict(contract_version=1, session_id=self.session_id, sequence=self.sequence,

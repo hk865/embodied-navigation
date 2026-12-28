@@ -77,27 +77,34 @@ def _porter(stage, create, cfg, keep):
     return {"Porter": (sk, motion)}
 
 
-def _parcel(stage, path, cfg, skin, keep, receipt):
-    """真实道具的刚性握持约束。抬起前始终坐落于同一长椅，运动由手指关节决定。"""
+def create_parcel(stage, key, path, scale):
+    """将原生道具包围盒中心与运动刚体原点对齐，保持米制缩放。"""
     from pxr import Gf, UsdGeom, UsdPhysics
 
-    node = UsdGeom.Xform.Define(stage, "/Parcel")
-    shift = node.AddTranslateOp()
-    heading = node.AddRotateZOp()
-    scaled = UsdGeom.Xform.Define(stage, "/Parcel/Scale")
-    scaled.AddScaleOp().Set(Gf.Vec3f(cfg["scale"]))
-    pivot = UsdGeom.Xform.Define(stage, "/Parcel/Scale/Center")
-    bag = stage.DefinePrim("/Parcel/Scale/Center/Bag")
+    node = UsdGeom.Xform.Define(stage, key)
+    scaled = UsdGeom.Xform.Define(stage, key + "/Scale")
+    scaled.AddScaleOp().Set(Gf.Vec3f(scale))
+    pivot = UsdGeom.Xform.Define(stage, key + "/Scale/Center")
+    bag = stage.DefinePrim(key + "/Scale/Center/Bag")
     bag.GetReferences().AddReference(str(path))
     box = UsdGeom.BBoxCache(0, ["default", "render"]).ComputeUntransformedBound(bag).ComputeAlignedRange()
     pivot.AddTranslateOp().Set(-box.GetMidpoint())
     UsdPhysics.RigidBodyAPI.Apply(node.GetPrim()).CreateKinematicEnabledAttr(True)
+    return node, np.asarray(box.GetSize()) * scale
+
+
+def _parcel(stage, path, cfg, skin, keep, receipt):
+    """真实道具的刚性握持约束。抬起前始终坐落于同一长椅，运动由手指关节决定。"""
+    from pxr import Gf
+
+    node, extent = create_parcel(stage, "/Parcel", path, cfg["scale"])
+    shift = node.AddTranslateOp()
+    heading = node.AddRotateZOp()
     hands = np.stack([_hand_pair(skin, t) for t in range(cfg["frames"])])
     grips = hands.mean(axis=1)
     across = hands[:, 0] - hands[:, 1]
     yaw = np.rad2deg(np.unwrap(np.arctan2(across[:, 1], across[:, 0])))
     initial = np.array(cfg["seat_m"], dtype=float)
-    extent = np.asarray(box.GetSize()) * cfg["scale"]
     initial[2] += extent[2] / 2
     start = cfg["grip_frame"]
     for t in range(cfg["frames"]):

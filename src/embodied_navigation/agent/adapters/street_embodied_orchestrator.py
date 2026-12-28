@@ -18,6 +18,11 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
     ingest_s2_curation_and_intent,
     resolve_thinking_options,
 )
+from embodied_navigation.agent.adapters.living_patrol_exam import (
+    answer_living_patrol_questionnaire,
+    export_living_alarm_reports,
+    run_living_scorecard_subprocess,
+)
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.runtime.hedged_fast_dispatch import (
     HedgedDispatchConfig,
@@ -26,11 +31,17 @@ from embodied_navigation.agent.runtime.hedged_fast_dispatch import (
 from embodied_navigation.agent.runtime.llm_transport import RequestCancelToken
 from embodied_navigation.agent.runtime.sentinel_transport import FastSentinelClient
 from embodied_navigation.common.llm_config import LlmClientConfig, PROVIDER_PRESETS
-from embodied_navigation.common.runtime_io import atomic_write_json, read_json
+from embodied_navigation.common.runtime_io import atomic_write_json, load_json, read_json
 from embodied_navigation.planning.exploration import waypoint_mailbox
+from embodied_navigation.project import project_root
 
 _DEFAULT_POSE_WAIT_S = 55.0
 _SENTINEL_TIMEOUT_S = 8.0
+_LIVING_TARGET_TRAVEL_M: dict[str, float] = {
+    "living_patrol_full_loop": 55.0,
+    "gauntlet_crowd_reactivity": 30.0,
+    "calm_bustling_negative_control": 30.0,
+}
 
 
 def _contains_json_object(raw_text: str) -> bool:
@@ -129,6 +140,8 @@ def build_hedged_street_runner(
     preemption_min_hits: int = 2,
     fast_selector_hz: float = 2.5,
     target_label: str | None = None,
+    curator_cooldown_s: float = 6.0,
+    target_travel_m: float | None = None,
 ) -> Phase5EmbodiedLiveRunner:
     """构建带阶梯对冲 S1 快选、`direction12` 动作集与 VLM OCR 的街区闭环运行器。"""
     run_dir = Path(native_run_dir).resolve()
@@ -225,6 +238,7 @@ def build_hedged_street_runner(
         pose_source=pose_source,
         provider=provider,
         model=sentinel_model,
+        cooldown_s=curator_cooldown_s,
     )
     runner = Phase5EmbodiedLiveRunner(
         run_dir,
@@ -243,6 +257,7 @@ def build_hedged_street_runner(
         opening_scan=opening_scan,
         hedged_dispatcher=dispatcher,
         fast_action_schema="direction12",
+        target_travel_m=target_travel_m,
         backend_curator=backend_curator,
     )
     if runner.bridge.fast_probe is not None:
@@ -305,16 +320,30 @@ def _send_fallback_stop(capture_dir: Path, pose_source: str = "livo_post_vio") -
         return {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def _resolve_living_seconds(living: str) -> int:
+    """从 `configs/simulation/street/living.json` 读取指定活体关卡的默认时长。"""
+    spec = load_json(project_root() / "configs/simulation/street/living.json")
+    return int(spec["episodes"][living]["seconds"])
+
+
 def run_single_prompt_street_episode(
     *,
     task_instruction: str,
     domain: int,
-    seconds: int,
+    seconds: int | None,
     speed: float,
     scan_prefix: Path,
     lio_prefix: Path,
     urbanverse: Path | None = None,
     storefront: Path | None = None,
+    living: str | None = None,
+    bank: Path | None = None,
+    population: int | None = None,
+    seed: int | None = None,
+    patrol_until: float | None = None,
+    lio_threads: int | None = None,
+    imu_profile: Path | None = None,
+    operator_resolution_m: float | None = None,
     isaac_root: Path | None = None,
     max_steps: int = 5,
     opening_scan: bool = False,
@@ -326,6 +355,30 @@ def run_single_prompt_street_episode(
 ) -> dict[str, Any]:
     """启动原生街区/医院仿真并挂载单指令 S0/S1/S2 具身智能体完成闭环。"""
     from embodied_navigation.simulation.street import native
+
+    eff_seconds = (
+        int(seconds)
+        if seconds is not None
+        else (_resolve_living_seconds(living) if living else 150)
+    )
+    eff_operator_res = operator_resolution_m
+    eff_lio_threads = lio_threads
+    eff_imu_profile = imu_profile
+    eff_curator_cooldown_s = 6.0
+    eff_step_timeout_s = 55.0
+    eff_target_travel_m: float | None = None
+    if living:
+        if eff_operator_res is None:
+            eff_operator_res = 0.12
+        if eff_lio_threads is None:
+            eff_lio_threads = 1
+        if eff_imu_profile is None:
+            default_bias = project_root() / "configs/simulation/street/estimate_bias.json"
+            if default_bias.is_file():
+                eff_imu_profile = default_bias
+        eff_curator_cooldown_s = 2.4
+        eff_step_timeout_s = 26.0
+        eff_target_travel_m = _LIVING_TARGET_TRAVEL_M.get(living, 30.0)
 
     episode_holder: dict[str, Any] = {}
 
@@ -358,7 +411,10 @@ def run_single_prompt_street_episode(
                 pose_source=pose_source,
                 max_hedges=max_hedges,
                 stagger_ms=stagger_ms,
+                step_timeout_s=eff_step_timeout_s,
                 opening_scan=opening_scan,
+                curator_cooldown_s=eff_curator_cooldown_s,
+                target_travel_m=eff_target_travel_m,
             )
             agent_report = runner.run(max_steps=max_steps)
             stop_sent_by_runner = True
@@ -377,6 +433,23 @@ def run_single_prompt_street_episode(
                     "stop_receipt": agent_report.get("stop_receipt"),
                 }
             )
+            if living:
+                # 终局报警与问卷异常不得阻断正常停车回执及录包审计。
+                try:
+                    reports = export_living_alarm_reports(episode_dir, agent_report, float(eff_seconds))
+                    summary["living_reports_count"] = len(reports)
+                except Exception as exam_exc:
+                    summary["living_reports_error"] = f"{type(exam_exc).__name__}: {exam_exc}"
+                try:
+                    answers = answer_living_patrol_questionnaire(
+                        episode_dir,
+                        agent_report,
+                        provider=provider,
+                        model=planner_model,
+                    )
+                    summary["living_answers_keys"] = sorted(answers)
+                except Exception as exam_exc:
+                    summary["living_answers_error"] = f"{type(exam_exc).__name__}: {exam_exc}"
             return summary
         except Exception as exc:
             summary["error"] = f"{type(exc).__name__}: {exc}"
@@ -388,21 +461,40 @@ def run_single_prompt_street_episode(
 
     ok = native.run_go2(
         domain=domain,
-        seconds=seconds,
+        seconds=eff_seconds,
         speed=speed,
         scan_prefix=scan_prefix,
         lio_prefix=lio_prefix,
         urbanverse=urbanverse,
         storefront=storefront,
         isaac_root=isaac_root,
+        living=living,
+        bank=bank,
+        population=population,
+        seed=seed,
+        patrol_until=patrol_until,
+        lio_threads=eff_lio_threads,
+        imu_profile=eff_imu_profile,
+        operator_resolution_m=eff_operator_res,
         agent_runner=_agent_runner,
     )
     episode_dir_str = episode_holder.get("episode_dir")
     out: dict[str, Any] = {"episode_dir": episode_dir_str, "ok": bool(ok)}
     if episode_dir_str:
-        saved = read_json(Path(episode_dir_str) / "embodied_agent_summary.json")
+        ep_dir = Path(episode_dir_str)
+        saved = read_json(ep_dir / "embodied_agent_summary.json")
         if isinstance(saved, dict):
             out["summary"] = saved
+        if ok and living:
+            reports_path = ep_dir / "agent_reports.json"
+            answers_path = ep_dir / "agent_answers.json"
+            if reports_path.is_file() and answers_path.is_file():
+                out["living_scorecard"] = run_living_scorecard_subprocess(
+                    ep_dir,
+                    lio_prefix,
+                    reports_path,
+                    answers_path,
+                )
     return out
 
 

@@ -7,6 +7,7 @@
 """
 
 from dataclasses import dataclass
+from time import perf_counter
 
 from embodied_navigation.common.time import float32_sensor_time_tolerance
 
@@ -59,6 +60,36 @@ class Measurement:
     previous_completed_tau: np.ndarray
 
 
+def exposure_step(completed, physics_s, native_clock):
+    """对齐物理时钟上的传感器采样栅格。循环开始前 Kit 已经走了几个安装步。"""
+    return round(physics_s * 200) if native_clock else completed
+
+
+class MountedShutter:
+    """锁存曝光整拍上的安装基座，供同一台原生彩深相机在 OS1 坐标帧时刻绘制。"""
+
+    def __init__(self, camera, receipt):
+        from pxr import UsdGeom
+        from .lidar import COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS
+
+        self.offset = COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS // 5_000_000
+        # 镜头的原始局部安装矩阵始终不变。避免把锁存的父矩阵再乘一次实时基座。
+        mount = camera.GetOrderedXformOps()
+        self.latch = camera.AddTransformOp(opSuffix="exposureBase")
+        camera.SetXformOpOrder([self.latch, *mount], resetXformStack=True)
+        self.receipt = receipt["camera_exposure"] = dict(
+            samples=0, period_steps=20, render_delay_steps=self.offset, source="mounted_base_at_exposure")
+        self.latch.Set(UsdGeom.Xformable(camera.GetPrim().GetParent()).ComputeLocalToWorldTransform(0.))
+
+    def sample(self, tick, pos, rotation):
+        from pxr import Gf
+
+        # Fabric 管理的动态关节基座在 USD 中可能仍是启动姿态。只用当拍物理读回放置相机。
+        self.latch.Set(Gf.Matrix4d(Gf.Matrix3d(*rotation.T.ravel().tolist()), Gf.Vec3d(*pos.tolist())))
+        self.receipt["samples"] += 1
+        self.receipt["last_sample_tick"] = tick
+
+
 class PhysicsStepper:
     """拥有单步 0.005 s 步进及跨步保留的“上一 IMU 样本”状态。
 
@@ -82,9 +113,18 @@ class PhysicsStepper:
         mount,
         sync_usd_for_camera=False,
         capture_render_outputs=None,
+        mirror_at_exposure=False,
+        shutter=None,
     ):
         self.capture_render_outputs = capture_render_outputs
+        self.shutter = shutter
+        self.auto_write = True
         self.sync_usd_for_camera = sync_usd_for_camera
+        self.mirror_at_exposure = mirror_at_exposure and use_fabric and sync_usd_for_camera
+        if self.mirror_at_exposure:
+            self.mirror = receipts.result["usd_exposure_mirror"] = dict(fetches=0, writes=0)
+            self.spans = receipts.result["physics_wall_s"] = dict(
+                simulate=0., fabric=0., fetch=0., explicit_usd=0., render_and_collect=0.)
         self.art = art
         self.experiment = experiment
         self.indices = indices
@@ -97,6 +137,37 @@ class PhysicsStepper:
         self.mount = mount
         self.last_imu_time = None
         self.previous_completed_tau = np.zeros(12)
+
+    def _advance_crowd(self, manager, fabric, settings, step, stride, render, time_before):
+        """初始曝光前沿用原始写回。之后只在曝光步将物理状态自动传播至 USD。"""
+        if step > stride and self.auto_write != render:
+            settings.set_bool("/physics/updateToUsd", render)
+            self.auto_write = render
+        start = perf_counter()
+        # 逐步调用与原生管理器一致的两项操作，分别计时。两者使用同一个步前时戳和步长。
+        dt = manager.get_physics_dt()
+        manager.step(steps=1, update_fabric=False)
+        split = perf_counter()
+        fabric.update(time_before, dt)
+        self.spans["fabric"] += perf_counter() - split
+        self.spans["simulate"] += split - start
+
+    def _sync_results(self, physx, render_tick, *, results_ready=False):
+        """物理与实体视图逐步完成。在线人群的 USD 副本只供曝光使用，运动和接触均直接读物理视图。"""
+        start = perf_counter()
+        # 同步推进返回前已取回结果。重复取回会把整组刚体再传播一遍。
+        if not results_ready:
+            physx.get_physx_simulation_interface().fetch_results()
+        if self.mirror_at_exposure:
+            self.spans["fetch"] += perf_counter() - start
+            self.mirror["fetches"] += int(not results_ready)
+            if not render_tick:
+                return
+            self.mirror["writes"] += 1
+            start = perf_counter()
+        physx.get_physx_interface().update_transformations(False, True, True, False)
+        if self.mirror_at_exposure:
+            self.spans["explicit_usd"] += perf_counter() - start
 
     def step(self, *, iteration, tau, q, qd, contact_state, sensor_rows):
         """执行一步物理并返回测量状态。
@@ -136,12 +207,13 @@ class PhysicsStepper:
         )
         time_before = float(SimulationManager.get_simulation_time())
         steps_before = SimulationManager.get_num_physics_steps()
-        # Keep one 0.005 s physical step per iteration. Legacy RGB-D renders
-        # every 10 steps; tick-controlled RTX/RGB sensors render every 20,
-        # matching their real 10 Hz period instead of waiting for nonexistent
-        # camera frames at 20 Hz.
+        # 仿真每步五毫秒。原生 RTX 每二十步一帧，旧 RGB-D 保留原有二十赫兹。
         render_stride = 20 if self.sync_usd_for_camera else 10
-        render_tick = (i + 1) % render_stride == 0
+        tick = exposure_step(i + 1, time_before + .005, self.mirror_at_exposure)
+        render_tick = tick % render_stride == 0
+        latch_tick = self.shutter is not None and render_tick
+        if self.shutter is not None:
+            render_tick = tick % render_stride == self.shutter.offset
         if render_tick and not self.sync_usd_for_camera:
             rep.orchestrator.step(
                 rt_subframes=1, delta_time=0.005, pause_timeline=False,
@@ -149,13 +221,18 @@ class PhysicsStepper:
             )
         else:
             # RTX由原生管理器推进；避免Replicator再次调度异步物理/渲染帧。
-            SimulationManager.step(steps=1, update_fabric=use_fabric)
+            if self.mirror_at_exposure:
+                import carb.settings
+                import omni.physxfabric
+
+                self._advance_crowd(SimulationManager, omni.physxfabric.get_physx_fabric_interface(),
+                                    carb.settings.get_settings(), tick, render_stride, render_tick, time_before)
+            else:
+                SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
-                omni.physx.get_physx_simulation_interface().fetch_results()
-                omni.physx.get_physx_interface().update_transformations(
-                    False, True, True, False
-                )
+                self._sync_results(omni.physx, render_tick, results_ready=self.mirror_at_exposure)
         if render_tick and self.sync_usd_for_camera:
+            start = perf_counter()
             from isaacsim.core.rendering_manager import RenderingManager
             if self.capture_render_outputs is not None:
                 self.capture_render_outputs()
@@ -165,6 +242,8 @@ class PhysicsStepper:
             RenderingManager.render()
             if self.capture_render_outputs is not None:
                 self.capture_render_outputs()
+            if self.mirror_at_exposure:
+                self.spans["render_and_collect"] += perf_counter() - start
         actual_time = float(SimulationManager.get_simulation_time())
         effort_after = art.get_dof_efforts().numpy()[0].copy()
         assert np.allclose(effort_after, tau, atol=1e-5), (
@@ -344,6 +423,8 @@ class PhysicsStepper:
         # IMU 世界速度含杠杆臂项：base 速度 + 角速度 × 质心到 IMU 的力臂；
         # link_coms_local 是收据阶段写入的本地质心，不能省略该项。
         Rb = quaternion_rotation(quat)
+        if latch_tick:
+            self.shutter.sample(tick, pos, Rb)
         com_local = np.array(result["link_coms_local"][0][0][0])
         sensor_velocity = v.numpy()[0] + np.cross(
             w.numpy()[0], Rb @ (imu_mount - com_local)

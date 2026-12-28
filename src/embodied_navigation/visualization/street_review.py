@@ -11,7 +11,9 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.perception.street import lio_measurement
 from embodied_navigation.project import data_root
 from embodied_navigation.simulation.street.launch import check_volume, freeze
-from embodied_navigation.simulation.street.livo_review import estimate_groups, pose_status, verified_output
+from embodied_navigation.simulation.street.livo_review import (
+    estimate_groups, indexed_frames, pose_status, verified_output,
+)
 from embodied_navigation.simulation.street.native_curation import native_depth_pairs, image_index
 from embodied_navigation.simulation.street.native_score import verified_replay_source
 from embodied_navigation.simulation.street.rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY, POST_STATUS, source_rows
@@ -88,13 +90,15 @@ def visual_updates(rows, states, expected):
     return applied
 
 
-def _images(out, replay, ref, rows, mount):
+def _images(out, source, replay, ref, rows, mount):
     """画面沿用实测双联图，真值和估计轨迹只在网页上的另一块画布显示。"""
     import cv2
 
     views = verified_output(replay, "view-input", ref["comparison"])
+    frames = (indexed_frames(source, replay, views, ref["comparison"]["paired"]) if views.is_file()
+              else native_frames(views))
     count = 0
-    for i, (tick, group) in enumerate(native_frames(views)):
+    for i, (tick, group) in enumerate(frames):
         if i >= len(rows) or rows[i][0] != tick:
             raise ValueError("复播画面与各阶段轨迹不同步")
         measure = lio_measurement(group[RGB], group[LIO_CLOUD], group[LIO_ODOMETRY], mount)
@@ -143,7 +147,7 @@ def _scene(base, out, scores, events):
     verified_output(replay, "estimates", ref["comparison"])
     states = (pose_status(group[POST_STATUS]) for _, group in estimate_groups(replay))
     scene["updates"] = visual_updates(rows, states, ref["comparison"]["visual_updates"])
-    _images(out, replay, ref, rows, meta["imu_translation_in_base"])
+    _images(out, source, replay, ref, rows, meta["imu_translation_in_base"])
     if scene["depth"]:
         _depth(out, source, ref, rows)
     return scene

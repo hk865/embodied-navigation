@@ -1,5 +1,7 @@
 # 街道样板复现与验收
 
+2026-12-28 续篇见[原生在线人群、私有评分和巡查](LIVING.md)。以下分场基线保留当时的采集条件和结论。
+
 2026-12-27 · `exp/street-game-simulation` · [选型、许可和接口](ARCHITECTURE.md) · [剧本契约](../../configs/simulation/street/README.md)
 
 ## 本阶段结论

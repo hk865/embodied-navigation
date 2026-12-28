@@ -1,0 +1,110 @@
+{
+  "models": {
+    "F_Business_02": "浅紫马甲、灰绿长袖、蓝牛仔裤、白鞋",
+    "male_adult_construction_03": "黑色背心、灰长袖、棕长裤",
+    "F_Medical_01": "浅绿色短袖、粉色长裤、白鞋",
+    "M_Medical_01": "棕红色长外套、灰上衣、橄榄色长裤",
+    "female_adult_police_02": "白色执勤背心、浅灰长裤、灰帽与对讲机",
+    "male_adult_construction_01_new": "红安全帽、红白反光背心、绿工装裤",
+    "male_adult_police_04": "墨镜、红短袖、浅棕长裤",
+    "female_adult_police_01_new": "蓝色短袖、灰长裤、棕鞋",
+    "male_adult_construction_05_new": "黄安全帽、荧光黄背心、紫短袖、浅蓝牛仔裤",
+    "female_adult_police_03_new": "淡紫色短袖制服、深蓝长裤、棕鞋"
+  },
+  "airborne": ["fall", "left", "right", "back", "run"],
+  "motions": {
+    "idle": "Animations/stand_idle_loop.skelanim.usd",
+    "look": "Animations/LookAround.skelanim.usd",
+    "walk": "Animations/stand_walk_loop.skelanim.usd",
+    "wave": "Animations/stand_idle_wave_loop.skelanim.usd",
+    "watch": "MotionLibrary/BuiltinActions/Idle/IdleCautious.usd",
+    "tired": "MotionLibrary/BuiltinActions/Idle/IdleTired.usd",
+    "slow": "MotionLibrary/BuiltinActions/MoveWalkSlow/WalkSlowForward.usd",
+    "brisk": "MotionLibrary/BuiltinActions/MoveWalk/WalkForward.usd",
+    "run": "MotionLibrary/BuiltinActions/MoveJog/JogForward.usd",
+    "turn": "MotionLibrary/BuiltinActions/MoveWalk/WalkTurnInPlace.usd",
+    "left": "MotionLibrary/BuiltinActions/Dodge/DodgeLeft.usd",
+    "right": "MotionLibrary/BuiltinActions/Dodge/DodgeRight.usd",
+    "back": "MotionLibrary/BuiltinActions/Dodge/DodgeBackward.usd",
+    "bend": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectShinHeightBothHands.usd",
+    "grip": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectKneeHeightBothHands.usd",
+    "lift": "MotionLibrary/BuiltinActions/MoveCarryObject/CarryObjectIdleBothHands.usd",
+    "carry": "MotionLibrary/BuiltinActions/MoveCarryObject/CarryObjectForwardBothHands.usd",
+    "sit": "MotionLibrary/BuiltinActions/Sit/SitAndStandChair.usd",
+    "kneel": "MotionLibrary/BuiltinActions/Sit/SitAndStandGround.usd",
+    "fall": "MotionLibrary/BuiltinActions/Fall/FallForward.usd",
+    "phone": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectChestHeightLeftHand.usd",
+    "retrieve": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectShinHeightLeftHand.usd",
+    "portrait": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectHeadHeightLeftHand.usd",
+    "lean": "MotionLibrary/BuiltinActions/Idle/IdleTilt.usd",
+    "point": "Animations/push_button.skelanim.usd",
+    "signal": "Animations/stand_idle_wave_loop_mirror.skelanim.usd"
+  },
+  "assignment_models": {
+    "guard": "female_adult_police_01_new",
+    "first_aid": "M_Medical_01",
+    "carrier": "male_adult_construction_03",
+    "return_bag": "male_adult_construction_01_new",
+    "senior": "F_Business_02",
+    "inspect": "male_adult_construction_05_new",
+    "owner": "F_Medical_01",
+    "watch_bag": "male_adult_police_04",
+    "witness": "female_adult_police_03_new",
+    "blind": "F_Business_02",
+    "rest": "female_adult_police_01_new",
+    "photo": "male_adult_police_04",
+    "shoe": "F_Medical_01"
+  },
+  "walkers": [
+    "F_Business_02",
+    "male_adult_construction_03",
+    "F_Medical_01",
+    "M_Medical_01",
+    "male_adult_police_04",
+    "female_adult_police_01_new",
+    "female_adult_police_03_new"
+  ],
+  "palette": [
+    {
+      "name": "湖蓝",
+      "rgb": [0.025, 0.315, 0.52]
+    },
+    {
+      "name": "柿红",
+      "rgb": [0.76, 0.165, 0.048]
+    },
+    {
+      "name": "青绿",
+      "rgb": [0.054, 0.326, 0.224]
+    },
+    {
+      "name": "琥珀黄",
+      "rgb": [0.74, 0.484, 0.074]
+    },
+    {
+      "name": "深紫",
+      "rgb": [0.19, 0.051, 0.39]
+    },
+    {
+      "name": "乳白",
+      "rgb": [0.88, 0.9, 0.85]
+    },
+    {
+      "name": "暗红",
+      "rgb": [0.34, 0.013, 0.036]
+    },
+    {
+      "name": "深灰",
+      "rgb": [0.05, 0.055, 0.065]
+    }
+  ],
+  "fabrics": {
+    "F_Business_02": "vest",
+    "male_adult_construction_03": "shirt",
+    "F_Medical_01": "scrubsshirt",
+    "M_Medical_01": "labcoat",
+    "male_adult_police_04": "policeshirt",
+    "female_adult_police_01_new": "policeshirt",
+    "female_adult_police_03_new": "policeshirt"
+  }
+}

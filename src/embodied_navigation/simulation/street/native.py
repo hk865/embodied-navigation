@@ -1,7 +1,9 @@
 """启动原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
 
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -10,11 +12,12 @@ import sys
 import threading
 import traceback
 
-from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
+from embodied_navigation.common.runtime_io import atomic_write_json, bounded_shutdown_signals, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
-from .launch import check_volume, freeze, interrupt
-from .native_review import confirmed_observation, review_native_motion
-from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH
+from .launch import check_volume, freeze, interrupt, managed_child
+from .livo_affinity import record_affinity, require_cpu
+from .native_review import confirmed_observation, patrol_termination, review_native_motion
+from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH, LIO_ODOMETRY, POST_VIO, POST_STATUS
 from .urbanverse import source_files
 
 
@@ -42,8 +45,10 @@ def require_free_domain(domain):
             raise RuntimeError("本机该域的端口已占用，请选择空闲域")
 
 
-def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth, agent_runner=None):
+def run_pair(folder, launch, environment, recorder_env, request_stop, *, depth, lio_cpu=None, agent_runner=None):
     request = None
+    pending = lio_cpu is not None
+    observer = folder / "native/observer"
     agent_thread = None
     agent_state = {}
     capture = folder / "native/capture"
@@ -62,48 +67,88 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth,
     ]
     if depth:
         recorder_cmd.append(DEPTH)
-    with (folder / "recorder.log").open("w") as log, (folder / "launcher.log").open("w") as main:
-        recorder = subprocess.Popen(recorder_cmd, cwd=project_root(), env=recorder_env, stdout=log,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            native = subprocess.Popen(launch, cwd=project_root(), env=environment, stdout=main,
-                                      stderr=subprocess.STDOUT, start_new_session=True)
+    # 原生壳自行停车和保存地图，宽限覆盖其 20、10、90 秒三段清理及启动器收尾。
+    with managed_child(recorder_cmd, folder / "recorder.log", recorder_env, signal.SIGINT) as recorder, managed_child(
+            launch, folder / "launcher.log", environment, signal.SIGTERM, grace_s=180) as native:
+        while native.poll() is None:
+            if recorder.poll() is not None:
+                raise RuntimeError("录包进程提前退出，检查 recorder.log")
+            if pending and (observer / "ready.json").is_file():
+                record_affinity(observer, lio_cpu)
+                pending = False
+            obs_ready = (capture / "interactive/observation.json").is_file()
+            if request_stop and request is None and obs_ready:
+                request = request_stop(capture)
+            if agent_runner is not None and agent_thread is None and obs_ready:
+                agent_thread = threading.Thread(
+                    target=_agent_entry, name="street-embodied-agent", daemon=True
+                )
+                agent_thread.start()
+            waiting_trigger = (request_stop and request is None) or (
+                agent_runner is not None and agent_thread is None
+            )
             try:
-                while native.poll() is None:
-                    if recorder.poll() is not None:
-                        raise RuntimeError("录包进程提前退出，检查 recorder.log")
-                    obs_ready = (capture / "interactive/observation.json").is_file()
-                    if request_stop and request is None and obs_ready:
-                        request = request_stop(capture)
-                    if agent_runner is not None and agent_thread is None and obs_ready:
-                        agent_thread = threading.Thread(
-                            target=_agent_entry, name="street-embodied-agent", daemon=True
-                        )
-                        agent_thread.start()
-                    waiting_trigger = (request_stop and request is None) or (
-                        agent_runner is not None and agent_thread is None
-                    )
-                    try:
-                        native.wait(timeout=0.1 if waiting_trigger else 1)
-                    except subprocess.TimeoutExpired:
-                        continue
-            finally:
-                if native.poll() is None:
-                    # 原生壳已有停车、超时、进程组回收和地图保存逻辑。
-                    native.terminate()
-                    native.wait()
-        finally:
-            if recorder.poll() is None:
-                recorder.send_signal(signal.SIGINT)
-            recorder.wait()
-            if agent_thread is not None and agent_thread.is_alive():
-                # 给予智能体有限时间完成收尾与摘要落盘，避免拖挂退出流程。
-                agent_thread.join(timeout=30.0)
+                native.wait(timeout=0.1 if waiting_trigger else 1)
+            except subprocess.TimeoutExpired:
+                continue
+    if agent_thread is not None and agent_thread.is_alive():
+        # 给予智能体有限时间完成收尾与摘要落盘，避免拖挂退出流程。
+        agent_thread.join(timeout=30.0)
     if native.returncode or recorder.returncode:
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
+    if pending:
+        raise RuntimeError("没有取得前端就绪时的逻辑核约束")
     if "error" in agent_state:
         raise RuntimeError(f"交互式智能体线程异常：\n{agent_state['error']}")
     return request
+
+
+@contextmanager
+def _record_estimates(folder, env, meta):
+    """独立封存双阶段里程计。中断也要在子进程回收后记退出状态和已有分片。"""
+    private = folder / "private"
+    command = ["ros2", "bag", "record", "--node-name", "street_pose_recorder", "--disable-keyboard-controls",
+               "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
+               "-o", str(private / "online"), "--topics", LIO_ODOMETRY, POST_VIO, POST_STATUS]
+    record = meta["online_estimates"] = dict(exit=None, files={})
+    observer = None
+    try:
+        with managed_child(command, private / "online.log", env, signal.SIGINT) as observer:
+            try:
+                yield
+            finally:
+                record["premature_exit"] = observer.poll() is not None
+    finally:
+        with bounded_shutdown_signals():
+            if observer is not None:
+                record["exit"] = observer.returncode
+            archive = private / "online"
+            try:
+                for p in sorted(archive.glob("*.mcap")):
+                    record["files"]["online/" + p.name] = sha256_file(p)
+                index = archive / "metadata.yaml"
+                if index.is_file():
+                    record["metadata_sha256"] = {"online": sha256_file(index)}
+            except OSError as exc:
+                record["seal_error"] = str(exc)
+
+
+def _online_complete(folder, env, meta):
+    """保持七路审计独立。停机后再用录包环境离线解码三路，单独保留旁录失败原因。"""
+    record = meta["online_estimates"]
+    if (record["exit"] != 0 or record["premature_exit"] or not record["files"]
+            or not record.get("metadata_sha256") or record.get("seal_error")):
+        return False
+    command = [sys.executable, "-B", "-c",
+               "import sys; from pathlib import Path; "
+               "from embodied_navigation.simulation.street.livo_integrity import audit_online; "
+               "audit_online(Path(sys.argv[1]))", str(folder)]
+    output = subprocess.run(command, cwd=project_root(), env=env, capture_output=True, text=True)
+    if output.returncode:
+        record["audit_error"] = output.stderr[-1600:]
+        return False
+    record["proof"] = load_json(folder / "private/online.audit.json")
+    return True
 
 
 def select_stage(root, urbanverse):
@@ -183,14 +228,54 @@ def add_cast(root, folder, street, take, seconds, *, kit=None):
                        motion_verified=None, street=str(street.relative_to(root)), geometry=geometry)
 
 
+def freeze_imu(folder, profile, *, visual_levels=None, visual_normals=None):
+    """惯导差量与视觉配置分开准入，共用同一份冻结配置，不开放话题和外参覆盖。"""
+    options = {} if profile is None else load_json(profile)
+    if (not isinstance(options, dict) or (not options and profile is not None)
+            or options.keys() - {"gyr_cov", "ba_bg_est_en"}):
+        raise ValueError("仅支持陀螺噪声和偏置估计参数")
+    cov = options.get("gyr_cov", 1.)
+    if type(cov) not in (int, float) or not math.isfinite(cov) or cov <= 0:
+        raise ValueError("陀螺方差须为有限正数")
+    if type(options.get("ba_bg_est_en", False)) is not bool:
+        raise ValueError("偏置估计开关须为布尔值")
+    import yaml
+
+    base = project_root() / "configs/simulation/dynanav/fastlivo_livo.yaml"
+    config = yaml.safe_load(base.read_text())
+    params = config["/**"]["ros__parameters"]
+    params["imu"].update(options)
+    record = dict(changes=options, original_sha256=sha256_file(base))
+    if visual_levels is not None:
+        # 沿用前端原参数拼写。限制在基线层数以内，避免最粗一级的采样范围超过标定图幅。
+        key = "patch_pyrimid_level"
+        if type(visual_levels) is not int or not 1 <= visual_levels <= params["vio"][key]:
+            raise ValueError("视觉层数须为正整数且不超过基线")
+        params["vio"][key] = visual_levels
+        record["visual_changes"] = {key: visual_levels}
+    if visual_normals is not None:
+        if visual_normals not in ("on", "off"):
+            raise ValueError("视觉法向配置须为 on 或 off")
+        params["vio"]["normal_en"] = visual_normals == "on"
+        record.setdefault("visual_changes", {})["normal_en"] = params["vio"]["normal_en"]
+    path = folder / "config/estimator.yaml"
+    path.write_text(yaml.safe_dump(config))
+    record["frozen_sha256"] = sha256_file(path)
+    return path, record
+
+
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
-            urbanverse=None, storefront=None, request_stop=None, isaac_root=None, agent_runner=None):
+            urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
+            living=None, bank=None, population=None, seed=None, backend_pose=False,
+            operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None, lio_cpu=None,
+            visual_levels=None, visual_normals=None, agent_runner=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     if request_stop is not None and agent_runner is not None:
         raise ValueError("不能同时启用驻足观察停止回调与交互式智能体")
     signal.signal(signal.SIGTERM, interrupt)
+    require_cpu(lio_cpu)
     root = data_root()
-    depth = storefront is not None
+    depth = storefront is not None or living is not None
     check_volume(root, 2 * 1024**3 + seconds * (50 if depth else 40) * 1024**2)
     require_free_domain(domain)
     kind, scene = select_stage(root, urbanverse)
@@ -208,19 +293,34 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     native = folder / "native"
     meta = freeze(folder)
     manifest = folder / "manifest.json"
+    source = "backend_corrected" if backend_pose else "livo_post_vio"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
-                stage=kind, observation_only=request_stop is not None,
+                stage=kind, observation_only=request_stop is not None and patrol_until is None,
                 interactive_agent=agent_runner is not None,
+                patrol_until_s=patrol_until, lio_cpu=lio_cpu,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
                 ros_domain_id=domain, clock="传感器消息头为仿真时间，录包索引为接收墙钟",
-                frames="估计位姿使用 livo_post_vio，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
+                pose_source=source, operator_resolution_m=operator_resolution_m, lio_threads=lio_threads,
+                frames=f"估计位姿使用 {source}，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
                 report="experiments/street-game-simulation/DELIVERY.md")
+    if living:
+        from .living.evidence import TRUTH, seal
+
+        meta.update(online_estimates_required=True, online_estimates_complete=False,
+                    capture_seal_required=True, ground_truth=TRUTH)
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         private = folder / "private"
         private.mkdir(mode=0o700)
+        if living:
+            from .living.launch import prepare
+
+            scene = prepare(root, folder, scene, kind, living, bank, seed, population, seconds)
+            meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
+                        report="experiments/street-game-simulation/LIVING.md", director="private/plan.json")
+            launch_env["SIMULATION_SCENE"] = str(scene)
         if storefront:
             isaac_root = isaac_root or Path(os.environ.get("ISAAC_SIM_ROOT", Path.home() / "isaacsim"))
             scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds, kit=isaac_root.resolve())
@@ -238,16 +338,41 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             if sha256_file(folder / profile) != expected:
                 raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
         if depth:
-            # 出生位配置保持原样，只给门店采集派生一个带光学深度的冻结配置。
+            # 出生位配置保持原样，单独派生带光学深度的冻结配置。
             experiment = load_json(folder / profile)
-            profile = meta["profile"] = "config/storefront_go2.json"
+            profile = meta["profile"] = "config/district_go2.json" if living else "config/storefront_go2.json"
             atomic_write_json(folder / profile, dict(experiment, rtx_camera_depth=True), ensure_ascii=False)
             atomic_write_json(manifest, meta, ensure_ascii=False)
         launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
                   "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
         if isaac_root:
             launch.extend(["--isaac-root", str(isaac_root.resolve())])
-        request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth, agent_runner=agent_runner)
+        if backend_pose:
+            launch.append("--backend-pose")
+        if operator_resolution_m is not None:
+            launch.extend(["--operator-resolution-m", str(operator_resolution_m)])
+        if lio_threads is not None:
+            launch.extend(["--lio-threads", str(lio_threads)])
+        if lio_cpu is not None:
+            launch.extend(["--lio-cpu", str(lio_cpu)])
+        overlay = imu_profile is not None or visual_levels is not None or visual_normals is not None
+        if overlay:
+            path, frozen = freeze_imu(folder, imu_profile, visual_levels=visual_levels, visual_normals=visual_normals)
+            meta["imu_profile" if imu_profile is not None else "estimator_profile"] = frozen
+            launch.extend(["--livo-config", str(path)])
+            atomic_write_json(manifest, meta, ensure_ascii=False)
+        from .living.telemetry import memory_samples
+
+        with _record_estimates(folder, record_env, meta) if living else nullcontext():
+            with memory_samples(private) if living else nullcontext():
+                request = run_pair(folder, launch, launch_env, record_env, request_stop,
+                                    depth=depth, lio_cpu=lio_cpu, agent_runner=agent_runner)
+                if lio_cpu is not None:
+                    meta["mapper_affinity_sha256"] = sha256_file(native / "observer/affinity.json")
+        if overlay:
+            effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
+            if effective != frozen["frozen_sha256"]:
+                raise ValueError("实际前端配置与本次冻结配置不一致")
         if (folder / "embodied_agent_summary.json").is_file():
             meta["embodied_summary"] = "embodied_agent_summary.json"
         review = review_native_motion(native)
@@ -256,7 +381,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     parking_confirmed=review["navigation"]["stopped_and_parked_reported"] is True,
                     terminal_failure=review["navigation"]["terminal_request_failure"],
                     stop_ack=review["stop_ack"])
-        if request_stop:
+        if patrol_until is not None:
+            meta.update(patrol_termination(native / "capture", request, review))
+        elif request_stop:
             meta.update(stop_request=request, observation_confirmed=confirmed_observation(request, review))
         output = subprocess.run([sys.executable, "-B", "scripts/audit_street_native_bag.py", str(folder)],
                                 cwd=project_root(), env=record_env, capture_output=True, text=True)
@@ -269,12 +396,19 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
                     native_os1=True, depth_published=audit["stamps"].get(DEPTH, {}).get("exact", False),
                     imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
-        if request_stop and not meta["observation_confirmed"]:
+        if living and complete:
+            meta["capture_seal"] = seal(folder)
+            meta["status"] = "auditing"
+            atomic_write_json(manifest, meta, ensure_ascii=False)
+            meta["online_estimates_complete"] = _online_complete(folder, record_env, meta)
+            meta["status"] = "recorded" if meta["online_estimates_complete"] else "incomplete_online_estimates"
+        if meta["observation_only"] and not meta["observation_confirmed"]:
             meta["status"] = "incomplete_observation"
         print(meta["status"], flush=True)
-        return complete and meta.get("observation_confirmed", True)
+        return meta["status"] == "recorded" and meta.get("patrol_stop_confirmed", True)
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise
     finally:
-        atomic_write_json(manifest, meta, ensure_ascii=False, indent=2, allow_nan=False)
+        with bounded_shutdown_signals():
+            atomic_write_json(manifest, meta, ensure_ascii=False, indent=2, allow_nan=False)

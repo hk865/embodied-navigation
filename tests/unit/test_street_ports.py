@@ -12,7 +12,9 @@ from embodied_navigation.agent.adapters.street import (
     StreetGo2, StreetMeasurement, StreetView, lio_measurement, local_slice, stop_after_observation, street_measurement,
 )
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
-from embodied_navigation.simulation.street.native_review import confirmed_observation, contacts_without_floor, review_native_motion
+from embodied_navigation.simulation.street.native_review import (
+    confirmed_observation, contacts_without_floor, patrol_termination, review_native_motion,
+)
 from embodied_navigation.visualization.street_replay import LIO_CLOUD, LIO_ODOMETRY, RGB, exact_lio_frames
 
 
@@ -125,6 +127,32 @@ class StreetPortTests(unittest.TestCase):
         ack["run_continues"] = True
         self.assertFalse(confirmed_observation(sent, review))
 
+    def test_patrol_deadline_never_claims_early_operator_stop_or_budget_as_its_own(self):
+        capture = self.mail.parent
+        review = dict(stop_receipts=[], navigation=dict(stopped_and_parked_reported=False))
+        self.assertFalse(patrol_termination(capture, None, review)["patrol_stop_confirmed"])
+        self.pose.update(stamp_ns=215_000_000_000)
+        self.write_observation()
+        sent = stop_after_observation(capture, until_s=215.)
+        ack = dict(sent, run_continues=False)
+        review["stop_receipts"].append(ack)
+        self.assertFalse(patrol_termination(capture, sent, review)["patrol_stop_confirmed"])
+        review["navigation"]["stopped_and_parked_reported"] = True
+        due = patrol_termination(capture, sent, review)
+        self.assertEqual(due["stop_source"], "measured_deadline")
+        self.assertTrue(due["patrol_stop_confirmed"])
+        self.assertFalse(patrol_termination(capture, dict(sent, seq=99), review)["patrol_stop_confirmed"])
+        last = self.mail / "request.json"
+        last.write_text(json.dumps(dict(action="stop", run_id=capture.name, seq=sent["seq"])))
+        early = patrol_termination(capture, None, review)
+        self.assertEqual(early["stop_source"], "operator")
+        self.assertTrue(early["patrol_stop_confirmed"])
+        for key, value in (("run_id", "elsewhere"), ("seq", 99), ("action_epoch", 21), ("action", "goto")):
+            payload = dict(action="stop", run_id=capture.name, seq=sent["seq"])
+            payload[key] = value
+            last.write_text(json.dumps(payload))
+            self.assertFalse(patrol_termination(capture, None, review)["patrol_stop_confirmed"])
+
     def test_no_privileged_or_nonfinite_pose(self):
         for key, value in (("source", "simulation_truth"), ("map_frame", "world"),
                            ("sensor_frame", "oracle"), ("yaw_rad", float("nan")),
@@ -135,6 +163,34 @@ class StreetPortTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.native.read_observation()
             self.pose[key] = saved
+
+    def test_corrected_source_requires_explicit_consistent_frame(self):
+        corrected = StreetGo2(self.mail.parent, backend_pose=True)
+        self.addCleanup(corrected.close)
+        with self.assertRaises(ValueError):
+            corrected.read_observation()
+        self.pose["source"] = "backend_corrected"
+        self.write_observation()
+        with self.assertRaises(ValueError):
+            corrected.read_observation()
+        self.pose["map_frame"] = "map"
+        self.write_observation()
+        with self.assertRaises(ValueError):
+            self.native.read_observation()
+        self.assertEqual(corrected.read_observation(), dict(pose=self.pose, action_epoch=3))
+        self.assertEqual(corrected.submit_goto([1., 2., 3.])["pose_source"], "backend_corrected")
+
+    def test_noise_profile_excludes_sensor_and_topic_changes(self):
+        from embodied_navigation.simulation.street.native import freeze_imu
+
+        folder = self.mail.parent
+        (folder / "config").mkdir()
+        profile = folder / "overrides.json"
+        for value in ({"imu_topic": "/labels"}, {"gyr_cov": -1.}, {"gyr_cov": True},
+                      {"ba_bg_est_en": 1}, {"imu_en": False}, {"extrinsic_T": [1., 2., 3.]}):
+            profile.write_text(json.dumps(value))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                freeze_imu(folder, profile)
 
     def test_relative_turn_uses_native_yaw_and_epoch(self):
         left = self.native.submit_turn("TURN_LEFT", step_rad=0.3)
@@ -225,3 +281,88 @@ class StreetPortTests(unittest.TestCase):
         self.assertEqual(result["/Root/door"]["headers"], 24)
         self.assertEqual(result["/Root/door"]["first_s"], 4)
         self.assertEqual(result["/Root/door"]["last_s"], 6)
+
+    def test_port_rejects_mismatched_envelope_before_epoch_or_motion(self):
+        current = dict(run_id=self.mail.parent.name, source_ns=221, frame_id="dynanav_lio_map",
+                       child_frame_id="go2_imu", no_gt_pose_used=True, pose_source="livo_post_vio",
+                       pose=self.pose, waypoints={"current_epoch": 900})
+        for bad in (dict(run_id="another"), dict(no_gt_pose_used=False), dict(no_gt_pose_used=1),
+                    dict(frame_id="map"), dict(child_frame_id="other"), dict(source_ns=222),
+                    dict(source_ns=221.), dict(odom_stamp_s=.43), dict(pose_source="backend_corrected")):
+            with self.subTest(bad=bad):
+                (self.mail / "observation.json").write_text(json.dumps(dict(current, **bad)))
+                with self.assertRaises(ValueError):
+                    self.native.read_observation()
+                with self.assertRaises(ValueError):
+                    self.native.submit_goto([1, 0, 0])
+                with self.assertRaises(ValueError):
+                    self.native.submit_turn("TURN_LEFT", step_rad=.2)
+        self.assertFalse((self.mail / "request.json").exists())
+        self.write_observation()
+        self.assertEqual(self.native.read_observation()["action_epoch"], 3)
+        self.assertEqual(self.native.submit_goto([1, 0, 0])["action_epoch"], 4)
+
+    def test_time_watermark_rejects_invalid_and_backward_but_allows_repeated_stamp(self):
+        self.assertEqual(self.native.read_observation(), self.native.read_observation())
+        for stamp in (-1, True, 221., "221", 220, None):
+            with self.subTest(stamp=stamp):
+                self.pose.update(stamp_ns=stamp)
+                self.write_observation()
+                with self.assertRaisesRegex(ValueError, "时戳"):
+                    self.native.read_observation()
+        self.pose.update(stamp_ns=222, stamp_s=223.e-9)
+        self.write_observation()
+        with self.assertRaisesRegex(ValueError, "时戳"):
+            self.native.read_observation()
+        self.pose["stamp_s"] = 222.e-9
+        self.write_observation()
+        self.assertEqual(self.native.read_observation()["pose"]["stamp_ns"], 222)
+
+    def test_empty_pose_keeps_cancel_stop_and_does_not_trigger_observe_until(self):
+        self.pose.update(stamp_ns=None, fresh=False, position_xyz_m=None, yaw_rad=None)
+        self.write_observation()
+        self.assertIsNone(self.native.read_observation())
+        self.assertIsNone(stop_after_observation(self.mail.parent, until_s=1.))
+        self.assertEqual(self.native.submit_cancel()["action_epoch"], 4)
+        self.assertEqual(self.native.submit_stop()["action_epoch"], 5)
+
+    def test_symbolic_observation_never_used_as_pose_or_motion_authority(self):
+        path = self.mail / "observation.json"
+        target = self.mail.parent / "outside.json"
+        path.rename(target)
+        path.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "重定向"):
+            self.native.read_observation()
+        with self.assertRaisesRegex(ValueError, "重定向"):
+            self.native.submit_goto([1, 0, 0])
+        self.assertFalse((self.mail / "request.json").exists())
+
+    def test_corrected_stop_requires_matching_source_timestamp(self):
+        self.pose.update(source="backend_corrected", map_frame="map", stamp_ns=2000000000)
+        sample = dict(pose=self.pose, source_ns=1000000000, pose_source="backend_corrected")
+        path = self.mail / "observation.json"
+        path.write_text(json.dumps(sample))
+        with self.assertRaisesRegex(ValueError, "时戳"):
+            stop_after_observation(self.mail.parent, until_s=2., backend_pose=True)
+        self.assertFalse((self.mail / "request.json").exists())
+        path.write_text(json.dumps(dict(sample, source_ns=2000000000)))
+        sent = stop_after_observation(self.mail.parent, until_s=2., backend_pose=True)
+        self.assertEqual(sent["observation_ns"], 2000000000)
+        self.assertEqual(json.loads((self.mail / "request.json").read_text())["action"], "stop")
+
+    def test_versioned_observation_requires_native_envelope_even_when_empty(self):
+        path = self.mail / "observation.json"
+        row = dict(pose=self.pose, run_id=self.mail.parent.name, protocol_version=1,
+                   source_ns=221, no_gt_pose_used=True, pose_source="livo_post_vio")
+        for key in ("source_ns", "run_id", "pose_source", "no_gt_pose_used"):
+            path.write_text(json.dumps({k: v for k, v in row.items() if k != key}))
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "声明"):
+                self.native.read_observation()
+        self.pose.update(position_xyz_m=None, yaw_rad=None, stamp_ns=None, fresh=False)
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "时戳"):
+            self.native.read_observation()
+        row.update(source_ns=None)
+        self.pose.update(map_frame=None, sensor_frame=None)
+        path.write_text(json.dumps(row))
+        self.assertIsNone(self.native.read_observation())

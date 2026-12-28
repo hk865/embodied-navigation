@@ -74,7 +74,7 @@ def native_depth_pairs(path):
         raise ValueError("深度与内参不同步")
 
 
-def _views(capture):
+def camera_views(capture):
     views = {}
     for row in source_rows(capture / "camera_render_pose.jsonl"):
         evidence = row["native_rgb_time_evidence"]
@@ -93,7 +93,7 @@ def _views(capture):
 def review_depth(run, private, times, tracks, rotation, surface):
     """画面与物理按同戳取样，绝不根据拟合质量向前或向后选择帧。"""
     positions = tracks["head" if "head" in tracks else "Parcel"]
-    views = _views(run / "native/capture")
+    views = camera_views(run / "native/capture")
     matches = np.zeros(len(times), dtype=np.int32)
     images = {}
     for stamp, camera, depth in native_depth_pairs(run / "sensors"):

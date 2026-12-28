@@ -309,6 +309,7 @@ class Phase5EmbodiedLiveRunner:
         self._last_signal_wake_mono: dict[tuple[str, str], float] = {}
         self._s1_signal_cooldown_s = 2.5
         self._urgent_s1_wakeup = False
+        self._last_s1_wakeup_mono = 0.0
         self._active_chart_npz: str | Path | None = None
         self._current_robot_state: str = "IDLE_NO_GOAL"
         self._current_goal_xyz: list[float] | None = None
@@ -751,8 +752,10 @@ class Phase5EmbodiedLiveRunner:
             if callable(hint_fn):
                 sim_s = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
                 hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", sim_s)
-        if sig in ("ANOMALY", "NEED_INSPECT", "SUBGOAL_DONE"):
-            self._urgent_s1_wakeup = True
+        if sig == "SUBGOAL_DONE" or (sig == "ANOMALY" and int(getattr(verdict, "risk", 0) or 0) >= 3):
+            if (now - self._last_s1_wakeup_mono) >= 12.0:
+                self._urgent_s1_wakeup = True
+                self._last_s1_wakeup_mono = now
         return True
 
     def _supply_latest_fast_frame(self, _slot_idx: int) -> tuple[list[dict[str, Any]], int, float]:

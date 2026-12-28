@@ -46,8 +46,9 @@ def surface_hull(points):
     return vertices, faces, hull.equations
 
 
-def _animate_hull(stage, path, points, faces, poses):
-    from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, Vt
+def create_hull(stage, path, points, faces):
+    """离线动作与在线人物共用完全相同的凸包几何和刚体约束。"""
+    from pxr import PhysxSchema, UsdGeom, UsdPhysics, Vt
 
     # Fabric 会跳过不可见网格自身的变换采样。运动刚体挂在父节点，只隐藏碰撞网格。
     body = UsdGeom.Xform.Define(stage, path)
@@ -64,6 +65,13 @@ def _animate_hull(stage, path, points, faces, poses):
     UsdPhysics.RigidBodyAPI.Apply(body.GetPrim()).CreateKinematicEnabledAttr(True)
     location = body.AddTranslateOp()
     orientation = body.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)
+    return location, orientation
+
+
+def _animate_hull(stage, path, points, faces, poses):
+    from pxr import Gf
+
+    location, orientation = create_hull(stage, path, points, faces)
     for i, matrix in enumerate(poses):
         pose = Gf.Matrix4d(matrix.tolist()).RemoveScaleShear()
         location.Set(pose.ExtractTranslation(), i)

@@ -43,7 +43,10 @@ def begin_cast(stage, assets, kit_root, receipt):
             translations = prim.GetAttribute("translations")
             # 两套库都标有厘米元数据，但旧表实际是米。只对新版厘米数据缩放一次。
             scale = 0.01 if path.startswith("MotionLibrary/") else 1.0
-            samples = translations.GetTimeSamples()
+            # 张望片段只为旋转写时间样本，平移是恒定值。沿其旋转时间轴读取静态平移。
+            samples = translations.GetTimeSamples() or prim.GetAttribute("rotations").GetTimeSamples()
+            if not samples:
+                raise ValueError(f"动作没有时间采样 {tag}")
             if not 0.7 < translations.Get(samples[0])[1][1] * scale < 1.3:
                 raise ValueError(f"源动作髋关节尺度异常 {tag}")
             if scale != 1.0:
@@ -162,7 +165,7 @@ class Skin:
 
 
 def ground_contact(skeleton, animation, frames, *, airborne):
-    """走路和驻足至少有一处支撑。摔倒片段允许腾空，只修复穿地。"""
+    """走路和驻足至少有一处支撑。摔倒、闪避和跑步允许腾空，只修复穿地。"""
     from scipy.ndimage import gaussian_filter1d, maximum_filter1d
     from pxr import Gf
 
