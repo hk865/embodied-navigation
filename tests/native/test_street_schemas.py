@@ -15,6 +15,17 @@ CONFIG = Path(__file__).resolve().parents[2] / "configs" / "simulation" / "stree
 
 
 class ScenarioSchemaTests(unittest.TestCase):
+    def test_bag_side_only_belongs_to_benches(self):
+        schema = load_json(CONFIG / "scenario.schema.json")
+        validator = Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/district_layout"})
+        for layout in ("boulevard", "ward"):
+            validator.validate(load_json(CONFIG / (layout + ".json")))
+        for point, side in (("market", "left"), ("near_bench", "front")):
+            layout = load_json(CONFIG / "boulevard.json")
+            layout["points"][point]["bag_side"] = side
+            with self.subTest(point=point), self.assertRaises(ValidationError):
+                validator.validate(layout)
+
     def test_real_cases(self):
         schema = load_json(CONFIG / "scenario.schema.json")
         Draft202012Validator.check_schema(schema)

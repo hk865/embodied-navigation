@@ -1,11 +1,12 @@
 """活体街区的因果性、决策优先级和场景引用独立验收。"""
 
+from dataclasses import replace
 from pathlib import Path
 import unittest
 
 import numpy as np
 
-from embodied_navigation.simulation.street.living.citizens import NpcArchetype
+from embodied_navigation.simulation.street.living.citizens import NpcArchetype, seat_point
 from embodied_navigation.simulation.street.living.perception import (
     Percept, StimulusBus, Visibility, Visual, cones, intersects,
 )
@@ -15,6 +16,18 @@ from living_fixtures import dog, read, world
 
 
 class ProfilesAndScenarios(unittest.TestCase):
+    def test_mirror_bench_preserves_separation_and_approach_side(self):
+        scene = world()
+        item = scene.items["near_bench"]
+        point = scene.net.points["near_bench"]
+        other = replace(point, bag_side="left")
+        self.assertEqual(point.bag_side, "right")
+        np.testing.assert_allclose(scene.people[item.owner].xy, seat_point(point, -.30))
+        np.testing.assert_allclose(item.xyz[:2] - seat_point(point, .26), (0., -.18), atol=1.e-8)
+        np.testing.assert_allclose(seat_point(point, -.30), seat_point(other, .30))
+        np.testing.assert_allclose(seat_point(point, .26), seat_point(other, -.26))
+        self.assertAlmostEqual(np.linalg.norm(seat_point(point, -.30) - seat_point(point, .26)), .56)
+
     def test_layout_and_roles(self):
         spec = read("living")
         self.assertEqual(set(spec["archetypes"]), {e.value for e in NpcArchetype})

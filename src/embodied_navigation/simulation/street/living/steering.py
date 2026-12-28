@@ -38,6 +38,7 @@ class ScenarioPoint:
     xy: np.ndarray
     yaw: float
     capacity: int
+    bag_side: str = "left"
 
 
 class Network:
@@ -46,7 +47,7 @@ class Network:
     def __init__(self, spec, obstacles, *, radius=.31):
         self.spec = spec
         self.points = {k: ScenarioPoint(k, v["kind"], np.asarray(v["xy"], float), math.radians(v["yaw_deg"]),
-                                        v["capacity"]) for k, v in spec["points"].items()}
+                                        v["capacity"], v.get("bag_side", "left")) for k, v in spec["points"].items()}
         self.bounds = np.asarray(spec["bounds"], float).reshape(2, 2)
         self.nodes = np.asarray(spec["nodes"], float)
         self.boxes = np.asarray(obstacles, float).reshape(-1, 2, 3)

@@ -75,8 +75,11 @@
         "kind": {"enum":["transit","rest","display","photo","shop","queue","chat","loading","bench","crossing"]},
         "xy": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
         "yaw_deg": {"type":"number"},
+        "bag_side": {"enum":["left","right"]},
         "capacity": {"type":"integer","minimum":1}
       },
+      "if": {"required":["bag_side"]},
+      "then": {"properties":{"kind":{"const":"bench"}}},
       "additionalProperties": false
     },
     "progress_gate": {

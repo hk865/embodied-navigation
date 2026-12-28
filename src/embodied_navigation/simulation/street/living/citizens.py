@@ -167,7 +167,9 @@ class Citizen:
 
 
 def seat_point(point, side):
-    """本地左侧为正，人物与包分别占据独立席位。"""
+    """以放包侧为正。镜像时同时交换坐位、道具、起身和握持的接近点。"""
+    if point.bag_side == "right":
+        side = -side
     return point.xy + .10 * bearing(point.yaw) + side * bearing(point.yaw + math.pi / 2)
 
 
