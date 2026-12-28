@@ -56,6 +56,7 @@ class Network:
         self.boxes = np.asarray(obstacles, float).reshape(-1, 2, 3)
         self.lo, self.hi = self.boxes[:, 0, :2], self.boxes[:, 1, :2]
         self.radius = radius
+        self.step_lo, self.step_hi = self.lo - radius, self.hi + radius
         # 街道的两侧可步行区按路缘分开。长椅占用路缘时容许沿边绕过，不能借此走向对岸。
         self.opposite = {x: y for pair in spec.get("crossings", []) for x, y in (pair, pair[::-1])}
         self.bottom, self.top = spec.get("road", {}).get("y", (0., 0.))
@@ -189,6 +190,17 @@ class Network:
         if np.any(x < self.bounds[0]) or np.any(x > self.bounds[1]):
             return False
         return not np.any(np.all((x >= self.lo - r) & (x <= self.hi + r), axis=1))
+
+    def clear_step(self, a, b):
+        """先用完整步幅的包围盒筛查，触及膨胀边界时仍核验落点和整段。"""
+        x, y = b
+        lo, hi = self.bounds
+        if x < lo[0] or y < lo[1] or x > hi[0] or y > hi[1]:
+            return False
+        low, high = self.step_lo, self.step_hi
+        overlap = (low[:, 0] <= max(a[0], x)) & (high[:, 0] >= min(a[0], x))
+        overlap &= (low[:, 1] <= max(a[1], y)) & (high[:, 1] >= min(a[1], y))
+        return not overlap.any() or (self.free(b) and self.connects(a, b[None])[0])
 
     def route(self, a, b):
         """相邻交互点可直达，受阻时从本侧可见接入点中选最短路。无路不穿墙。"""
@@ -415,14 +427,17 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
         hazards.append((seen.dog.xyz[:2] - at, seen.dog.velocity[:2], avoid, 1.))
     elif seen.leg_obstacle is not None:
         hazards.append((seen.leg_obstacle - at, np.zeros(2), .85, 1.))
-    for delta, vel, radius, share in sorted(hazards, key=lambda h: math.hypot(*h[0]) - h[2]):
-        distance = math.hypot(*delta)
+    # 排序、斥力和切向偏移使用同一距离。保持原始等距次序，不能按角色编号重新排序。
+    ranked = [(math.hypot(h[0][0], h[0][1]), h) for h in hazards]
+    ranked.sort(key=lambda pair: pair[0] - pair[1][2])
+    for distance, (delta, vel, radius, share) in ranked:
         if not 1e-6 < distance < 4.5:
             continue
         separation = distance - radius
-        preferred -= normalize(delta, (.11 + .15 * person.traits.caution) * math.exp(-separation / .32))
-        if float(delta @ preferred) > 0 and separation < 1.9:
-            preferred -= left(normalize(delta, .085))
+        force = (.11 + .15 * person.traits.caution) * math.exp(-separation / .32)
+        preferred -= delta * (force / distance)
+        if separation < 1.9 and float(delta @ preferred) > 0:
+            preferred -= left(delta * (.085 / distance))
         constraints.append(half_plane(delta, v, vel, radius, 1.6, dt, share))
     desired = solve_velocity(preferred, speed, constraints)
     acceleration = EVASIVE_ACCELERATION if evasive else WALK_ACCELERATION
@@ -442,6 +457,6 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     # 限加速度可能使已求出的速度重新进入障碍物。检验整个平移段并保留可行的切向分量。
     for trial in (velocity, velocity * [1, 0], velocity * [0, 1]):
         end = at + trial * dt
-        if graph.free(end) and graph.connects(at, end[None])[0]:
+        if graph.clear_step(at, end):
             return trial
     return np.zeros(2)

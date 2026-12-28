@@ -75,14 +75,18 @@ def intersects(origin, target, lo, hi):
 
 def cones(eye, axis, targets, cfg, distracted):
     """前轴来自上一物理步的头部骨架。空间夹角同时体现朝向和俯仰。"""
-    vector = targets - eye
+    # 只在观察者轴上广播，仍逐个目标以相同顺序计算三维内积。
+    vector = targets - np.asarray(eye)[..., None, :]
     norm = np.linalg.norm(vector, axis=-1)
-    cos = vector @ axis / np.maximum(norm, 1e-9)
-    zone = np.zeros(len(targets), dtype=np.int8)
-    scale = cfg["phone_scale"] if distracted else 1.
+    cos = (vector @ np.asarray(axis)[..., :, None])[..., 0] / np.maximum(norm, 1e-9)
+    zone = np.zeros(norm.shape, dtype=np.int8)
+    reading = np.asarray(distracted)[..., None]
+    scale = cfg["phone_scale"]
     for name, number in (("peripheral", 1), ("central", 2)):
         angle, reach = cfg[name]
-        zone[(norm <= reach * scale) & (cos >= math.cos(math.radians(angle * scale)))] = number
+        regular = (norm <= reach) & (cos >= math.cos(math.radians(angle)))
+        narrow = (norm <= reach * scale) & (cos >= math.cos(math.radians(angle * scale)))
+        zone[np.where(reading, narrow, regular)] = number
     return zone
 
 
@@ -157,12 +161,13 @@ class Percept:
 
 def _visible_targets(eyes, zones, hips, targets, images, clear, adjacent, trace):
     """共用视锥与近身筛选。原生和重演按整批求交，单条回调用相同输入逐线求交。"""
-    sources = np.array([cue.source for cue in images] + list(range(len(hips))), dtype=int)
-    first = len(images)
+    # 第一列为机器狗，主体号为负，与逐线回调一致，不排除任何受测人体。
+    sources = np.array([-1, *(cue.source for cue in images), *range(len(hips))], dtype=int)
+    first = 1 + len(images)
     distance = np.linalg.norm(hips[:, None, :2] - hips[None, :, :2], axis=2)
     near = distance <= 1.2
     np.fill_diagonal(near, False)
-    active = zones[:, 1:] != 0
+    active = zones != 0
     active[:, first:] &= distance <= 4.5
     active[:, first:] |= near
     active &= sources[None, :] != np.arange(len(eyes))[:, None]
@@ -175,9 +180,9 @@ def _visible_targets(eyes, zones, hips, targets, images, clear, adjacent, trace)
     active[a[squeezed], first + b[squeezed]] = False
     i, j = np.nonzero(active)
     if trace is not None:
-        active[i, j] = trace(eyes[i], targets[1 + j], i, sources[j])
+        active[i, j] = trace(eyes[i], targets[j], i, sources[j])
     else:
-        active[i, j] = [clear(int(row), int(sources[k]), eyes[row], targets[1 + k]) for row, k in zip(i, j)]
+        active[i, j] = [clear(int(row), int(sources[k]), eyes[row], targets[k]) for row, k in zip(i, j)]
     active[a[squeezed], first + b[squeezed]] = True
     return active
 
@@ -202,8 +207,7 @@ class Sense:
         targets = np.vstack([robot.xyz, *(v.xyz for v in bus.images), hips])
         offset = 1 + len(bus.images)
         eyes = heads + .077 * axes
-        zones = np.stack([cones(eyes[i], axes[i], targets, cfg, npc.phone_active)
-                          for i, npc in enumerate(people)])
+        zones = cones(eyes, axes, targets, cfg, [npc.phone_active for npc in people])
         visible = _visible_targets(eyes, zones, hips, targets, bus.images, clear, adjacent, trace)
         frames = []
         for i, npc in enumerate(people):
@@ -217,7 +221,7 @@ class Sense:
             # 距离极近时允许身后脚步告警，但墙后只能听见方向，不知道机器狗位置。
             if near and reading.bearing is None:
                 reading.bearing = math.atan2(rel[1], rel[0])
-            direct = bool(zone[0]) and clear(i, -1, eye, robot.xyz)
+            direct = bool(visible[i, 0])
             if zone[0]:
                 self.cone_ticks[i] += 1
                 self.blocks[i] += int(not direct)
@@ -253,7 +257,7 @@ class Sense:
                 self.footing_ticks[i] += 1
             # 听声可以即时转头。读屏时认出事件仍需连续通视，遮挡、换人或再次掉落都重新计时。
             started = {}
-            for j in np.flatnonzero(visible[i, :offset-1]):
+            for j in np.flatnonzero(visible[i, 1:offset]):
                 stim = bus.images[j]
                 if not npc.phone_active:
                     reading.visible.append(stim)
@@ -264,6 +268,6 @@ class Sense:
                 if now - started[key] + 1e-9 >= latency:
                     reading.visible.append(stim)
             self.stimulus_since[i] = started
-            reading.neighbors = np.flatnonzero(visible[i, offset-1:]).tolist()
+            reading.neighbors = np.flatnonzero(visible[i, offset:]).tolist()
             frames.append(reading)
         return frames
