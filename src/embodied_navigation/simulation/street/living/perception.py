@@ -137,6 +137,7 @@ class Sense:
         self.spec = spec
         self.n = n
         self.seen_since = np.full(n, np.inf)
+        self.stimulus_since = [{} for _ in range(n)]
         self.blocks = np.zeros(n, dtype=int)
         self.cone_ticks = np.zeros(n, dtype=int)
         self.acquisitions = np.zeros(n, dtype=int)
@@ -171,7 +172,8 @@ class Sense:
                     self.acquisitions[i] += 1
             else:
                 self.seen_since[i] = math.inf
-            delay = npc.reaction_s * (1. + .36 * npc.traits.distraction if zone[0] == 1 else 1.)
+            peripheral_delay = npc.reaction_s * (1. + .36 * npc.traits.distraction)
+            delay = peripheral_delay if zone[0] == 1 else npc.reaction_s
             if direct and now - self.seen_since[i] + 1e-9 >= delay:
                 reading.channel = "central" if zone[0] == 2 else "peripheral"
             elif near and (direct or clear(i, -1, eye, robot.xyz)):
@@ -194,10 +196,20 @@ class Sense:
                 # 脚边的低矮实体仅作为局部落脚障碍。没有类别、航向、速度，也不提前触发社交或报警。
                 reading.leg_obstacle = robot.xyz[:2].copy()
                 self.footing_ticks[i] += 1
+            # 听声可以即时转头。读屏时认出事件仍需连续通视，遮挡、换人或再次掉落都重新计时。
+            started = {}
             for j in np.flatnonzero(zone[1:offset]):
                 stim = bus.images[j]
                 if stim.source != i and clear(i, stim.source, eye, stim.xyz):
-                    reading.visible.append(stim)
+                    if not npc.phone_active:
+                        reading.visible.append(stim)
+                        continue
+                    key = (stim.kind, stim.source, stim.subject, stim.onset)
+                    started[key] = self.stimulus_since[i].get(key, now)
+                    latency = peripheral_delay if zone[1+j] == 1 else npc.reaction_s
+                    if now - started[key] + 1e-9 >= latency:
+                        reading.visible.append(stim)
+            self.stimulus_since[i] = started
             # 对邻人只感知近身挤压或视野内的运动。人群配对不提供穿墙的位置。
             norm = np.linalg.norm(hips[:, :2] - hips[i, :2], axis=1)
             near_body = (norm <= 1.2) | ((zone[offset:] > 0) & (norm <= 4.5))
