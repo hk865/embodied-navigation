@@ -7,8 +7,9 @@ import math
 
 import numpy as np
 
-from embodied_navigation.common.geometry.rigid import point_to_segment_dist_2d
+from embodied_navigation.common.geometry.rigid import point_to_segment_dist_2d, wrap_angle
 from .citizens import Intent, NpcArchetype, seat_point
+from .kinematics import rotate_xy
 from .reaction import face
 from .signal import phase
 from .steering import SLOT_SPACING_M, bearing, left, near_foot
@@ -31,6 +32,14 @@ class Schedule:
             if p.assignment in ("owner", "return_bag"):
                 self.reserve(p, p.home)
             p.routine_after = p.rng.uniform(11., 31.)
+            p.routine_distance = 6. + 8. * p.traits.stamina
+            if p.carries_bottle and p.assignment != "pick_self":
+                # 只让一部分普通持瓶者发生手滑，按已行走的路程错开，不在开场集体掉瓶。
+                slip = p.traits.distraction * (1. - p.traits.caution)
+                if p.assignment in ("ambient", "line") and p.rng.random() >= slip:
+                    p.routine_distance = math.inf
+                else:
+                    p.routine_distance += p.rng.uniform(9., 42.)
 
     def release(self, p):
         self.pending.pop(p.index, None)
@@ -180,11 +189,11 @@ class Schedule:
         task = p.assignment
         if task == "chat":
             p.start("chat", now, 7.8)
-        elif task in ("shoe", "photo", "pick_self"):
+        elif task in ("shoe", "pick_self"):
             if p.group:
                 self.reserve(p, p.home)
             self.micro(p, now, task)
-        elif task in ("cross", "line", "commute", "rest"):
+        elif task in ("cross", "line", "commute", "rest", "photo"):
             self.reserve(p, p.home)
             p.start("going", now)
         else:
@@ -195,15 +204,47 @@ class Schedule:
             name = "pick_self"
         if name == "pick_self":
             # 在已到达的平坦空位放物，不把瓶子落在路缘下方或设施内部。
-            spot = p.xy + .34 * bearing(p.yaw) + .13 * bearing(p.yaw + math.pi / 2)
+            spot = p.xy + rotate_xy(p.bottle_reach, p.yaw)
             if not p.carries_bottle or not self.net.free(spot, .17) or self.net.height(spot) != self.net.height(p.xy):
                 name = "stretch"
             else:
                 p.bottle_stance, p.bottle_yaw = p.xy.copy(), p.yaw
         duration = {"shoe": p.rng.uniform(4., 6.), "pick_self": 2.5, "stretch": 3.8,
                     "watch_time": 2.3, "photo": 4.1}[name]
+        if name == "shoe":
+            p.laces_done = True
+        if name == "photo":
+            p.photo_distance = p.covered + 8. + 8. * (1. - p.traits.curiosity)
         self.announce(name, p, "routine")
         p.start(name, now, duration)
+
+    def _roadside_pause(self, p, now):
+        """时间与本人已经走过的路程共同产生停步需求。拥挤路口、路面和静止排队期间不消耗机会。"""
+        if (now < p.routine_after or p.covered < p.routine_distance or p.group or p.occupied_hands
+                or p.role in (NpcArchetype.PHONE, NpcArchetype.COURIER)
+                or (p.carries_bottle and p.bottle_stance is not None)):
+            return
+        if self.opposite and (not self.net.bank(p.xy, -self.net.radius)
+                              or any(math.dist(p.xy, self.net.crosswalk_goal(k)) < 1.2 for k in self.net.lanes)):
+            return
+        if not self.net.free(p.xy, .47):
+            return
+        # 右手和左手同时参与系带。携带手机、饮品时不把道具穿进鞋面，也不重复掉落同一瓶。
+        if p.carries_bottle:
+            name = "pick_self"
+        elif p.role == NpcArchetype.COMMUTER:
+            # 匆忙通勤者通常只看一眼表，长距离赶路后才有一次停下整理鞋带的需要。
+            tie = p.assignment == "commute" and not p.laces_done and p.covered >= 28. + 25. * p.phase
+            name = "shoe" if tie else "watch_time"
+        else:
+            choices = ["watch_time", "stretch"]
+            if not p.has_device and not p.laces_done:
+                choices.append("shoe")
+            name = str(p.rng.choice(choices))
+        cooldown = p.rng.uniform(24., 48.)
+        p.routine_after = now + cooldown * (1.6 if p.role == NpcArchetype.COMMUTER else 1.)
+        p.routine_distance = p.covered + 6. + 8. * p.traits.stamina
+        self.micro(p, now, name)
 
     def _blocked_step(self, p, end, seen):
         """入座和拾物都直接移动根节点。扫掠只负责机械限位，不给人物返回遮挡者身份。"""
@@ -380,6 +421,9 @@ class Schedule:
             self.announce("rest", p, "bench")
         elif p.group:
             self._wait_for_party(p, now, "regroup")
+        elif (q.kind in ("display", "photo", "shop") and p.has_device and not p.phone_active
+              and not p.occupied_hands and p.covered >= p.photo_distance and now >= p.cooldown):
+            self.micro(p, now, "photo")
         elif q.kind in ("display", "photo", "rest", "loading", "shop"):
             p.start("browse", now, p.rng.uniform(3., 6.5))
             self.announce("browse", p, q.kind)
@@ -408,12 +452,8 @@ class Schedule:
     def next(self, p, now, seen):
         if p.phase_name == "new":
             self.initial(p, now)
-        if p.phase_name == "going" and now >= p.routine_after and not p.group and not p.occupied_hands:
-            p.routine_after = now + p.rng.uniform(24., 48.)
-            lo, hi = self.net.spec["road"]["y"]
-            if (p.role not in (NpcArchetype.COMMUTER, NpcArchetype.PHONE, NpcArchetype.COURIER)
-                    and not lo < p.xy[1] < hi):
-                self.micro(p, now, str(p.rng.choice(["shoe", "watch_time", "stretch", "pick_self"])))
+        if p.phase_name == "going":
+            self._roadside_pause(p, now)
         if p.group and p.phase_name in ("going", "regroup", "await_party"):
             # 候补时只共享约定地点，不传同伴坐标。途中改道要实际感知到领队。
             leader = self.groups[p.group][0]
@@ -487,6 +527,10 @@ class Schedule:
                 if now < p.due:
                     return result
                 p.energy = 1.
+            if state == "pick_self" and now >= p.due and p.bottle_held is False:
+                # 握空不等于拿走。保留原来的落物站位，重新对准后完整重做，不生成第二件道具或第二条掉落事件。
+                p.start("pick_self", now + self.dt, 2.5)
+                return Intent("align_bottle", face=p.bottle_yaw)
             if now < p.due:
                 if state == "regroup":
                     peers = [peer for peer in self.groups[p.group] if peer is not p]
@@ -508,6 +552,8 @@ class Schedule:
                     return Intent("browse", pose="watch", face=q.yaw)
                 if state == "pick_self":
                     approach = self.align(p, p.bottle_stance, p.bottle_yaw, p.bottle_stance, "bottle", seen)
+                    if approach is None and abs(wrap_angle(p.bottle_yaw - p.yaw)) > .04:
+                        approach = Intent("align_bottle", face=p.bottle_yaw)
                     if approach:
                         p.phase_since, p.due = now + self.dt, now + self.dt + 2.5
                         return approach
@@ -515,8 +561,9 @@ class Schedule:
                 pose = {"shoe": "bend", "photo": "lean", "stretch": "tired",
                         "watch_time": "look"}.get(state, "idle")
                 return Intent(state, pose=pose, duration=p.due - p.phase_since,
+                              face=q.yaw if state == "photo" and q else None,
                               overlay={"photo": "portrait", "watch_time": "phone"}.get(state, ""))
-            if state in ("shoe", "pick_self", "stretch", "watch_time", "photo") and q:
+            if state in ("shoe", "pick_self", "stretch", "watch_time") and q:
                 p.start("going", now)
             else:
                 self.release(p)

@@ -180,6 +180,13 @@ def _stage(engine, data):
     for name, item in world.items.items():
         if item.kind == "bag":
             item.xyz[2] = world.net.height(item.xyz) + .35 + data.sizes[name][2] / 2
+    # 历史版本没有握持回执。新版只用已冻结尺寸、动作库和重算掌心，绝不读录制的瓶体轨迹。
+    if hasattr(world, "bind_bottle"):
+        for person in world.people:
+            if person.carries_bottle:
+                height = data.sizes[f"bottle_{person.index:02d}"][2]
+                world.bind_bottle(person, height, bank)
+        world.bottle_targets(frame.palms)
     return world, graph, drive, frame, vis
 
 
@@ -213,6 +220,7 @@ def _run(engine, data, joint_window=None):
     review = {key: [] for key in ("decision_s", "channels", "ttc_s", "actions", "velocity", "phases", "travel_m")}
     released_tick = None
     sample, pose = drive, frame
+    bottle_targets = getattr(world, "bottle_targets", None)
     for i, (tick, row) in enumerate(zip(data.ticks, data.samples)):
         if i and (tick - 1) % stride == lead:
             base = data.samples[i - 1]
@@ -229,6 +237,8 @@ def _run(engine, data, joint_window=None):
             for end in steps:
                 part = [engine._drive(a, b, end/stride, (stride-end)/200.) for a, b in zip(drive, proposed)]
                 frame = graph.evaluate(now + end/200., part)
+                if bottle_targets is not None:
+                    bottle_targets(frame.palms, part, now + end/200.)
                 if end == exposure:
                     sample, pose = part, frame
             drive = proposed

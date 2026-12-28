@@ -150,9 +150,10 @@ def witness(p, seen, now, network, announce):
         if distance > 1.45:
             return Intent("call", pose="wave", face=toward, layer="social")
         if not p.helped:
-            # 遮挡时可以找向最后目击点。到达后必须重新看见倒地者，不能凭记忆触发其恢复。
-            if p.witness == "aid" and direct is None:
-                return Intent("look_for_patient", pose="watch", face=toward, layer="social")
+            # 遮挡后只能去最后目击点寻找。亲眼重见患者或道具前，不确认施救、物品查看或招手。
+            if direct is None:
+                label = "look_for_patient" if p.witness == "aid" else "look_for_object"
+                return Intent(label, pose="watch", face=toward, layer="social")
             p.helped = True
             if p.label == "kneel_check":
                 p.label_since = now

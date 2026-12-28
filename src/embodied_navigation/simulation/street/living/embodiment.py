@@ -9,7 +9,6 @@ import numpy as np
 from ..body_collision import create_hull
 from ..rigging import bind
 from ..storefront_cast import create_parcel
-from .bottle import PersonalBottle
 from .handset import create_device
 
 
@@ -138,13 +137,13 @@ class Embodiment:
                 ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
         self.grip = bank.handset
         self.hand_models = [bank.models.index(self.models[i]) for i in self.devices]
-        self.bottles = {}
+        self.bottles = world.bottles
         for p in world.people:
             if p.carries_bottle:
                 path = self.root + f"/B{p.index:03d}"
                 prop, size = create_prop(stage, path, assets, "bottle")
                 self.paths.append(path)
-                self.bottles[p.index] = PersonalBottle(size[2], bank.bottle_reach[p.model], world.net.height)
+                world.bind_bottle(p, size[2], bank)
                 self.extents.append(size.tolist())
                 ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
         self.initial = self.transforms(frame)
@@ -165,8 +164,7 @@ class Embodiment:
             objects.append([*center, 0., 0., math.sin(yaw/2), math.cos(yaw/2)])
         if self.devices:
             objects.extend(self.grip.targets(frame.matrices, self.devices, self.hand_models))
-        for i, bottle in self.bottles.items():
-            objects.append(bottle.target(frame.palms[i, 0], drives[i] if drives else None, seconds))
+        objects.extend(self.world.bottle_targets(frame.palms, drives, seconds))
         return np.vstack([frame.hulls.reshape(-1, 7), np.asarray(objects, np.float32)])
 
     def attach(self):

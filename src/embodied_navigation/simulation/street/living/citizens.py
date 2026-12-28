@@ -116,6 +116,9 @@ class Citizen:
     committed_s: float = 0.
     pause_s: float = 0.
     routine_after: float = 0.
+    routine_distance: float = 0.
+    photo_distance: float = 0.
+    laces_done: bool = False
     hold_origin: np.ndarray | None = None
     fall_heading: float = 0.
     assisted_at: float = math.inf
@@ -129,6 +132,8 @@ class Citizen:
     fabric: dict | None = None
     bottle_stance: np.ndarray | None = None
     bottle_yaw: float = 0.
+    bottle_held: bool | None = None
+    bottle_reach: tuple[float, float] = (.34, .13)
 
     @property
     def phone_active(self):

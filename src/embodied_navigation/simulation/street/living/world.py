@@ -11,6 +11,7 @@ from embodied_navigation.common.geometry.rigid import wrap_angle
 from ..patrol_metrics import closest_approach
 from .activities import Activities
 from .citizens import Intent, NpcArchetype, spawn
+from .bottle import PersonalBottle
 from .motion import Drive, RETRIEVE_S
 from .perception import Sense, StimulusBus
 from .reaction import encounter, face, reflex, witness
@@ -50,6 +51,22 @@ class LivingWorld:
         self.observed = []
         self.reroutes = 0
         self.counters = {}
+        self.bottles = {}
+
+    def bind_bottle(self, person, height, bank):
+        """实体舞台和独立重演都用同一角色的触地帧标定，不向居民传递瓶体位置。"""
+        reach = bank.bottle_reach[person.model]
+        person.bottle_reach = tuple(reach[:2])
+        self.bottles[person.index] = PersonalBottle(height, reach, self.net.height)
+
+    def bottle_targets(self, palms, drives=None, seconds=0.):
+        """每个骨架子步生成瓶体目标。下一次决策只读本人上一步的握持触觉。"""
+        targets = []
+        for i, bottle in self.bottles.items():
+            drive = drives[i] if drives is not None else None
+            targets.append(bottle.target(palms[i, 0], drive, seconds))
+            self.people[i].bottle_held = bottle.held
+        return targets
 
     @property
     def items(self):
@@ -87,7 +104,7 @@ class LivingWorld:
                 p.phase_since, p.due = now, now + (p.due - p.phase_since)
             elif p.phase_name == "pick_self":
                 # 已握住就携物避险。尚未握住则把水瓶留在原处，返回对准后重做下蹲。
-                if now - p.phase_since >= RETRIEVE_S:
+                if p.bottle_held and now - p.phase_since >= RETRIEVE_S:
                     p.start("waiting", now)
                 else:
                     p.phase_since, p.due = now, now + 2.5
@@ -207,8 +224,6 @@ class LivingWorld:
                     action = "signal"
             if intent.label == "inspect":
                 overlay = "portrait"
-            if intent.label == "browse" and p.has_device and now is not None and now - p.label_since > 1.:
-                action, overlay = "lean", "portrait"
             if p.phone_active and action in ("move", "idle"):
                 overlay = "phone"
             held = next((i for i in self.items.values() if i.holder == p.index), None)
