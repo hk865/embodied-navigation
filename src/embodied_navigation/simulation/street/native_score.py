@@ -89,6 +89,84 @@ def verified_replay_source(replay, runs):
     return source, ref, audit
 
 
+def matching_indices(stamps, ticks):
+    """完整在线关键帧必须逐一精确落在复播序列上。不能求交集后把未匹配项丢掉。"""
+    for values in (stamps, ticks):
+        a = np.asarray(values)
+        if a.ndim != 1 or not a.size or a.dtype.kind not in "iu" or np.any(a[1:] <= a[:-1]):
+            raise ValueError("同戳评分要求非空、严格递增的整数纳秒序列")
+    source = np.asarray(stamps, dtype=np.int64)
+    candidates = np.asarray(ticks, dtype=np.int64)
+    indices = np.searchsorted(candidates, source)
+    if indices[-1] >= len(candidates) or not np.array_equal(candidates[indices], source):
+        raise ValueError("存在未严格命中复播原始时戳的在线关键帧")
+    return indices
+
+
+def stage_evidence(native, replay, indices, raw, post):
+    """配置与落盘坐标双重核查，避免把在线视觉更新后的关键帧同纯雷达惯导阶段比较。"""
+    files = dict(online_camera=native / "capture/experiment.json",
+                 online_manifest=native / "observer/preflight.json",
+                 replay_manifest=replay / "observer/preflight.json",
+                 online_log=native / "observer/fastlivo_debug/mat_out.txt",
+                 replay_log=replay / "observer/fastlivo_debug/mat_out.txt")
+    missing = [k for k, f in files.items() if not f.is_file()]
+    if missing:
+        return dict(verified=False, reason="缺少后视觉阶段核验材料", missing=missing)
+    hashes = {key: sha256_file(path) for key, path in files.items()}
+    if load_json(files["online_camera"]).get("odometry_topic") != POST_VIO:
+        return dict(verified=False, reason="在线采集未绑定后视觉里程计", files=hashes)
+    details = {}
+    for label, sample, poses in (("online", indices, raw), ("replay", slice(None), post)):
+        config = load_json(files[label+"_manifest"])
+        contract = config.get("post_vio_output_contract") or {}
+        if (config.get("post_vio_odometry_enabled") is not True
+                or contract.get("pose_source") != "livo_post_vio" or contract.get("state_stage") != "post_vio"):
+            return dict(verified=False, reason="后视觉输出契约缺失或不符", stage=label, files=hashes)
+        # 前端日志每个处理时刻有两行，第二行是后视觉。有限精度日志仅交叉验证阶段，
+        # 绝不用于匹配估计时间或替代完整精度的位姿矩阵。
+        log = np.loadtxt(files[label+"_log"], ndmin=2)
+        if (len(log) != 2*len(post) or log.shape[1] < 7
+                or not np.array_equal(log[::2, 0], log[1::2, 0])):
+            return dict(verified=False, reason="双阶段坐标日志覆盖不完整", stage=label, files=hashes)
+        xyz = np.char.mod("%.6g", np.asarray(poses)[:, :3, 3]).astype(float)
+        matched = [int(np.all(log[k::2, 4:7][sample] == xyz, axis=1).sum()) for k in (0, 1)]
+        details[label] = dict(samples=len(xyz), lio_matches=matched[0], post_vio_matches=matched[1])
+        if matched[1] != len(xyz):
+            return dict(verified=False, reason="不能通过后视觉平移坐标交叉核验", stage=label,
+                        files=hashes, checks=details)
+    return dict(verified=True, topic=POST_VIO, files=hashes, checks=details)
+
+
+def matched_score(private, truth, stamps, raw, final, ticks, poses, mount, *, native, replay):
+    """四轨共用原生输入关键帧前五秒的一次刚体对齐。直接位姿差另按相同基座计算。"""
+    indices = matching_indices(stamps, ticks)
+    evidence = stage_evidence(native, replay, indices, raw, poses["post_vio"])
+    if not evidence["verified"]:
+        return dict(comparable=False, reason=evidence["reason"], evidence=evidence)
+    post = np.asarray(poses["post_vio"])[indices]
+    trajectories = dict(input_odom=raw, replay_post_vio=post, replay_lio=np.asarray(poses["lio"])[indices],
+                        final_map=final)
+    result = score_group(private, truth, stamps, trajectories, mount)
+    seconds = np.asarray(stamps, dtype=np.int64) / 1e9
+    conversion, _ = evaluation._build_imu_to_base_transform(mount)
+    online_base = evaluation.apply_right_transform(np.asarray(raw), conversion)
+    replay_base = evaluation.apply_right_transform(post, conversion)
+    difference, series = evaluation.compute_trajectory_metrics(replay_base, online_base, seconds)
+    np.savez_compressed(private / "pairwise.npz", stamp_ns=np.asarray(stamps, dtype=np.int64),
+                        replay_index=indices, **series)
+    metrics = result["metrics"]
+    baseline = metrics["input_odom"]["ate_3d_m"]["rmse"]
+    candidate = metrics["replay_post_vio"]["ate_3d_m"]["rmse"]
+    result.update(comparable=True, matched=len(indices), replay_total=len(ticks),
+                  replay_only=len(ticks)-len(indices), evidence=evidence,
+                  post_vio_minus_input_ate_rmse_m=candidate-baseline,
+                  pairwise_base=dict(translation_m=difference["ate_3d_m"], rotation_deg=difference["aoe_deg"]),
+                  definition="全体在线关键帧与复播逐纳秒同戳。后视觉与原生输入的差值为复播减在线，仅比较该组。"
+                             "两轨直接位姿差不作二次拟合。复播其余采样仍在全量组单独计分。")
+    return result
+
+
 def score(replay: Path):
     """只读回放与对应原始场次。原生地图只比较同批关键帧的原始里程计和封存终图。"""
     root = data_root()
@@ -132,6 +210,9 @@ def score(replay: Path):
             raise ValueError("关键帧数目或观测时刻与原生记录不符")
         result["recording"] = score_group(private / "recording", truth, stamps,
                                           dict(input_odom=raw, final_map=final), mount)
+        result["matched"] = matched_score(private / "matched", truth, stamps, raw, final, ticks, poses, mount,
+                                          native=native, replay=replay)
+        meta["matched_comparable"] = result["matched"]["comparable"]
         atomic_write_json(private / "scores.json", result, allow_nan=False, indent=2)
         meta.update(status="scored", truth_steps=len(truth.stamps_s), paired=len(ticks), keyframes=len(stamps),
                     map_sha256=sha256_file(native / "map/map.json"),
