@@ -72,7 +72,10 @@ def _escape(npc, seen, graph, retreat, nearby=(), *, keep_side=False):
 
 
 def reflex(p, seen, now, network, announce, *, nearby=(), planted=False):
-    if seen.startled and p.startled_clear and now >= p.startled_until:
+    # 急促侧闪只统计一次。持续危险时在第一步完成后重新找落脚位，不等冷却解除。
+    first = p.startled_clear and now >= p.startled_until
+    repeat = not p.startled_clear and not planted and now >= p.startled_until - .79
+    if seen.startled and (first or repeat):
         p.startled_clear = False
         p.startled_until = now + 1.65
         p.cooldown = now + 8.
@@ -83,13 +86,19 @@ def reflex(p, seen, now, network, announce, *, nearby=(), planted=False):
             p.flinch = "brace"
         else:
             p.flinch = ("left" if signed > 0 else "right") if abs(signed) > .35 else "back"
-        announce("social_startle_penalty", p, seen.channel, seen=seen)
+        # 同方向连续跨步时同一后撤片段已经播完，续步用按累计行程驱动的普通步态。
+        if repeat and p.flinch != "brace" and p.label == "flinch_" + p.flinch:
+            p.flinch = "stride"
+        if first:
+            announce("social_startle_penalty", p, seen.channel, seen=seen)
     if now > p.startled_until + 1.2 and seen.dog_distance > 1.9:
         p.startled_clear = True
     if planted:
         return None
     if now < p.startled_until:
         if now < p.startled_until - .79:
+            if p.flinch == "stride":
+                return Intent("yield", p.step_aside, 1.26, layer="reflex")
             if p.flinch == "brace":
                 return Intent("flinch_brace", pose="watch", face=p.yaw, layer="reflex")
             return Intent("flinch_" + p.flinch, p.step_aside, 1.75, p.flinch, .86,
