@@ -5,7 +5,7 @@ from unittest import TestCase
 import numpy as np
 
 from embodied_navigation.simulation.street.living.motion import Drive, key_frame
-from embodied_navigation.simulation.street.living.perception import Percept, Robot
+from embodied_navigation.simulation.street.living.perception import Percept, Robot, Visual
 from embodied_navigation.simulation.street.living.steering import Network, steer, sweep_fraction
 from living_fixtures import world as district
 
@@ -48,6 +48,42 @@ class ReservationTests(TestCase):
         schedule.next(group[count], .2, Percept())
         self.assertIn(group[count].index, schedule.slots[target])
         self.check_capacity(schedule)
+
+    def test_busy_rest_point_reopens_after_recovery_but_never_closes_in_control(self):
+        world = district(layout="ward")
+        senior, walker = world.people[6], world.people[15]
+        self.assertFalse(world.schedule.reserve(walker, senior.home))
+        self.assertFalse(world.schedule.slots[senior.home])
+        world.activities.gates.add("fall")
+        self.assertEqual(world.activities.next(senior, 0., Percept()).label, "fallen")
+        self.assertFalse(world.schedule.reserve(walker, senior.home))
+        world.activities.next(senior, senior.due, Percept())
+        self.assertTrue(world.schedule.reserve(walker, senior.home))
+        self.check_capacity(world.schedule)
+        control = district(episode=2, layout="ward")
+        self.assertTrue(control.schedule.reserve(control.people[15], senior.home))
+
+    def test_observer_looks_between_visible_owner_and_bag_without_peeking(self):
+        world = district()
+        observer, owner = world.people[10], world.people[11]
+        observer.xy = np.zeros(2)
+        bag = Visual("bag", -2, np.array([-2., .45, .7]), owner.index)
+        nearby = Visual("attendant", owner.index, np.array([-2., -.45, 1.]), owner.index)
+        seen = Percept(visible=[bag, nearby])
+        look = world.activities.next(observer, 0., seen)
+        self.assertAlmostEqual(look.focus, np.pi)
+        self.assertLess(look.face, look.focus)
+        self.assertTrue(observer.saw_owner)
+        owner.xy = np.array([9., -8.])
+        hidden = world.activities.next(observer, 8., Percept(visible=[bag]))
+        self.assertAlmostEqual(hidden.focus, hidden.face)
+        self.assertFalse(observer.left_item)
+        self.assertEqual(hidden.label, "browse_bench")
+        far = Visual("attendant", owner.index, np.array([-2., -2.20, 1.]), owner.index)
+        world.activities.next(observer, 8.1, Percept(visible=[bag, far]))
+        self.assertTrue(observer.left_item)
+        self.assertEqual(observer.first_unattended, 8.1)
+        self.assertNotEqual(observer.phase_name, "scout")
 
     def test_full_crossing_queues_do_not_lock_both_banks(self):
         world = district(n=24)
@@ -261,6 +297,31 @@ class PassingTests(TestCase):
         self.assertIsNotNone(second.detour)
         self.assertTrue(world.net.connects(second.xy, second.detour[None])[0])
         self.assertGreater(np.linalg.norm(second.detour - first.xy), np.linalg.norm(first.xy - second.xy))
+
+    def test_cornered_partner_can_be_helped_by_the_other_walker_backing_out(self):
+        world = district()
+        walker, other = world.people[:2]
+        edge = world.net.top - .48
+        wall = [[[-1.40, edge + .43, 0.], [-.26, edge + .86, 2.]]]
+        net = Network(world.layout, wall)
+        walker.xy = np.array([0., edge])
+        other.xy = walker.xy + [.36, .48]
+        walker.label = "going"
+        walker.target = np.array([2., edge])
+        seen = Percept(neighbors=[other.index])
+        walker.blocked = 3.1
+        steer(walker, world.people, seen, walker.target, 1., net, .1, [])
+        self.assertIsNone(walker.detour)
+        walker.blocked = 3.5
+        step = steer(walker, world.people, seen, walker.target, 1., net, .1, [])
+        self.assertIsNotNone(walker.detour)
+        self.assertEqual(walker.detour[1], edge)
+        self.assertLess(walker.detour[0], walker.xy[0])
+        self.assertTrue(net.connects(walker.xy, walker.detour[None])[0])
+        self.assertLess(step[0], 0.)
+        self.assertGreaterEqual(step[1], 0.)
+        self.assertLessEqual(np.linalg.norm(step), .23 + 1.e-10)
+        self.assertGreater(np.linalg.norm(walker.xy + .1 * step - other.xy), .6)
 
     def test_busy_curb_does_not_trap_a_pedestrian_already_on_the_road(self):
         world = district()

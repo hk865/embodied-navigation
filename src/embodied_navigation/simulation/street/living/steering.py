@@ -283,7 +283,9 @@ def _pull_over(person, people, seen, target, graph):
         return target
     at = person.xy
     neighbors = [people[j] for j in seen.neighbors if math.dist(people[j].xy, at) <= 1.8]
-    waiting = [q for q in neighbors if (q.anchored or person.index > q.index) and math.dist(q.xy, at) < .9]
+    # 先按编号让一方退避。已贴身且半秒后仍走不动时，对方可能受墙角约束，本人也要尝试侧退。
+    waiting = [q for q in neighbors if math.dist(q.xy, at) < .9 and (
+        q.anchored or person.index > q.index or (person.blocked >= 3.5 and math.dist(q.xy, at) < .62))]
     if not waiting:
         return target
     axis = normalize(min(waiting, key=lambda q: math.dist(q.xy, at)).xy - at)
@@ -296,11 +298,16 @@ def _pull_over(person, people, seen, target, graph):
             step = normalize(d, radius)
             xy = at + step
             if side and graph.bank(xy, .48) != side:
-                continue
+                # 贴路缘时把退避方向投影到路缘切线，保留向后退开的一步。
+                if abs(step[0]) < radius * .5:
+                    continue
+                step = np.array([math.copysign(radius, step[0]), 0.])
+                xy = at + step
             if not graph.free(xy) or not graph.connects(at, xy[None])[0]:
                 continue
             t = np.clip((away @ step) / (radius * radius), 0., 1.)
-            if np.min(np.linalg.norm(away - t[:, None]*step, axis=1)) < .60:
+            # 最近点就在起点说明正从接触处分离。此时不因上一步的数值舍入禁止撤离。
+            if np.any((t > 0.) & (np.linalg.norm(away - t[:, None] * step, axis=1) < .60)):
                 continue
             clearance = np.min(np.linalg.norm(away - step, axis=1))
             score = min(clearance, 1.2) + .3 * graph.free(xy, .55) - .3 * math.dist(xy, target)

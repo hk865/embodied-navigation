@@ -7,6 +7,8 @@ import math
 
 import numpy as np
 
+from embodied_navigation.common.geometry.rigid import wrap_angle
+
 from .citizens import Intent, seat_point
 from .perception import Visual
 from .reaction import face
@@ -38,6 +40,9 @@ class Activities:
         self.last_pos = None
         self.carrier_state = None
         for p in self.people:
+            if p.assignment == "senior" and "fall" in incidents:
+                # 取消事件角色已经使用的休息席，不改变通行区域和施救者的感知。
+                self.schedule.unattended.add(p.home)
             if p.assignment in ("owner", "return_bag"):
                 q = self.net.points[p.home]
                 held = p.assignment == "return_bag"
@@ -152,6 +157,7 @@ class Activities:
     def _observe_bag(self, p, seen, q, now):
         item = self.items[q.name]
         bag = next((s for s in seen.visible if s.kind == "bag" and s.subject == item.owner), None)
+        owner = None
         if bag:
             p.bag_seen, p.last_bag = bag.xyz[:2].copy(), now
             owner = next((s for s in seen.visible if s.kind == "attendant" and s.source == bag.subject), None)
@@ -179,7 +185,12 @@ class Activities:
                 p.start("new", now)
         elif bag and now - p.first_unattended > 1.75 and "removal" in self.incidents:
             p.start("scout", now, 2.4)
-        return Intent("browse_bench", pose="idle", face=toward, focus=toward)
+        # 同时看得见人和包时，头部跟随两条视线的角平分线。身体继续面向长椅。
+        # 一旦失去视线，只回看上次亲眼见过的包，不根据隐藏主人位置作判断。
+        focus = toward
+        if owner is not None and not p.left_item:
+            focus += .5 * wrap_angle(face(p.xy, owner.xyz) - toward)
+        return Intent("browse_bench", pose="idle", face=toward, focus=focus)
 
     def _clear_landing(self, person, yaw):
         """导演只在身体扫掠段可用时释放失衡动作。预测来人时只延后开场，不给角色提供隐蔽目标。"""
@@ -222,6 +233,7 @@ class Activities:
             return Intent("fallen", pose="fall", duration=p.due - p.phase_since, face=p.fall_heading)
         self.announce("recovery", p, "assisted" if np.isfinite(p.assisted_at) else "rest")
         p.departed = True
+        self.schedule.unattended.discard(p.home)
         self.schedule.reserve(p, self.net.spec["departures"]["recovery"])
         p.start("going", now)
         return None
