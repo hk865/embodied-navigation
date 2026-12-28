@@ -161,6 +161,9 @@ class LivingWorld:
         if intent.label == "fallen":
             return fall_velocity(p, self.time, self.dt)
         if intent.goal is None:
+            # 主动停看或被社交事件抢占时没有尝试迈步，这段时间不应计入路线受阻。
+            if p.phase_name == "going" and p.target is not None:
+                p.last_progress += self.dt
             return np.zeros(2)
         target = self._waypoint(p, intent.goal)
         if target is None:

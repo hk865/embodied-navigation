@@ -11,6 +11,7 @@ from embodied_navigation.common.geometry.rigid import point_to_segment_dist_2d, 
 from .citizens import Intent, NpcArchetype, seat_point
 from .kinematics import rotate_xy
 from .reaction import face
+from .reunion import CompanionMemory
 from .signal import phase
 from .steering import SLOT_SPACING_M, bearing, left, near_foot
 
@@ -34,6 +35,7 @@ class Schedule:
         self.groups = defaultdict(list)
         self.opposite = network.opposite
         self.pending = {}
+        self.companions = {p.index: CompanionMemory() for p in people if p.group}
         self.side = {p.index: self.net.bank(p.xy, .48) for p in people}
         for p in people:
             if p.group:
@@ -52,6 +54,8 @@ class Schedule:
 
     def release(self, p):
         self.pending.pop(p.index, None)
+        if p.group:
+            self.companions[p.index].retried = False
         if p.reservation:
             transit = self.in_transit[p.reservation]
             (transit if p.index in transit else self.slots[p.reservation]).remove(p.index)
@@ -488,6 +492,9 @@ class Schedule:
         return Intent("seated", pose="chair", duration=p.due - p.phase_since, face=q.yaw)
 
     def next(self, p, now, seen):
+        if p.group:
+            visible = ((peer.index, peer.xy) for peer in self.groups[p.group] if peer.index in seen.neighbors)
+            self.companions[p.index].observe(p, now, visible)
         if p.phase_name == "new":
             self.initial(p, now)
         if p.phase_name == "going":
@@ -535,15 +542,20 @@ class Schedule:
                     self._arrived(p, q, now)
                     continue
                 if p.blocked > 6.:
-                    self.release(p)
-                    self.choose(p, now)
-                    continue
+                    retry = p.group and q.kind != "crossing" and self.companions[p.index].retry(p, goal)
+                    if not retry:
+                        self.release(p)
+                        self.choose(p, now)
+                        continue
                 pace = p.speed
                 if p.group:
                     for peer in self.groups[p.group]:
                         if peer.index in seen.neighbors and math.dist(p.xy, peer.xy) > 1.45:
                             if math.dist(p.xy, goal) < math.dist(peer.xy, goal):
                                 pace *= .66
+                    step = self.companions[p.index].look_back(p, now, goal, seen, self.net)
+                    if step:
+                        return step
                 return Intent(state, goal, pace)
 
             if state == "in_line":
