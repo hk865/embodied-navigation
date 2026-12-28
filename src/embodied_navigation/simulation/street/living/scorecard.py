@@ -444,7 +444,7 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
     touching = reconcile_contacts(source_rows(p / "contacts.jsonl"), source, stamps[0], stamps[-1])
     contact_motion(touching, motion, director, frames)
     signals = startle_attribution(commands, load_json(run / "config/living.json")["reflex"])
-    patrol = route_coverage(layout["route"], motion["robot"][:, :2])
+    patrol = route_coverage(layout["route"], motion["robot"][:, :2], times=stamps)
     revisit_checks = revisit(rows, motion, sight)
     counts = Counter(r["kind"] for r in rows)
     startles = signals["raw_count"]

@@ -161,7 +161,30 @@ def contacts(rows, start, end):
                 before_sampling_headers=before, after_sampling_headers=after, merge_gap_s=.2)
 
 
-def route_coverage(route, xy, tolerance=1.25):
+def _return_visit(points, xy, times, tolerance):
+    """分开检验离开再返回、沿途依次到点和终点停靠。往返一小段不能冒充巡完路线。"""
+    distance = np.linalg.norm(xy - xy[0], axis=1)
+    away = np.flatnonzero(distance >= 8.)
+    after = int(away[0]) if len(away) else len(distance)
+    nearby = np.flatnonzero(distance[after:] <= tolerance) + after
+    visits = []
+    offset = 0
+    for target in points:
+        inside = np.flatnonzero(np.linalg.norm(xy[offset:]-target, axis=1) <= tolerance)
+        if not len(inside):
+            break
+        offset += int(inside[0])
+        visits.append(float(times[offset]))
+        offset += 1
+    return dict(departure_radius_m=8., max_range_m=float(distance.max()),
+                departed_s=float(times[after]) if len(away) else None,
+                first_return_s=float(times[nearby[0]]) if len(nearby) else None,
+                closest_after_departure_m=float(distance[after:].min()) if len(away) else None,
+                ordered_waypoint_times_s=visits, waypoints=len(points),
+                reached_all_in_order=len(visits) == len(points))
+
+
+def route_coverage(route, xy, tolerance=1.25, *, times=None):
     """逐段投影到最近的基准线，累计实际扫过的弧长单元。跳变、静止和反复摆动不重复计路。"""
     points = np.asarray(route, dtype=float)
     steps = np.diff(points, axis=0)
@@ -192,10 +215,13 @@ def route_coverage(route, xy, tolerance=1.25):
         for a, b in zip(covered[:-1], covered[1:]):
             if b-a <= 2*radius and np.all(gap[a:b] <= tolerance):
                 crossed[a:b] = True
-    return dict(route_m=total, traversed_m=float(stride*crossed.sum()),
-                coverage=float(crossed.mean()), tolerance_m=tolerance, bin_m=stride,
-                outside_fraction=float((~near).mean()), return_gap_m=float(np.linalg.norm(xy[-1]-xy[0])),
-                path_m=float(moved.sum()))
+    metrics = dict(route_m=total, traversed_m=float(stride*crossed.sum()),
+                   coverage=float(crossed.mean()), tolerance_m=tolerance, bin_m=stride,
+                   outside_fraction=float((~near).mean()), return_gap_m=float(np.linalg.norm(xy[-1]-xy[0])),
+                   path_m=float(moved.sum()))
+    if times is not None:
+        metrics["visit"] = _return_visit(points, xy, times, tolerance)
+    return metrics
 
 
 def _envelopes(director, geometry):

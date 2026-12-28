@@ -174,6 +174,27 @@ class EventChecks(unittest.TestCase):
 
 
 class GeometryChecks(unittest.TestCase):
+    def test_return_after_patrol_is_distinct_from_terminal_distance_and_progress(self):
+        route = [[0., 0.], [9., 0.], [9., 10.], [0., 10.], [0., 0.]]
+        samples = np.vstack([np.linspace(a, b, 100) for a, b in zip(route, route[1:])])
+        xy = np.vstack((samples, samples[:50]))
+        times = np.arange(len(xy)) * .005
+        progress = route_coverage(route, xy, times=times)
+        self.assertGreater(progress["return_gap_m"], 4.)
+        visit = progress["visit"]
+        self.assertTrue(visit["reached_all_in_order"])
+        self.assertEqual(visit["closest_after_departure_m"], 0.)
+        self.assertGreater(visit["first_return_s"], visit["departed_s"])
+        back = np.vstack((samples[:100], samples[99::-1]))
+        returned = route_coverage(route, back, times=times[:len(back)])
+        self.assertLess(returned["coverage"], .26)
+        self.assertFalse(returned["visit"]["reached_all_in_order"])
+        self.assertIsNotNone(returned["visit"]["first_return_s"])
+        still = route_coverage(route, samples[:25], times=times[:25])["visit"]
+        self.assertIsNone(still["departed_s"])
+        self.assertIsNone(still["first_return_s"])
+        self.assertIsNone(still["closest_after_departure_m"])
+
     def test_invalid_depth_and_duplicate_rays_do_not_prove_absence(self):
         depth = np.array([[3., np.inf, np.nan, 1., 2.03]])
         points = np.array([[2*x, 0, -2.] for x in (0, 0, 1, 2, 3, 4)])
