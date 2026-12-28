@@ -251,12 +251,12 @@ class LivingWorld:
                                 action, elapsed, intent.duration, p.look, down, overlay, p.heading_rate, p.has_device))
         return result
 
-    def decide(self, now, robot, heads, axes, hips, clear, adjacent=None, *, lifted_bags=None):
+    def decide(self, now, robot, heads, axes, hips, clear, adjacent=None, *, lifted_bags=None, trace=None):
         self.time = now
         self.bus.begin(now)
         self.activities.advance(robot)
         self.activities.broadcast(now, heads, hips, lifted_bags)
-        seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear, adjacent)
+        seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear, adjacent, trace=trace)
         self.observed = seen
         self.intents = [self._choose(p, s) for p, s in zip(self.people, seen)]
         for p, d in zip(self.people, self.intents):

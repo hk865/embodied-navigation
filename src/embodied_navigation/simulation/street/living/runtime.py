@@ -31,21 +31,23 @@ def _robot(position, wxyz, velocity):
 
 
 def _drive(a, b, fraction, remaining):
-    def lerp(x, y):
-        return x + (y - x) * fraction
-
-    return Drive(tuple(lerp(x, y) for x, y in zip(a.position, b.position)),
-                 a.yaw + wrap_angle(b.yaw - a.yaw) * fraction, b.speed, lerp(a.distance, b.distance),
-                 b.action, max(0., b.elapsed - remaining), b.duration, lerp(a.look, b.look), lerp(a.pitch, b.pitch),
+    x, y, z = a.position
+    u, v, w = b.position
+    xyz = x + (u - x) * fraction, y + (v - y) * fraction, z + (w - z) * fraction
+    return Drive(xyz, a.yaw + wrap_angle(b.yaw - a.yaw) * fraction, b.speed,
+                 a.distance + (b.distance - a.distance) * fraction,
+                 b.action, max(0., b.elapsed - remaining), b.duration,
+                 a.look + (b.look - a.look) * fraction, a.pitch + (b.pitch - a.pitch) * fraction,
                  b.overlay, b.turn_rate, b.device)
 
 
 def interpolate(a, b, steps):
     """批量生成相邻骨架之间每个五毫秒物理步所需的运动学目标。"""
     samples = np.arange(1, steps + 1, dtype=np.float32)[:, None, None] / steps
-    xyz = a[:, :3] + (b[:, :3] - a[:, :3]) * samples
-    quat = blend(a[:, 3:], b[:, 3:], samples)
-    return np.ascontiguousarray(np.concatenate([xyz, quat], axis=-1), np.float32)
+    out = np.empty((steps, len(a), 7), dtype=np.float32)
+    out[..., :3] = a[:, :3] + (b[:, :3] - a[:, :3]) * samples
+    out[..., 3:] = blend(a[:, 3:], b[:, 3:], samples)
+    return out
 
 
 def decide_drives(world, graph, now, robot, prior, frame, vis):
@@ -54,7 +56,7 @@ def decide_drives(world, graph, now, robot, prior, frame, vis):
     vis.update(matrices[:, rig.part_ids])
     velocities = [p.velocity for p in world.people]
     drive = world.decide(now, robot, matrices[:, rig.head, :3, 3], frame.gaze,
-                         matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent,
+                         matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent, trace=vis.trace,
                          lifted_bags=world.activities.lifted_bags(frame.palms, graph.bank))
     for i, (before, after) in enumerate(zip(prior, drive)):
         if before.action != after.action and after.action in ("left", "right", "back"):

@@ -12,10 +12,16 @@ def unit(q):
     return q / np.linalg.norm(q, axis=-1, keepdims=True)
 
 
+def _sum4(v):
+    """四元数固定四项，按原顺序相加并保留尾轴。"""
+    return (v[..., 0] + v[..., 1] + v[..., 2] + v[..., 3])[..., None]
+
+
 def blend(a, b, w):
     """按最短弧在同半球插值并归一化。即使两个源文件用了相反符号也不会翻面。"""
-    sign = np.where(np.sum(a * b, axis=-1, keepdims=True) < 0, -1.0, 1.0)
-    return unit(a * (1 - w) + b * (sign * w))
+    sign = np.where(_sum4(a * b) < 0, -1.0, 1.0)
+    q = a * (1 - w) + b * (sign * w)
+    return q / np.sqrt(_sum4(q * q))
 
 
 def spin(q, radians):

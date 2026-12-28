@@ -112,6 +112,31 @@ class Visibility:
         body = candidates[:count]
         return not body.any() or not intersects(eye, point, self.lo[body], self.hi[body]).any()
 
+    def trace(self, eyes, points, observers=None, subjects=None):
+        """并行检测一组有限线段，无主体编号时只查静态近接。精筛仍用原有逐轴判据。"""
+        touch = observers is None
+        lo, hi = (self.static[:, 0], self.static[:, 1]) if touch else (self.a, self.b)
+        low, high = np.minimum(eyes, points), np.maximum(eyes, points)
+        # 线段包围盒只排除确定不相交的组合，边界相等的交给精筛，保留近乎平行和端点容差。
+        mask = (low[:, 0, None] <= hi[:, 0]) & (high[:, 0, None] >= lo[:, 0])
+        for axis in (1, 2):
+            mask &= low[:, axis, None] <= hi[:, axis]
+            mask &= high[:, axis, None] >= lo[:, axis]
+        rows, ids = np.nonzero(mask)
+        if not touch:
+            keep = (ids >= len(self.lo)) | ((ids != observers[rows]) & (ids != subjects[rows]))
+            rows, ids = rows[keep], ids[keep]
+        hit = intersects(eyes[rows], points[rows], lo[ids], hi[ids])
+        rows, ids = rows[hit], ids[hit]
+        if not touch and rows.size:
+            person = ids < len(self.lo)
+            rays, actors = rows[person], ids[person]
+            fine = intersects(eyes[rays, None], points[rays, None], self.lo[actors], self.hi[actors])
+            rows = np.concatenate((rows[~person], rays[fine.any(axis=1)]))
+        visible = np.ones(len(eyes), dtype=bool)
+        visible[rows] = False
+        return visible
+
     def adjacent(self, a, b):
         """近身挤压可被遮住眼睛的人感知，但不能穿过实墙。"""
         return not intersects(a, b, self.static[:, 0], self.static[:, 1]).any()
@@ -130,6 +155,33 @@ class Percept:
     leg_obstacle: np.ndarray | None = None
 
 
+def _visible_targets(eyes, zones, hips, targets, images, clear, adjacent, trace):
+    """共用视锥与近身筛选。原生和重演按整批求交，单条回调用相同输入逐线求交。"""
+    sources = np.array([cue.source for cue in images] + list(range(len(hips))), dtype=int)
+    first = len(images)
+    distance = np.linalg.norm(hips[:, None, :2] - hips[None, :, :2], axis=2)
+    near = distance <= 1.2
+    np.fill_diagonal(near, False)
+    active = zones[:, 1:] != 0
+    active[:, first:] &= distance <= 4.5
+    active[:, first:] |= near
+    active &= sources[None, :] != np.arange(len(eyes))[:, None]
+    # 近身挤压允许遮住眼睛，不允许隔墙。已确认的近身对象不再发视觉射线。
+    a, b = np.nonzero(near)
+    if trace is not None:
+        squeezed = trace(hips[a], hips[b])
+    else:
+        squeezed = np.array([adjacent is not None and adjacent(hips[i], hips[j]) for i, j in zip(a, b)], bool)
+    active[a[squeezed], first + b[squeezed]] = False
+    i, j = np.nonzero(active)
+    if trace is not None:
+        active[i, j] = trace(eyes[i], targets[1 + j], i, sources[j])
+    else:
+        active[i, j] = [clear(int(row), int(sources[k]), eyes[row], targets[1 + k]) for row, k in zip(i, j)]
+    active[a[squeezed], first + b[squeezed]] = True
+    return active
+
+
 class Sense:
     """每人的反应计时从首次连续看见开始。失去视线后不延续目标真值。"""
 
@@ -144,16 +196,19 @@ class Sense:
         self.near_ticks = np.zeros(n, dtype=int)
         self.footing_ticks = np.zeros(n, dtype=int)
 
-    def sample(self, now, people, heads, axes, hips, robot, bus, clear, adjacent=None):
+    def sample(self, now, people, heads, axes, hips, robot, bus, clear, adjacent=None, *, trace=None):
         cfg = self.spec["perception"]
         reflex = self.spec["reflex"]
         targets = np.vstack([robot.xyz, *(v.xyz for v in bus.images), hips])
         offset = 1 + len(bus.images)
+        eyes = heads + .077 * axes
+        zones = np.stack([cones(eyes[i], axes[i], targets, cfg, npc.phone_active)
+                          for i, npc in enumerate(people)])
+        visible = _visible_targets(eyes, zones, hips, targets, bus.images, clear, adjacent, trace)
         frames = []
         for i, npc in enumerate(people):
-            eye = heads[i] + .077 * axes[i]
+            eye, zone = eyes[i], zones[i]
             reading = Percept(bearing=bus.listen(eye))
-            zone = cones(eye, axes[i], targets, cfg, npc.phone_active)
             rel = robot.xyz[:2] - npc.xy
             distance = math.hypot(*rel)
             velocity = robot.velocity[:2] - npc.velocity
@@ -198,26 +253,17 @@ class Sense:
                 self.footing_ticks[i] += 1
             # 听声可以即时转头。读屏时认出事件仍需连续通视，遮挡、换人或再次掉落都重新计时。
             started = {}
-            for j in np.flatnonzero(zone[1:offset]):
+            for j in np.flatnonzero(visible[i, :offset-1]):
                 stim = bus.images[j]
-                if stim.source != i and clear(i, stim.source, eye, stim.xyz):
-                    if not npc.phone_active:
-                        reading.visible.append(stim)
-                        continue
-                    key = (stim.kind, stim.source, stim.subject, stim.onset)
-                    started[key] = self.stimulus_since[i].get(key, now)
-                    latency = peripheral_delay if zone[1+j] == 1 else npc.reaction_s
-                    if now - started[key] + 1e-9 >= latency:
-                        reading.visible.append(stim)
-            self.stimulus_since[i] = started
-            # 对邻人只感知近身挤压或视野内的运动。人群配对不提供穿墙的位置。
-            norm = np.linalg.norm(hips[:, :2] - hips[i, :2], axis=1)
-            near_body = (norm <= 1.2) | ((zone[offset:] > 0) & (norm <= 4.5))
-            for j in np.flatnonzero(near_body):
-                if i == j:
+                if not npc.phone_active:
+                    reading.visible.append(stim)
                     continue
-                squeezed = norm[j] <= 1.2 and adjacent is not None and adjacent(hips[i], hips[j])
-                if squeezed or clear(i, int(j), eye, hips[j]):
-                    reading.neighbors.append(int(j))
+                key = (stim.kind, stim.source, stim.subject, stim.onset)
+                started[key] = self.stimulus_since[i].get(key, now)
+                latency = peripheral_delay if zone[1+j] == 1 else npc.reaction_s
+                if now - started[key] + 1e-9 >= latency:
+                    reading.visible.append(stim)
+            self.stimulus_since[i] = started
+            reading.neighbors = np.flatnonzero(visible[i, offset-1:]).tolist()
             frames.append(reading)
         return frames
