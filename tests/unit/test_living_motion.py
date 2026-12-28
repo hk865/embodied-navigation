@@ -5,11 +5,43 @@ import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from embodied_navigation.simulation.street.living.bottle import PersonalBottle
 from embodied_navigation.simulation.street.living.kinematics import blend, spin, transform_array
 from embodied_navigation.simulation.street.living.motion import Drive, choose_clip, key_frame
+from living_fixtures import read, world
 
 
 class LivingMotionTest(unittest.TestCase):
+    def test_outfit_is_seeded_and_does_not_change_the_actor_count_prefix(self):
+        def descriptions(n, seed):
+            descriptions = read("living_motion")["models"]
+            return [p.appearance(descriptions) for p in world(n=n, seed=seed).people]
+
+        row = descriptions(24, 41)
+        self.assertEqual(row[:18], descriptions(18, 41))
+        self.assertNotEqual([x["fabric"] for x in row], [x["fabric"] for x in descriptions(24, 15)])
+        self.assertGreaterEqual(len({x["description"] for x in row}), 20)
+        self.assertIn("墨镜", row[10]["description"])
+        self.assertIn("黑色背心", row[12]["description"])
+
+    def test_bottle_falls_remains_on_ground_until_owner_returns(self):
+        bottle = PersonalBottle(.25, np.array([.35, .1, .2]), lambda p: .34)
+        raised = np.array([1., 1., 1.3])
+        origin = bottle.target(raised, None, 0.)
+        d = Drive((1., 1., .34), np.pi/2, action="retrieve", duration=2.5)
+        self.assertEqual(bottle.target(raised, d, .1), origin)
+        self.assertAlmostEqual(bottle.target(raised, d, .3)[2], origin[2] - 9.81 * .02)
+        rest = bottle.target(raised, None, .8)
+        np.testing.assert_allclose(rest[:3], [.9, 1.35, .465])
+        self.assertEqual(bottle.target(raised, None, 10.), rest)
+        grip = Drive(d.position, d.yaw, action=d.action, elapsed=1.35, duration=2.5)
+        self.assertEqual(key_frame("retrieve", grip, 0, 75, 0, 0), 41)
+        self.assertEqual(bottle.target(raised, grip, 11.), rest)
+        self.assertFalse(bottle.held)
+        bottle.target(np.array([.9, 1.35, .54]), grip, 12.)
+        self.assertTrue(bottle.held)
+        self.assertEqual(bottle.target(raised, None, 14.), origin)
+
     def test_no_quaternion_flip_between_opposite_encodings(self):
         q = Rotation.from_euler("z", [0.1, -2., 3.]).as_quat()
         np.testing.assert_allclose(blend(q, -q, .5), q, atol=1e-7)

@@ -82,8 +82,8 @@ def _compose(stage, run, out, plan, director, paths):
     sign = load_json(run / "config/storefront.json")["sign"]
     assemble(stage, assets, out, layout, sign, plan["stage"] == "urbanverse")
     models = [p["model"] for p in director["actors"]]
-    bank = MotionBank(data_root() / plan["bank"], models)
-    attrs = author_skins(stage, assets, bank, models)
+    bank = MotionBank(data_root() / plan["bank"], models, geometry_only=True)
+    attrs = author_skins(stage, assets, bank, models, [p.get("fabric") for p in director["actors"]])
     links = robot_ops(stage, data_root() / "runtime_assets/robot/go2_description/go2_description.usda", paths)
     props = []
     for i, meta in enumerate(director["props"]):

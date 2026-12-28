@@ -139,7 +139,8 @@ class Ledger:
         times, labels = self.frames["times"], self.frames["labels"][:, actor]
         k = int(np.searchsorted(times, self.t[i]-1e-7))
         interrupt = {"rubberneck", "approach_aid", "approach_check", "call", "beckon", "kneel_check",
-                     "form_circle", "watch_circle", "detour", "yield", "block", "inspect", "greet", "glare"}
+                     "form_circle", "watch_circle", "detour", "yield", "block", "inspect", "greet", "glare",
+                     "approach_bottle", "align_bottle"}
         segments = []
         while k < len(times) and labels[k] == kind:
             start = k
@@ -168,7 +169,23 @@ class Ledger:
                 valid = self.sight["stamp_ns"][start:end] >= 0
                 if not np.any(valid & (pixels >= MIN_PIXELS) & (head[ticks] < 1.2)):
                     continue
-            proof = lowered, None, None, stop, "动作结束" if end < len(times) else "采集截止", end < len(times)
+            bottle = next((j for j, obj in enumerate(self.props) if obj["kind"] == "bottle"
+                           and obj["owner"] == actor), None)
+            if kind == "pick_self" and bottle is not None:
+                # 有实体瓶时，单独的低头或手臂动画不构成捡回证据。
+                xyz = self.motion["props"][:, bottle, :3]
+                lo, hi = self.layout["road"]["y"]
+                floor = np.where((lo < xyz[:, 1]) & (xyz[:, 1] < hi),
+                                 self.layout["road"]["floor_m"], self.layout["floor_m"])
+                height = xyz[:, 2] - floor - self.props[bottle]["size_xyz_m"][2] / 2
+                landed = _first(np.abs(height) < .01, i, b)
+                if landed is None:
+                    continue
+                lifted = _first(height > .08, max(landed, lowered), b)
+                if lifted is not None:
+                    proof = landed, bottle, float(self.t[lifted]), stop, "本人弯腰捡回水瓶", end < len(times)
+            else:
+                proof = lowered, None, None, stop, "动作结束" if end < len(times) else "采集截止", end < len(times)
         return proof
 
     def _physical(self, command):

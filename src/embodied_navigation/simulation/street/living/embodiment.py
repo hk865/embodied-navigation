@@ -9,13 +9,14 @@ import numpy as np
 from ..body_collision import create_hull
 from ..rigging import bind
 from ..storefront_cast import create_parcel
+from .bottle import PersonalBottle
 from .citizens import NpcArchetype
 from .kinematics import transform_array
 from .steering import bearing
 
 
-def author_skins(stage, assets, bank, models):
-    from pxr import UsdGeom, UsdSkel, Vt
+def author_skins(stage, assets, bank, models, fabrics=None):
+    from pxr import Gf, Usd, UsdGeom, UsdSkel, Vt
 
     root = assets / "people/Isaac/People/Characters"
     scales = Vt.Vec3hArray.FromNumpy(np.ones((len(bank.rig.joints), 3), np.float16))
@@ -24,7 +25,14 @@ def author_skins(stage, assets, bank, models):
     for i, name in enumerate(models):
         path = f"/Residents/A{i:03d}"
         base = UsdGeom.Xform.Define(stage, path).AddTranslateOp()
-        stage.DefinePrim(path + "/Rig").GetReferences().AddReference(str(root / name / (name + ".usd")))
+        rig = stage.DefinePrim(path + "/Rig")
+        rig.GetReferences().AddReference(str(root / name / (name + ".usd")))
+        if fabrics and fabrics[i]:
+            outfit = fabrics[i]
+            material = "opaque__fabric__" + outfit["key"]
+            tint, = [p.GetAttribute("inputs:diffuse_tint") for p in Usd.PrimRange(rig)
+                     if p.GetParent().GetName() == material and p.HasAttribute("inputs:diffuse_tint")]
+            tint.Set(Gf.Vec3f(*outfit["rgb"]))
         skeleton = stage.GetPrimAtPath(path + bank.skeletons[name])
         animation = UsdSkel.Animation.Define(stage, path + "/Motion")
         animation.CreateJointsAttr(bank.rig.joints.tolist())
@@ -82,10 +90,17 @@ def _handset(stage, path):
 
 def create_prop(stage, path, assets, kind):
     """在线场景与独立复播共用相同的握持物尺寸和模型中心。"""
+    from pxr import Usd, UsdGeom, UsdPhysics
+
     if kind == "phone":
         return _handset(stage, path)
-    name, scale = {"bag": ("SM_MedicalBag_01a.usd", .334), "box": ("SM_MedicalBox_01g.usd", .58)}[kind]
-    return create_parcel(stage, path, assets / "indoor/Isaac/Environments/Hospital/Props" / name, scale)
+    name, scale = {"bag": ("SM_MedicalBag_01a.usd", .334), "box": ("SM_MedicalBox_01g.usd", .58),
+                   "bottle": ("SM_BottleA.usd", 1.)}[kind]
+    prop, size = create_parcel(stage, path, assets / "indoor/Isaac/Environments/Hospital/Props" / name, scale)
+    for mesh in Usd.PrimRange(prop.GetPrim()):
+        if mesh.IsA(UsdGeom.Mesh) and mesh.HasAPI(UsdPhysics.CollisionAPI):
+            UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr("convexHull")
+    return prop, size
 
 
 def _pose(ops, value):
@@ -98,7 +113,7 @@ def _pose(ops, value):
 
 class Embodiment:
     def __init__(self, stage, assets, world, bank, frame):
-        from pxr import Usd, UsdGeom, UsdPhysics
+        from pxr import UsdGeom, UsdPhysics
 
         self.root = "/LiveBodies"
         UsdGeom.Xform.Define(stage, self.root)
@@ -107,7 +122,7 @@ class Embodiment:
         self.rig = bank.rig
         self.models = [p.model for p in world.people]
         self.grip_offsets = {}
-        self.skins = author_skins(stage, assets, bank, self.models)
+        self.skins = author_skins(stage, assets, bank, self.models, [p.fabric for p in world.people])
         commit_skins(self.skins, frame)
         # 在渲染器挂接前把通道声明为时变，固定默认值只用于舞台静态检查。
         commit_skins(self.skins, frame, 0)
@@ -131,9 +146,6 @@ class Embodiment:
         for key, item in world.items.items():
             path = self.root + f"/P{len(ops):02d}"
             prop, size = create_prop(stage, path, assets, item.kind)
-            for mesh in Usd.PrimRange(prop.GetPrim()):
-                if mesh.IsA(UsdGeom.Mesh) and mesh.HasAPI(UsdPhysics.CollisionAPI):
-                    UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr("convexHull")
             if item.kind == "box":
                 self.box_body = UsdPhysics.RigidBodyAPI(prop.GetPrim())
                 self.box_index = len(self.paths)
@@ -158,11 +170,20 @@ class Embodiment:
                 self.devices.append(p.index)
                 self.extents.append(size.tolist())
                 ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
+        self.bottles = {}
+        for p in world.people:
+            if p.carries_bottle:
+                path = self.root + f"/B{p.index:03d}"
+                prop, size = create_prop(stage, path, assets, "bottle")
+                self.paths.append(path)
+                self.bottles[p.index] = PersonalBottle(size[2], bank.bottle_reach[p.model], world.net.height)
+                self.extents.append(size.tolist())
+                ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
         self.initial = self.transforms(frame)
         for pair, value in zip(ops, self.initial[self.nhulls:]):
             _pose(pair, value)
 
-    def transforms(self, frame):
+    def transforms(self, frame, drives=None, seconds=0.):
         objects = []
         for item in self.world.items.values():
             if item.holder is not None:
@@ -179,6 +200,8 @@ class Embodiment:
             matrices = frame.matrices[self.devices, self.rig.hands[0]].copy()
             matrices[:, :3, 3] += .043 * matrices[:, :3, 1]
             objects.extend(transform_array(matrices))
+        for i, bottle in self.bottles.items():
+            objects.append(bottle.target(frame.palms[i, 0], drives[i] if drives else None, seconds))
         return np.vstack([frame.hulls.reshape(-1, 7), np.asarray(objects, np.float32)])
 
     def attach(self):

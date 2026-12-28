@@ -127,10 +127,12 @@ class Crowd:
         self.people_count = len(people)
         props = [dict(name=k, kind=item.kind, owner=item.owner) for k, item in self.world.items.items()]
         props += [dict(name=f"phone_{i:02d}", kind="phone", owner=i) for i in self.cast.devices]
+        props += [dict(name=f"bottle_{i:02d}", kind="bottle", owner=i) for i in self.cast.bottles]
         surfaces = {}
         for i, prop in enumerate(props):
             prop["size_xyz_m"] = self.cast.extents[i]
-            surfaces[str(i)] = _surface(stage, self.cast.paths[self.cast.nhulls+i], sparse=prop["kind"] == "box")
+            surfaces[str(i)] = _surface(stage, self.cast.paths[self.cast.nhulls+i],
+                                        sparse=prop["kind"] in ("box", "bottle"))
             prop["surface_samples"] = len(surfaces[str(i)])
         np.savez(self.private / "prop_surfaces.npz", **surfaces)
         director = dict(actors=[p.appearance(self.motion["models"]) for p in people], parts=self.rig.parts,
@@ -187,7 +189,7 @@ class Crowd:
             self.frame = self.graph.evaluate(self.now + end / 200., sub)
             if end == exposure:
                 self.exposure = self.frame, sub
-            targets = self.cast.transforms(self.frame)
+            targets = self.cast.transforms(self.frame, sub, self.now + end / 200.)
             queue.append(interpolate(self.target, targets, end - last))
             last = end
             self.target = targets

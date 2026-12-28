@@ -56,6 +56,26 @@ def command(kind, actor=0, owner=None):
 
 
 class EventChecks(unittest.TestCase):
+    def test_retrieval_requires_measured_ground_and_lift(self):
+        m = samples()
+        review = ledger(m)
+        review.props[0].update(kind="bottle", size_xyz_m=[.06, .06, .25])
+        review.frames["labels"][5:30, 0] = "pick_self"
+        m["bodies"][155:451, 0, 1, 2] = .85
+        self.assertFalse(review.events([command("pick_self")]))
+        m["props"][130:, 0, 2] = .125
+        self.assertFalse(review.events([command("pick_self")]))
+        m["props"][370:, 0, 2] = .22
+        review.sight["head_pixels"][7:25, 0] = 50
+        review.sight["prop_pixels"][8:20, 0] = 24
+        review.sight["prop_pixels"][20, 0] = 25
+        event, = review.events([command("pick_self")])
+        self.assertEqual(event["prop_index"], 0)
+        self.assertEqual(event["ground_truth_category"], "hard_negative_benign")
+        self.assertAlmostEqual(event["physical_onset_s"], .655)
+        self.assertAlmostEqual(event["outcome_s"], 1.855)
+        self.assertAlmostEqual(event["first_unoccluded_visible_s"], 2.1)
+
     def test_command_without_fall_is_not_positive(self):
         review = ledger(samples())
         self.assertEqual(review.events([command("person_fall")]), [])

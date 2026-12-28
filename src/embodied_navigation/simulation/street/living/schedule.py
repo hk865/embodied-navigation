@@ -148,10 +148,32 @@ class Schedule:
             self.choose(p, now)
 
     def micro(self, p, now, name):
+        if p.carries_bottle and p.bottle_stance is None:
+            name = "pick_self"
+        if name == "pick_self":
+            # 在已到达的平坦空位放物，不把瓶子落在路缘下方或设施内部。
+            spot = p.xy + .34 * bearing(p.yaw) + .13 * bearing(p.yaw + math.pi / 2)
+            if not p.carries_bottle or not self.net.free(spot, .17) or self.net.height(spot) != self.net.height(p.xy):
+                name = "stretch"
+            else:
+                p.bottle_stance, p.bottle_yaw = p.xy.copy(), p.yaw
         duration = {"shoe": p.rng.uniform(4., 6.), "pick_self": 2.5, "stretch": 3.8,
                     "watch_time": 2.3, "photo": 4.1}[name]
         self.announce(name, p, "routine")
         p.start(name, now, duration)
+
+    def align(self, p, goal, heading, target, name):
+        """手指工作位需要厘米级对准。只沿静态可达的最后一小段收敛。"""
+        gap = math.dist(p.xy, goal)
+        if gap > .29:
+            return Intent("approach_" + name, goal, min(p.speed, 1.), focus=face(p.xy, target))
+        if gap > .001:
+            if not self.net.connects(p.xy, goal[None])[0]:
+                return Intent("approach_" + name, goal, .65, focus=heading)
+            delta = min(gap, .42 * self.dt)
+            p.xy = p.xy + (goal-p.xy) * (delta/gap)
+            p.covered += delta
+            return Intent("align_" + name, face=heading)
 
     def chat(self, p, now, seen):
         group = self.groups[p.group]
@@ -362,10 +384,16 @@ class Schedule:
                     return self.chat(p, now, seen)
                 if state == "browse":
                     return Intent("browse", pose="watch", face=q.yaw)
-                pose = {"shoe": "bend", "pick_self": "grip", "photo": "watch", "stretch": "tired",
+                if state == "pick_self":
+                    approach = self.align(p, p.bottle_stance, p.bottle_yaw, p.bottle_stance, "bottle")
+                    if approach:
+                        p.phase_since, p.due = now + self.dt, now + self.dt + 2.5
+                        return approach
+                    return Intent(state, pose="retrieve", face=p.bottle_yaw, duration=2.5)
+                pose = {"shoe": "bend", "photo": "lean", "stretch": "tired",
                         "watch_time": "look"}.get(state, "idle")
                 return Intent(state, pose=pose, duration=p.due - p.phase_since,
-                              overlay="phone" if state in ("photo", "watch_time") else "")
+                              overlay={"photo": "portrait", "watch_time": "phone"}.get(state, ""))
             if state in ("shoe", "pick_self", "stretch", "watch_time", "photo") and q:
                 p.start("going", now)
             else:

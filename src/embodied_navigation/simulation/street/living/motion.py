@@ -45,7 +45,11 @@ CLIPS = {
     "fall": (55, 245, -90), "left": (76, 110, -90), "right": (74, 108, -90),
     "back": (96, 129, -96), "turn_left": (276, 320, 108), "turn_right": (195, 240, -163),
     "phone": (50, 83, -43),
+    "portrait": (112, 134, -43), "retrieve": (650, 725, -43),
+    "lean": (0, 66, -90), "point": (0, 99, -93), "signal": (0, 95, 94),
 }
+RETRIEVE_FRAME = 41
+RETRIEVE_S = 1.35
 
 
 def _track(source, tag):
@@ -81,7 +85,7 @@ def _track(source, tag):
 
 
 class MotionBank:
-    def __init__(self, directory: Path, models):
+    def __init__(self, directory: Path, models, *, geometry_only=False):
         receipt = load_json(directory / "manifest.json")
         if receipt["status"] != "verified" or receipt["kit_exit"] != 0:
             raise ValueError("动作表未完成核验")
@@ -104,6 +108,9 @@ class MotionBank:
                 self.surfaces[name] = {p: source["surface_" + p] for p in self.rig.parts}
                 self.geometry[name] = {p: (source["vertices_" + p], source["faces_" + p])
                                        for p in self.rig.parts}
+                if geometry_only:
+                    # 旧场复播用封存关节，不依赖后来新增的动作片段。
+                    continue
                 part_t, part_q, start = [], [], 0
                 for tag in (*GAITS, *CLIPS):
                     t, q, stride = _track(source, tag)
@@ -123,6 +130,8 @@ class MotionBank:
                     start += len(t)
                 translations.append(np.concatenate(part_t))
                 rotations.append(np.concatenate(part_q))
+        if geometry_only:
+            return
         self.t = np.stack(translations)
         self.q = np.stack(rotations)
         # 双手触物帧按具体骨架求工作距离，衣着和身高变化时不共用一套腕部外参。
@@ -132,6 +141,9 @@ class MotionBank:
         palms = pose[:, :, :3, 3][:, self.rig.hands].mean(axis=1)
         self.reach = dict(zip(self.models, palms[:, :2]))
         self.grip_height = dict(zip(self.models, palms[:, 2]))
+        hand_at_floor = self.ranges[self.models[0], "retrieve"][0] + RETRIEVE_FRAME
+        pose = self.rig.world(self.t[:, hand_at_floor], self.q[:, hand_at_floor])
+        self.bottle_reach = dict(zip(self.models, pose[:, self.rig.hands[0], :3, 3]))
 
     def sample(self, model_indices, frames):
         i = np.floor(frames).astype(int)
@@ -171,11 +183,13 @@ def key_frame(tag, d, offset, length, stride, phase):
         frame = _hold(t, d.duration, *held, length)
     elif tag == "grip":
         frame = length * min(1., t / d.duration)
+    elif tag == "retrieve":
+        frame = np.interp(t, (0., RETRIEVE_S, d.duration), (0, RETRIEVE_FRAME, length))
     elif tag == "fall":
         frame = _hold(t, d.duration, 44, 72, length)
     elif tag in ("left", "right", "back"):
         frame = length * min(1., t / max(d.duration, .5))
-    elif tag in ("idle", "lift", "tired", "phone", "watch", "look"):
+    elif tag in ("idle", "lift", "tired", "phone", "portrait", "lean", "watch", "look"):
         frame = length - abs((t * 30 + phase * length) % (2 * length) - length)
     elif tag.startswith("turn_"):
         frame = (t * 30) % length
@@ -199,7 +213,7 @@ class MotionGraph:
         self.rig = bank.rig
 
     def evaluate(self, seconds, drives):
-        frames, keys = [], []
+        frames, keys, overlays, samples = [], [], [], []
         for i, (model, d) in enumerate(zip(self.models, drives)):
             tag = choose_clip(d)
             if tag == "carry" and d.speed < .085:
@@ -211,15 +225,18 @@ class MotionGraph:
             frame = key_frame(tag, d, *info, self.phases[i])
             frames.append(2 * info[0] + info[1] - frame if reverse else frame)
             keys.append((tag, reverse, d.overlay))
-        t, q = self.bank.sample(self.ids, np.array(frames))
-        for i, d in enumerate(drives):
             if d.overlay:
-                tag = d.overlay
-                a, n, stride = self.bank.ranges[self.models[i], tag]
-                f = key_frame(tag, d, a, n, stride, self.phases[i])
-                arm = self.rig.arms["L"] if tag == "phone" else self.rig.arms["L"] + self.rig.arms["R"]
-                q[i, arm] = self.bank.q[self.ids[i], int(f), arm]
-                t[i, arm] = self.bank.t[self.ids[i], int(f), arm]
+                overlays.append(i)
+                samples.append(key_frame(d.overlay, d, *self.bank.ranges[model, d.overlay], self.phases[i]))
+        t, q = self.bank.sample(self.ids, np.array(frames))
+        if overlays:
+            # 手部特写也按相同的浮点帧插值，避免握持道具每隔几步跳动一次。
+            ot, oq = self.bank.sample(self.ids[overlays], np.asarray(samples))
+            for j, i in enumerate(overlays):
+                arm = self.rig.arms["L"]
+                if drives[i].overlay not in ("phone", "portrait"):
+                    arm = arm + self.rig.arms["R"]
+                q[i, arm], t[i, arm] = oq[j, arm], ot[j, arm]
         if self.previous is None:
             self.origins = t.copy(), q.copy()
         else:

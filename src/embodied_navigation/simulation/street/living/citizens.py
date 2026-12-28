@@ -126,13 +126,28 @@ class Citizen:
     last_focus: float | None = None
     left_item: bool = False
     occupied_hands: bool = False
+    fabric: dict | None = None
+    bottle_stance: np.ndarray | None = None
+    bottle_yaw: float = 0.
 
     @property
     def phone_active(self):
         return self.role == NpcArchetype.PHONE and not self.label.startswith("flinch")
 
+    @property
+    def carries_bottle(self):
+        return (self.assignment in ("pick_self", "rest", "line") or
+                (self.assignment == "ambient" and self.role in (NpcArchetype.TOURIST, NpcArchetype.ELDER)))
+
     def appearance(self, descriptions):
-        return dict(index=self.index, role=self.role.value, model=self.model, description=descriptions[self.model],
+        description = descriptions[self.model]
+        if self.fabric:
+            # 只替换在舞台上实际染色的上衣。其余面料、帽子与皮肤均保留源资产。
+            fields = description.split("、")
+            slot = 1 if self.model in ("male_adult_construction_03", "male_adult_police_04") else 0
+            fields[slot] = self.fabric["name"] + "色" + self.fabric["cut"]
+            description = "、".join(fields)
+        return dict(index=self.index, role=self.role.value, model=self.model, description=description, fabric=self.fabric,
                     task=self.assignment, group=self.group, traits=asdict(self.traits), bubble_m=self.traits.bubble,
                     pace_mps=self.speed, reaction_s=self.reaction_s, stride_phase=self.phase,
                     inspection_m=self.inspection_m, interest_s=self.committed_s)
@@ -154,7 +169,13 @@ def seat_point(point, side):
 
 def spawn(config, district, motion, count, seed, network):
     """增加密度时已声明的角色不换种子。新增人物只在无静态障碍的行走区域出现。"""
-    models = list(motion["models"])
+    models = motion["walkers"]
+    assignment_models = motion["assignment_models"]
+    counts = dict.fromkeys(motion["models"], 0)
+    cuts = {"shirt": "长袖", "policeshirt": "短袖", "scrubsshirt": "短袖", "labcoat": "长外套", "vest": "马甲"}
+    # 服装用独立随机流，换装不会改变步速、反应时或已抽好的日程。
+    fabrics = {name: np.random.default_rng([seed, j, 0]).permutation(len(motion["palette"]) + 1)
+               for j, name in enumerate(motion["fabrics"])}
     spec = config["archetypes"]
     cast = district["cast"]
     actors = []
@@ -182,11 +203,17 @@ def spawn(config, district, motion, count, seed, network):
         raw = spec[role.value]
         traits = Personality(**{k: float(np.clip(v + rng.uniform(-.09, .09), 0., 1.))
                                 for k, v in raw["traits"].items()})
-        code = {"guard": 2, "first_aid": 3, "carrier": 1, "return_bag": 5, "senior": 0,
-                "inspect": 8, "owner": 7, "watch_bag": 4, "witness": 9}.get(assignment, i + seed)
-        p = Citizen(i, role, traits, models[code % len(models)], assignment, group, home, rng, position,
+        model = assignment_models.get(assignment, models[(i + seed) % len(models)])
+        p = Citizen(i, role, traits, model, assignment, group, home, rng, position,
                     math.radians(angle), rng.uniform(*raw["speed_mps"]), rng.uniform(*raw["reaction_s"]),
                     raw["goals"], rng.random(), energy=.55 + .45 * traits.stamina,
                     inspection_m=rng.uniform(1.2, 1.8), committed_s=rng.uniform(5., 10.))
+        if model in fabrics:
+            sequence = fabrics[model]
+            index = int(sequence[counts[model] % len(sequence)])
+            if index:
+                key = motion["fabrics"][model]
+                p.fabric = dict(motion["palette"][index-1], key=key, cut=cuts[key])
+        counts[model] += 1
         actors.append(p)
     return actors

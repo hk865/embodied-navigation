@@ -11,7 +11,7 @@ from embodied_navigation.common.geometry.rigid import wrap_angle
 from ..patrol_metrics import closest_approach
 from .activities import Activities
 from .citizens import Intent, spawn
-from .motion import Drive
+from .motion import Drive, RETRIEVE_S
 from .perception import Sense, StimulusBus
 from .reaction import encounter, face, reflex, witness
 from .schedule import Schedule
@@ -71,6 +71,12 @@ class LivingWorld:
                 intent = encounter(p, seen, now, self.net, self.announce)
         if intent:
             # 互动抢占期间暂停原有日程的计时，不把未完成的动作算作已做完。
+            if p.phase_name == "pick_self":
+                # 已握住就携物避险。尚未握住则把水瓶留在原处，返回对准后重做下蹲。
+                if now - p.phase_since >= RETRIEVE_S:
+                    p.start("waiting", now)
+                else:
+                    p.phase_since, p.due = now, now + 2.5
             p.due += self.dt
             p.phase_since += self.dt
         else:
@@ -150,7 +156,7 @@ class LivingWorld:
         # 超出颈部转角时将声源和视线合成一个转身目标，每个决策步只积分一次。
         if (focus is not None and speed < .05 and intent.layer != "reflex"
                 and (searching or goal_yaw is None) and abs(wrap_angle(focus - p.yaw)) > 1.02
-                and not self.activities.priority(p)):
+                and intent.pose != "retrieve" and not self.activities.priority(p)):
             goal_yaw = focus
         change = wrap_angle(goal_yaw - p.yaw) if goal_yaw is not None else 0.
         turn = 3.65 if intent.layer == "reflex" else 2.37
@@ -168,12 +174,21 @@ class LivingWorld:
         target = min(.96, max(-.96, offset))
         p.look += max(-.31, min(.31, target - p.look))
         pitch = .47 if p.phone_active else (.20 if focus is not None else 0.)
+        if intent.label == "watch_time":
+            pitch = .44
         p.down += max(-.12, min(.12, pitch - p.down))
 
     def drives(self, now=None):
         result = []
         for p, intent in zip(self.people, self.intents):
             action, overlay = intent.pose, intent.overlay
+            if intent.label in ("chat", "greet", "beckon") and action == "wave":
+                if intent.label == "chat" and p.index % 2:
+                    action = "point"
+                elif p.phase > .5 and not p.phone_active:
+                    action = "signal"
+            if intent.label == "inspect":
+                overlay = "portrait"
             if p.phone_active and action in ("move", "idle"):
                 overlay = "phone"
             held = next((i for i in self.items.values() if i.holder == p.index), None)

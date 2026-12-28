@@ -92,17 +92,9 @@ class Activities:
         heading = q.yaw + math.pi
         action = "pickup" if take else "place"
         if p.phase_name != action:
-            gap = math.dist(p.xy, goal)
-            if gap > .29:
-                return Intent("approach_bag", goal, min(p.speed, 1.), focus=face(p.xy, q.xy))
-            # 座面邻近处不能要求通用避碰器消灭最后几厘米的余量。只对已抵达且可达的手部工作位对正。
-            if gap > .001:
-                if not self.net.connects(p.xy, goal[None])[0]:
-                    return Intent("approach_bag", goal, .65, focus=heading)
-                delta = min(gap, .42 * self.schedule.dt)
-                p.xy = p.xy + (goal-p.xy) * (delta/gap)
-                p.covered += delta
-                return Intent("align_bag", face=heading)
+            approach = self.schedule.align(p, goal, heading, q.xy, "bag")
+            if approach:
+                return approach
             p.start(action, now, 2.6)
         intruder = p.index != item.owner
         if now - p.phase_since + 1e-8 >= 1.3:
