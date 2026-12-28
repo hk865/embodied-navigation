@@ -521,6 +521,8 @@ def run_capture(config):
         last_truth_vio_stamp_ns = None
         if crowd is not None:
             crowd.attach(art, roots[0], float(SimulationManager.get_simulation_time()))
+            # 保留每个物理步回调的累计量，便于区分零撞击和订阅静默，不参与运动决策。
+            contact_counts = [contact_monitor.callback_count]
 
         def pause_counters():
             return {
@@ -600,6 +602,7 @@ def run_capture(config):
             )
             if crowd is not None:
                 crowd.after(i, measurement)
+                contact_counts.append(contact_monitor.callback_count)
             if truth_pose_buffer is not None:
                 actual_ns = round(measurement.actual_time * 1e9)
                 truth_pos_wi, truth_quat_wi_wxyz = truth_pose_buffer.record(
@@ -763,6 +766,7 @@ def run_capture(config):
 
         if crowd is not None:
             crowd.freeze()
+            receipts.result["contact_pair_summary"]["callback_counts"] = contact_counts
         if rtx_lidar is not None:
             # Flush completed native RGB/scan queues at the final frozen pose.
             # Rendering does not advance physics, clock, IMU or truth timestamps.
