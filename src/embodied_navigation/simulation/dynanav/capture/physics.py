@@ -91,7 +91,7 @@ class PhysicsStepper:
         if self.mirror_at_exposure:
             self.mirror = receipts.result["usd_exposure_mirror"] = dict(fetches=0, writes=0)
             self.spans = receipts.result["physics_wall_s"] = dict(
-                simulate_fabric=0., fetch=0., explicit_usd=0., render_and_collect=0.)
+                simulate=0., fabric=0., fetch=0., explicit_usd=0., render_and_collect=0.)
         self.art = art
         self.experiment = experiment
         self.indices = indices
@@ -104,6 +104,19 @@ class PhysicsStepper:
         self.mount = mount
         self.last_imu_time = None
         self.previous_completed_tau = np.zeros(12)
+
+    def _advance_crowd(self, manager, fabric, settings, step, stride, render, time_before):
+        """初始曝光前沿用原始写回。之后只在曝光步将物理状态自动传播至 USD。"""
+        if step > stride and (step % stride == 1 or render):
+            settings.set_bool("/physics/updateToUsd", render)
+        start = perf_counter()
+        # 逐步调用与原生管理器一致的两项操作，分别计时。两者使用同一个步前时戳和步长。
+        dt = manager.get_physics_dt()
+        manager.step(steps=1, update_fabric=False)
+        split = perf_counter()
+        fabric.update(time_before, dt)
+        self.spans["fabric"] += perf_counter() - split
+        self.spans["simulate"] += split - start
 
     def _sync_results(self, physx, render_tick):
         """物理与实体视图逐步完成。在线人群的 USD 副本只供曝光使用，运动和接触均直接读物理视图。"""
@@ -171,10 +184,14 @@ class PhysicsStepper:
             )
         else:
             # RTX由原生管理器推进；避免Replicator再次调度异步物理/渲染帧。
-            start = perf_counter()
-            SimulationManager.step(steps=1, update_fabric=use_fabric)
             if self.mirror_at_exposure:
-                self.spans["simulate_fabric"] += perf_counter() - start
+                import carb.settings
+                import omni.physxfabric
+
+                self._advance_crowd(SimulationManager, omni.physxfabric.get_physx_fabric_interface(),
+                                    carb.settings.get_settings(), i+1, render_stride, render_tick, time_before)
+            else:
+                SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
                 self._sync_results(omni.physx, render_tick)
         if render_tick and self.sync_usd_for_camera:

@@ -508,7 +508,7 @@ def _align_stage_animation(app, result):
     app.update_stage_animation = prepare_sensor_tick
 
 
-def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False, mirror_at_exposure=False):
+def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     """建立物理视图，设定五毫秒时钟和渲染同步方式。"""
     from isaacsim.core.experimental.prims import Articulation
     from isaacsim.core.simulation_manager import SimulationManager
@@ -522,8 +522,8 @@ def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False, mirr
 
     settings = carb.settings.get_settings()
     if rtx_lidar:
-        # RTX 逐步取 Fabric 运动历史。在线人群在曝光前显式写 USD，避免逐步自动写回所有分段。
-        settings.set_bool("/physics/updateToUsd", not (use_fabric and mirror_at_exposure))
+        # 原生惯导首次读数依赖启动期逐步写回。在线人群在首帧后切换到曝光同步。
+        settings.set_bool("/physics/updateToUsd", True)
     result["runtime_render_path"] = {
         "requested": "fabric" if use_fabric else "usd",
         "physics_fabric_enabled": SimulationManager.is_fabric_enabled(),

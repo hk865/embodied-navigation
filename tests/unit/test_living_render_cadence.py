@@ -14,6 +14,20 @@ def stepper(*, crowd=True, fabric=True, rtx=True):
 
 
 class LivingRenderCadence(unittest.TestCase):
+    def test_first_exposure_preserves_imu_bootstrap_and_each_step_preserves_motion_history(self):
+        instance = stepper()
+        manager, fabric, settings = Mock(), Mock(), Mock()
+        manager.get_physics_dt.return_value = .005
+        order = []
+        manager.step.side_effect = lambda **kw: order.append(("step", kw))
+        fabric.update.side_effect = lambda t, dt: order.append(("fabric", t, dt))
+        for step in range(1, 64):
+            instance._advance_crowd(manager, fabric, settings, step, 20, step % 20 == 0, step*.005)
+        self.assertEqual(order, [op for i in range(1, 64) for op in (
+            ("step", dict(steps=1, update_fabric=False)), ("fabric", i*.005, .005))])
+        self.assertEqual(settings.set_bool.call_args_list,
+                         [call("/physics/updateToUsd", flag) for flag in (False, True, False, True, False)])
+
     def test_each_step_fetched_and_current_when_exposed(self):
         instance = stepper()
         physx = Mock()
