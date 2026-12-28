@@ -100,6 +100,9 @@ def _summary(folder, folders, result):
         return "缺证" if value is None else "通过" if value else "未通过"
 
     obs = result["observations"]
+    routine = result.get("routine_evidence", {})
+    daily = (f"{routine['joint_supported']} / {routine['events']}，缺道具记录 {routine['missing_prop']}"
+             if routine.get("status") == "verified" else "未记录")
     qa = result.get("qa_scoring")
     memory = ("无提交" if qa is None else
               f"答对 {len(qa['correct'])} / {qa['graded_questions']}，缺答 {len(qa['missing'])}，"
@@ -125,6 +128,7 @@ def _summary(folder, folders, result):
         f"| 有诊断证据的异常 / 实际异常 | {obs['visible_emergencies']} / {obs['emergencies']} |",
         f"| 报警误报 | {obs['false_positives'] if obs['submitted'] else '无提交'} |",
         f"| 终局记忆 | {memory} |",
+        f"| 日常动作头、身与必要道具同帧支持 / 原卷人次 | {daily} |",
         f"| 固定输入居民复算 | {state(result['fixed_input_exact'])} |",
         f"| 复播两阶段精度未退化 | {state(result['replay_accuracy']['preserved'])} |",
         "",

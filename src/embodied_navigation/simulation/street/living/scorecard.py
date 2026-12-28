@@ -23,6 +23,7 @@ from .metrics import contact_motion, proximity, reconcile_contacts, route_covera
 from .progress import execution_record
 from .qa import alarms, category, grade, revisit, sheet
 from .questionnaire import EMERGENCIES, OUTCOMES, prompts
+from .routine_evidence import LOW_POSES, floor_height, low_pose, routine_evidence
 from .visibility import MIN_PIXELS, freeze_probe, read_geometry, review_depth, review_lidar
 
 
@@ -68,9 +69,7 @@ class Ledger:
         self.stage = stage
         self.hip = motion["bodies"][:, :, director["parts"].index("Hip"), :3]
         self.head = motion["bodies"][:, :, director["parts"].index("Head"), :3]
-        y_min, y_max = layout["road"]["y"]
-        self.floor = np.where((y_min < self.hip[..., 1]) & (self.hip[..., 1] < y_max),
-                              layout["road"]["floor_m"], layout["floor_m"])
+        self.floor = floor_height(layout, self.hip[..., 1])
         self.unconfirmed, self.interruptions = [], []
         self.falls = {}
         self.frame_steps = np.searchsorted(self.ns, self.frame_ns)
@@ -197,9 +196,7 @@ class Ledger:
             if kind == "pick_self" and bottle is not None:
                 # 有实体瓶时，单独的低头或手臂动画不构成捡回证据。
                 xyz = self.motion["props"][:, bottle, :3]
-                lo, hi = self.layout["road"]["y"]
-                floor = np.where((lo < xyz[:, 1]) & (xyz[:, 1] < hi),
-                                 self.layout["road"]["floor_m"], self.layout["floor_m"])
+                floor = floor_height(self.layout, xyz[:, 1])
                 height = xyz[:, 2] - floor - self.props[bottle]["size_xyz_m"][2] / 2
                 # 中断后只在恢复的这段动作内重新核验落地，不能借用上一次中断前的曝光。
                 landed = _first(np.abs(height) < .01, a if number else i, b)
@@ -422,12 +419,10 @@ class Ledger:
                              target_support_pixels=int(target[j]), target_visible_evidence_ref=f"sensors#/dynanav/depth@{stamp[j]}")
             supported = (stamp >= 0) & (pixels >= MIN_PIXELS)
             diagnosis = window & supported
-            if kind in ("shoe", "pick_self", "rest"):
-                # 站直时才露出的头部或瓶子只能证明目标入镜，无法证明看过下蹲或坐下。
+            if kind in LOW_POSES:
                 step = self.frame_steps
-                diagnosis &= self.head[step, actor, 2] - self.floor[step, actor] < 1.2
-                if kind != "rest":
-                    diagnosis &= self.frames["labels"][:, actor] == kind
+                height = self.head[step, actor, 2] - self.floor[step, actor]
+                diagnosis &= low_pose(kind, height, self.frames["labels"][:, actor])
             seen = np.flatnonzero(diagnosis)
             if seen.size:
                 s = int(stamp[seen[0]])
@@ -642,6 +637,8 @@ def review_receipt(run: Path, reports: Path | None = None, answers: Path | None 
                   interrupted_segments=len(ledger.interruptions),
                   interrupted_commands=len({(r["index"], r["command_s"]) for r in ledger.interruptions}))
     questions = sheet(rows, director["signs"], sight, checks["revisit"], motion, director)
+    questions["routine_evidence"] = routine_evidence(questions, rows, sight, director, frames, layout)
+    receipt["routine_evidence_recorded"] = True
     if answers is not None:
         checks["qa_scoring"] = grade(questions, submitted["answers"][0])
     _export(out, rows, checks, questions, sight, schema)

@@ -208,7 +208,8 @@ def _pickup_roles(visible):
     return proved, unresolved
 
 
-def _in_window(sight, event):
+def event_window(sight, event):
+    """只在实际曝光的物理帧内判断动作区间，消息头纳秒保留作证据索引。"""
     ticks = np.rint(sight["times"]*1e9).astype("i8")
     mask = ((sight["stamp_ns"] >= 0) & (ticks >= round(event["physical_onset_s"]*1e9))
             & (ticks < round(event["end_s"]*1e9)+int(not event["end_exclusive"])))
@@ -217,10 +218,15 @@ def _in_window(sight, event):
     return mask
 
 
+def non_head_pixels(sight, actor):
+    """整人减头部的非头像素下界。不把人体和头部支持重复相加。"""
+    return np.maximum(0, sight["actor_pixels"][:, actor].astype(int) - sight["head_pixels"][:, actor])
+
+
 def _clothing(sight, event):
     """仅有头部不能支持衣着题。人和包相关的题还要同帧看见包。"""
-    body = sight["actor_pixels"][:, event["index"]].astype(int) - sight["head_pixels"][:, event["index"]]
-    mask = _in_window(sight, event) & (body >= MIN_PIXELS)
+    body = non_head_pixels(sight, event["index"])
+    mask = event_window(sight, event) & (body >= MIN_PIXELS)
     if event["prop_index"] is not None:
         mask &= sight["prop_pixels"][:, event["prop_index"]] >= MIN_PIXELS
     return mask
@@ -236,13 +242,24 @@ def _helpers(sight, visible, emergencies):
             if (patient["kind"] != "person_fall" or patient["index"] != helper["subject"]
                     or patient["event_id"] != helper["patient_fall_event_id"]):
                 continue
-            both = _clothing(sight, helper) & _in_window(sight, patient)
+            both = _clothing(sight, helper) & event_window(sight, patient)
             hits = np.flatnonzero(both & (sight["actor_pixels"][:, patient["index"]] >= MIN_PIXELS))
             if hits.size:
                 i = hits[0]
                 refs = [helper["event_id"], patient["event_id"], f"sensors#/dynanav/depth@{sight['stamp_ns'][i]}"]
                 witnesses.append(dict(frame=i, description=helper["description"], refs=refs))
     return sorted(witnesses, key=lambda row: row["frame"])
+
+
+def observed_groups(events):
+    """私卷和日常动作补录共用首次可见排序、归属和仅目击携包的排除规则。"""
+    visible = sorted((e for e in events if e["first_unoccluded_visible_s"] is not None),
+                     key=lambda e: e["first_unoccluded_visible_s"])
+    proved, unresolved = _pickup_roles(visible)
+    emergencies = [e for e in visible if e["ground_truth_category"] in INCIDENTS and e["event_id"] not in unresolved]
+    routine = [e for e in visible if (e["ground_truth_category"] == "hard_negative_benign"
+                                      or e["event_id"] in unresolved) and unresolved.get(e["event_id"]) != "carry_only"]
+    return visible, emergencies, routine, proved, unresolved
 
 
 def sheet(events, signs, sight, revisit_checks, motion, director):
@@ -256,13 +273,8 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
                                first_seen_s=float(sight["stamp_ns"][hits[0]]/1e9),
                                peak_pixels=int(pixels[hits].max()), frames=len(hits)))
     passed.sort(key=lambda sign: (sign["first_seen_s"], sign["name"], sign["number"]))
-    visible = sorted((e for e in events if e["first_unoccluded_visible_s"] is not None),
-                     key=lambda e: e["first_unoccluded_visible_s"])
+    visible, emergencies, routine, proved, unresolved = observed_groups(events)
     targets = [e for e in events if e["first_target_visible_s"] is not None]
-    proved, unresolved = _pickup_roles(visible)
-    emergencies = [e for e in visible if e["ground_truth_category"] in INCIDENTS and e["event_id"] not in unresolved]
-    routine = [e for e in visible if (e["ground_truth_category"] == "hard_negative_benign"
-                                      or e["event_id"] in unresolved) and unresolved.get(e["event_id"]) != "carry_only"]
     questions = prompts()
 
     def ask(key, answer, refs, scorable=True):

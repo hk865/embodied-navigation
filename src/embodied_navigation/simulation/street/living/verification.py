@@ -6,13 +6,15 @@ from datetime import datetime, timezone
 import math
 from pathlib import Path
 
+import numpy as np
+
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root
 from ..launch import check_volume, git
 from ..livo_integrity import input_evidence, online_receipt
 from ..livo_review import verified_output
 from ..native_score import verified_replay_source
-from ..rtx_audit import DEPTH, IMU, RGB, SCAN, mcap_inventory
+from ..rtx_audit import DEPTH, IMU, RGB, SCAN, mcap_inventory, source_rows
 from .evidence import TRUTH, SCORE_INPUTS, verify_reference
 from .boundary import mail_inventory, require_channels
 from .metrics import safety_criteria
@@ -22,6 +24,7 @@ from .qa import grade
 from .scorecard import read_submission
 from .performance import read_capture
 from .verification_records import TABLES, verify_film, verify_coverage, verify_tables
+from .routine_evidence import routine_evidence
 
 
 def precision(scores, same_input, count):
@@ -75,6 +78,29 @@ def score_directory(run, video_inputs):
     if len(matches) != 1 or matches[0].parent != Path("private") or matches[0].name == "..":
         raise ValueError("录像没有唯一对应的私有评分目录")
     return run / matches[0]
+
+
+def verify_routine(score, ledger, plan, digest):
+    """上游已核对整份私卷和实测姿态。这里按同场冻结标高、曝光和事件逐项复算新增证据。"""
+    sheet = load_json(score / "qa.json")
+    if "routine_evidence_recorded" not in ledger and "routine_evidence" not in sheet:
+        return dict(status="not_recorded")
+    if ledger.get("routine_evidence_recorded") is not True or "routine_evidence" not in sheet:
+        raise ValueError("日常动作补录与私卷封存声明不一致")
+    private = score.parent
+    config = private.parent / "config"
+    verify_files(config, ledger["config"], digest, (plan["layout"],))
+    layout = load_json(config / plan["layout"])
+    director = load_json(private / "director.json")
+    with np.load(score / "sightings.npz", allow_pickle=False) as data:
+        sight = {k: data[k] for k in ("times", "stamp_ns", "actor_pixels", "head_pixels", "prop_pixels")}
+    with np.load(private / "frames.npz", allow_pickle=False) as data:
+        frames = {k: data[k] for k in ("times", "labels", "bodies")}
+    rows = list(source_rows(score / "events.jsonl"))
+    checked = routine_evidence(sheet, rows, sight, director, frames, layout)
+    if checked != sheet["routine_evidence"]:
+        raise ValueError("日常动作补录与实测姿态及同帧深度复核不符")
+    return dict(status="verified", **checked["totals"])
 
 
 def verify_ports(run, public, pose_source, channels):
@@ -268,6 +294,7 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *
                   video_frames=film["count"], boundary_verified=True)
     receipts = (video, boundary, determinism, localization, replay, score, run)
     records = {p.relative_to(runs).as_posix(): digest(p / "manifest.json") for p in receipts}
+    result["routine_evidence"] = verify_routine(score, ledger, plan, digest)
     out = private / datetime.now(timezone.utc).strftime("verification-%Y%m%dT%H%M%S.%fZ")
     out.mkdir(mode=0o700)
     atomic_write_json(out / "checks.json", result, ensure_ascii=False, indent=2, allow_nan=False)
