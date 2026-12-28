@@ -14,12 +14,12 @@ def swing(a, b):
     return Rotation.from_quat(np.column_stack((np.cross(a, b), 1. + np.sum(a * b, axis=1))))
 
 
-def elbow_point(shoulder, elbow, finger, goal, pole):
+def elbow_point(shoulder, elbow, finger, goal, pole, *, reserve=.002):
     """两段定长关节链相交圆，肘弯朝向指定侧，指端超出臂展时停在可达球内。"""
     axis = unit(goal - shoulder)
     a = np.linalg.norm(elbow - shoulder, axis=1)
     b = np.linalg.norm(finger - elbow, axis=1)
-    d = np.clip(np.linalg.norm(goal - shoulder, axis=1), np.abs(a-b)+.004, a+b-.002)
+    d = np.clip(np.linalg.norm(goal - shoulder, axis=1), np.abs(a-b)+.004, a+b-reserve)
     h = (a*a - b*b + d*d) / (2*d)
     radius = np.sqrt(np.maximum(0., a*a - h*h))
     transverse = unit(pole - axis * np.sum(pole * axis, axis=1, keepdims=True))

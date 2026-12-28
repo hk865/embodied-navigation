@@ -14,6 +14,7 @@ from embodied_navigation.common.geometry.rigid import wrap_angle
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root
 
+from .close_steps import observation
 from .district import assemble, geometry
 from .embodiment import Embodiment, commit_skins
 from .evidence import ledger_receipt
@@ -59,6 +60,8 @@ def decide_drives(world, graph, now, robot, prior, frame, vis):
     drive = world.decide(now, robot, matrices[:, rig.head, :3, 3], frame.gaze,
                          matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent, trace=vis.trace,
                          lifted_bags=world.activities.lifted_bags(frame.palms, graph.bank))
+    graph.personal = observation(prior, world.observed, velocities)
+    graph.observation_s = now
     for i, (before, after) in enumerate(zip(prior, drive)):
         if before.action != after.action and after.action in ("left", "right", "back"):
             neighbors = (prior[j].position[:2] for j in world.observed[i].neighbors)

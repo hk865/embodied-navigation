@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
 from .footing import can_adjust, plan_foot
+from .close_steps import contract, shoe_vertices
 from .handset import HandsetGrip, reading_pose, viewing_angle
 from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
 from .laces import lace_clip
@@ -264,6 +265,11 @@ class MotionGraph:
         self.elapsed = [0.] * len(models)
         self.duration = transition_s
         self.previous = None
+        self.personal = None
+        self.limb_offset = np.zeros((len(models), 4, 2))
+        self.soles = None
+        self.tick_s = 0.
+        self.observation_s = 0.
         self.rig = bank.rig
 
     def retreat_reach(self, i):
@@ -403,6 +409,11 @@ class MotionGraph:
         q[:, 0] = spin(q[:, 0], yaw)
         self.rig.direct_gaze(t, q, np.array([d.look for d in drives]), np.array([d.pitch for d in drives]))
         world = self.rig.world(t, q)
+        if self.personal is not None and self.soles is None:
+            self.soles = shoe_vertices(self.bank, self.models)
+        contract(self.rig, t, q, world, drives, self.personal, seconds-self.observation_s,
+                 self.limb_offset, seconds-self.tick_s, self.soles)
+        self.tick_s = seconds
         hands = world[:, :, :3, 3][:, self.rig.hands]
         gaze = world[:, self.rig.head, :3, 2]
         return Frame(t, q, world, transform_array(world[:, self.rig.part_ids]), hands, gaze)
