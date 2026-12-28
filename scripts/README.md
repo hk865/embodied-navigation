@@ -4,6 +4,8 @@
 
 2026-12-28 独立实验版保持原命令。前端在[参数解析](dynanav_lio_options.bash)后由[检查入口](dynanav_lio_checks.py)调用[启动核验](../src/embodied_navigation/localization_mapping/livo_launch.py)。原生启动器在本进程装入[准备](../src/embodied_navigation/simulation/dynanav/launch/prepare.bash)、[冻结](../src/embodied_navigation/simulation/dynanav/launch/freeze.bash)和[进程编排](../src/embodied_navigation/simulation/dynanav/launch/wiring.bash)。这些文件不单独运行。锁、进程组与收尾仍由启动器持有。可选参数 `--lio-threads` 限制前端并行库，`--lio-cpu` 只固定定位进程，`--operator-resolution-m` 只改变人审地图分辨率。[原生人群实验](../experiments/street-game-simulation/LIVING.md)的[私有验收](verify_living_patrol.py)以人审目录反查原始评分，另核白名单、居民重演和完整复播收据。
 
+街区实验可用 [run_street_go2.py](run_street_go2.py) 的 `--living` 选择街区或医院居民。采集、停车和封包完成后，[review_living_patrol.py](review_living_patrol.py) 串联同源复播、评分和多视角视频，输出仅用于离线人审与打分。参数和证据边界见[原生巡查说明](../experiments/street-game-simulation/LIVING.md#一键复核)。
+
 ## 模块定位与架构层级
 
 - 架构层级：不属于七层中的任何一层，是跨层的**编排/工具层**。主入口 [`run_dynanav_native_exploration.sh`](run_dynanav_native_exploration.sh) 串起仿真（`src/embodied_navigation/simulation/dynanav/`）、估计器（`third_party/fast_livo2` 的 `fastlivo_mapping` + `scripts/run_dynanav_lio.sh`）、SLAM 后端（`localization_mapping/backend/node.py`）、规划（`run_dynanav_pct_scan.py` → `pct_scan_worker.main`）与 Agent 介入层（`explore_waypoint_client.py`）。
