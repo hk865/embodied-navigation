@@ -31,6 +31,7 @@ FIELDS = (("x", 0, 7), ("y", 4, 7), ("z", 8, 7), ("intensity", 12, 7), ("t", 16,
           ("reflectivity", 20, 4), ("ring", 22, 2), ("ambient", 24, 4), ("range", 28, 6))
 PUBLIC = ("interactive", "interactive_frames", "interactive_ring")
 MAIL = {"observation.json", "request.json", "receipts.jsonl", "operator-state.json", "heartbeat.json",
+        "planner_provenance.jsonl",
         "planner_worker_parameters.json", "pause_request.json", "pause_status.json", "planner_yaw_query.json",
         "planner_request.json", "planner_global_route.json", "planner_yaw_space.json", "planner_path.json"}
 MEASURED = {"points_xyz_m", "point_source_stamp_ns", "trajectory_body_xyz_m", "lio_pose_stamp_ns",
@@ -146,8 +147,8 @@ def check_public(value, forbidden):
             if (name in SENSITIVE or name.startswith(("npc_", "actor_", "stimulus_", "truth_"))
                     or any(token in name for token in forbidden)):
                 raise ValueError("交互记录出现私有字段")
-            if name in ("pose_included", "ground_truth_included") and child is not False:
-                raise ValueError("相机索引宣布包含非图像状态")
+            if name in ("pose_included", "ground_truth_included", "ground_truth_used") and child is not False:
+                raise ValueError("图像索引或规划器宣布包含特权状态")
             if name == "no_gt_pose_used" and child is not True:
                 raise ValueError("原生邮箱使用了真值位姿")
             if name == "pose_source" and child != "livo_post_vio":
@@ -219,6 +220,28 @@ def _frames(directory, photos, forbidden):
     return len(verified)
 
 
+def _scan_evidence(path, name, forbidden):
+    """按原生规划器的序号和固定文件名核查诊断。禁止放行整个目录或任意日志。"""
+    if re.fullmatch(r"scan_voxel_[0-9]+/(summary|first_[0-7]|last_rejection)\.json", name):
+        check_public(load_json(path), forbidden)
+    elif re.fullmatch(r"scan_parameters_[0-9]+\.yaml", name):
+        import yaml
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        check_public(config, forbidden)
+        params = config["/**"]["ros__parameters"]
+        seq = int(path.stem.rsplit("_", 1)[1])
+        if (params["fsm.reference_epoch"] != seq or params["grid_map.frame_id"] != "dynanav_lio_map"
+                or Path(params["diagnostics.voxel_trace_path"]) != path.with_name(f"scan_voxel_{seq}")):
+            raise ValueError("局部规划器诊断目录或观测参考系与本次请求不符")
+    elif re.fullmatch(r"scan_[0-9]+\.log", name):
+        contents = path.read_text(encoding="utf-8")
+        check_public(contents, forbidden)
+        if re.search(r"(?i)\b(?:npc|actor|truth|stimulus|ground_truth|bbox)(?:_\w+)?\b", contents):
+            raise ValueError("规划器日志出现未授权字段")
+    else:
+        raise ValueError("未知的交互文件，需先核对契约 " + name)
+
+
 def inspect_mail(capture, photos, director):
     """只读当前封存场次的公开目录。没有生成的通道必须在结果中单列。"""
     forbidden = keywords(director)
@@ -234,7 +257,7 @@ def inspect_mail(capture, photos, director):
             rel = path.relative_to(capture)
             if path.is_symlink():
                 raise ValueError("公开目录含链接 " + str(rel))
-            if path.is_dir() and str(rel) == "interactive/waypoint-inbox":
+            if path.is_dir() and re.fullmatch(r"interactive/(?:waypoint-inbox|scan_voxel_[0-9]+)", str(rel)):
                 continue
             if not path.is_file():
                 raise ValueError("公开目录含未登记的子目录或设备 " + str(rel))
@@ -255,7 +278,7 @@ def inspect_mail(capture, photos, director):
                                 or pose.get("source") != "livo_post_vio"):
                             raise ValueError("原生观测缺少后视觉来源或隔离声明")
             else:
-                raise ValueError("未知的交互文件，需先核对契约 " + str(rel))
+                _scan_evidence(path, name, forbidden)
         if channel != "interactive":
             images[channel] = _frames(directory, photos, forbidden)
     if "interactive/observation.json" not in mail or "interactive_frames" in absent:

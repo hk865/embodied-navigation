@@ -134,6 +134,23 @@ class MailTests(TestCase):
         with self.assertRaisesRegex(ValueError, "未知"):
             boundary.inspect_mail(self.capture, {}, self.director)
 
+    def test_planner_artifacts_inspected_individually(self):
+        data = (("planner_provenance.jsonl", '{"ground_truth_used":true}\n'),
+                ("scan_1.log", "frame=1 npc_yaw=2"),
+                ("scan_2.log", "resident_f93"),
+                ("scan_voxel_1/first_0.json", '{"xyz":{"actor_id":0}}'),
+                ("scan_voxel_1/last_rejection.json", '{"metadata":{"role":1}}'))
+        for name, contents in data:
+            with self.subTest(name=name):
+                p = self.mail / name
+                p.parent.mkdir(exist_ok=True)
+                p.write_text(contents)
+                with self.assertRaisesRegex(ValueError, "特权|私有|未授权"):
+                    boundary.inspect_mail(self.capture, {}, self.director)
+                p.unlink()
+        with self.assertRaisesRegex(ValueError, "未知"):
+            boundary._scan_evidence(self.map_path, "scan_voxel_1/other.json", self.forbidden)
+
     def test_private_redirect(self):
         directory = self.capture / "private"
         directory.mkdir()
