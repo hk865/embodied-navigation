@@ -62,12 +62,13 @@ def _escape(npc, seen, graph, retreat, nearby=()):
     return best
 
 
-def reflex(p, seen, now, network, announce, *, nearby=()):
+def reflex(p, seen, now, network, announce, *, nearby=(), planted=False):
     if seen.startled and p.startled_clear and now >= p.startled_until:
         p.startled_clear = False
         p.startled_until = now + 1.65
         p.cooldown = now + 8.
-        p.step_aside = _escape(p, seen, network, True, nearby)
+        # 就座或双手交接时保留脚位。头颈仍有惊跳，沿用同一事件计数和冷却。
+        p.step_aside = p.xy.copy() if planted else _escape(p, seen, network, True, nearby)
         signed = float(left(bearing(p.yaw)) @ (p.step_aside - p.xy))
         if math.dist(p.step_aside, p.xy) < .01:
             p.flinch = "brace"
@@ -76,6 +77,8 @@ def reflex(p, seen, now, network, announce, *, nearby=()):
         announce("social_startle_penalty", p, seen.channel, seen=seen)
     if now > p.startled_until + 1.2 and seen.dog_distance > 1.9:
         p.startled_clear = True
+    if planted:
+        return None
     if now < p.startled_until:
         if now < p.startled_until - .79:
             if p.flinch == "brace":

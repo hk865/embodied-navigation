@@ -90,7 +90,10 @@ class LivingWorld:
         now = self.time
         p.occupied_hands = any(it.holder == p.index for it in self.items.values())
         intent = None
-        if not self.activities.priority(p):
+        if self.activities.priority(p):
+            if p.phase_name != "fallen":
+                reflex(p, seen, now, self.net, self.announce, planted=True)
+        else:
             nearby = observed_clearances(self.people, seen)
             intent = reflex(p, seen, now, self.net, self.announce, nearby=nearby)
             if not intent:
@@ -182,7 +185,10 @@ class LivingWorld:
         if seen.bearing is not None:
             p.last_focus, p.search_until = seen.bearing, self.time + 1.2
         searching = self.time < p.search_until and intent.layer != "reflex"
-        if searching:
+        anchored_alarm = self.time < p.startled_until and p.phase_name in ("seated", "pickup", "place")
+        if anchored_alarm and seen.dog is not None:
+            focus = face(p.xy, seen.dog.xyz)
+        elif searching:
             focus = p.last_focus
         elif focus is None and seen.dog is not None and p.traits.curiosity > .42:
             focus = face(p.xy, seen.dog.xyz)
@@ -209,7 +215,9 @@ class LivingWorld:
         target = min(.96, max(-.96, offset))
         p.look += max(-.31, min(.31, target - p.look))
         pitch = .56 if p.phone_active else (.20 if focus is not None else 0.)
-        if intent.label == "watch_time":
+        if anchored_alarm and self.time < p.startled_until - 1.35:
+            pitch = -.24
+        elif intent.label == "watch_time":
             pitch = .44
         p.down += max(-.12, min(.12, pitch - p.down))
 

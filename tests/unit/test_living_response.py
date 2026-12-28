@@ -11,6 +11,28 @@ from living_fixtures import dog, world
 
 
 class ResponseTests(unittest.TestCase):
+    def test_contact_tasks_keep_pose_and_count_one_startle_even_when_legs_cannot_move(self):
+        for task in ("seated", "pickup", "place"):
+            with self.subTest(task=task):
+                scene = world()
+                role = "return_bag" if task == "place" else "owner"
+                p = next(q for q in scene.people if q.assignment == role)
+                if task != "seated":
+                    scene.activities.reach[p.model] = np.array([.44, 0.])
+                    p.start(task, 0., 2.6)
+                original = p.xy.copy()
+                sight = Percept(dog=dog(p.xy + [.8, 0.], (-.6, 0.)), channel="pressure",
+                                dog_distance=.8, startled=True, ttc=.3)
+                for now in (0., .1, .2):
+                    scene.time = now
+                    intent = scene._choose(p, sight)
+                    self.assertEqual(intent.label, task)
+                    scene._integrate(p, intent, np.zeros(2), sight)
+                self.assertEqual(sum(row["kind"] == "social_startle_penalty" for row in scene.log), 1)
+                self.assertEqual(p.flinch, "brace")
+                self.assertLess(p.down, 0.)
+                np.testing.assert_allclose(p.xy, original)
+
     def test_dog_that_can_accelerate_into_landing_delays_onset(self):
         scene = world()
         a, p = scene.activities, scene.people[6]
