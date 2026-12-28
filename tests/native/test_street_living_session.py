@@ -8,7 +8,9 @@ from unittest import TestCase
 from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
 from embodied_navigation.simulation.dynanav.capture_go2_rgbd import CaptureConfig, run_capture
 from embodied_navigation.simulation.street.living.launch import claim_session
+from embodied_navigation.simulation.street.native import freeze_imu
 from embodied_navigation.simulation.street.rtx_audit import POST_VIO
+from embodied_navigation.project import project_root
 
 
 class SessionTests(TestCase):
@@ -35,6 +37,20 @@ class SessionTests(TestCase):
         claim_session(self.config)
         with self.assertRaises(FileExistsError):
             claim_session(self.config)
+
+    def test_estimator_profile_only_enables_online_bias_estimation(self):
+        import yaml
+
+        (self.root / "config").mkdir()
+        configs = project_root() / "configs/simulation"
+        target, receipt = freeze_imu(self.root, configs / "street/estimate_bias.json")
+        origin = configs / "dynanav/fastlivo_livo.yaml"
+        expected = yaml.safe_load(origin.read_text())
+        expected["/**"]["ros__parameters"]["imu"]["ba_bg_est_en"] = True
+        self.assertEqual(yaml.safe_load(target.read_text()), expected)
+        self.assertEqual(receipt["changes"], {"ba_bg_est_en": True})
+        self.assertEqual(receipt["original_sha256"], sha256_file(origin))
+        self.assertEqual(receipt["frozen_sha256"], sha256_file(target))
 
     def test_incomplete_legacy_private_files_are_protected(self):
         (self.private / "events.jsonl").touch()
