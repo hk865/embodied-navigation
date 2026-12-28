@@ -16,7 +16,7 @@ from .livo_affinity import record_affinity, require_cpu
 from .native import require_free_domain, recorder_environment
 from .livo_integrity import input_evidence, online_receipt, runtime_checks, source_receipt
 from .livo_review import bag_index, review
-from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS
+from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS, mcap_inventory
 
 INPUTS = [CLOCK, IMU, RGB, SCAN]
 OUTPUTS = [LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS]
@@ -134,7 +134,7 @@ def replay(source: Path, domain: int, prefix: Path, *, indexed_views=False):
         raise ValueError("只接受完整封存的原生传感器包")
     online_receipt(source, ref)
     source_index = bag_index(source / "sensors")
-    files = {p.name: dict(bytes=p.stat().st_size, sha256=sha256_file(p)) for p in (source / "sensors").glob("*.mcap")}
+    files = mcap_inventory(source / "sensors")
     if not files or files != audit["files"]:
         raise ValueError("原始录包已改变")
     check_volume(root, replay_budget(audit["stamps"][RGB]["received"], indexed_views=indexed_views))

@@ -20,7 +20,7 @@ from embodied_navigation.simulation.dynanav.capture.lidar import (
 )
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
 from ..launch import check_volume, git
-from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, RGB, SCAN, source_rows
+from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, RGB, SCAN, source_rows, mcap_inventory
 
 
 TOPICS = {
@@ -134,7 +134,7 @@ def _wire(run, audit):
     if (not audit["complete"] or set(expected) != set(TOPICS) or not all(v["exact"] for v in expected.values())
             or audit["unexpected_topics"] or audit["payload_errors"]):
         raise ValueError("本场次没有通过七路源时戳和内容核对")
-    files = {p.name: dict(bytes=p.stat().st_size, sha256=sha256_file(p)) for p in sorted(bag.glob("*.mcap"))}
+    files = mcap_inventory(bag)
     if not files or files != audit["files"]:
         raise ValueError("本次读取的 MCAP 与采集封存清单不符")
     reader = rosbag2_py.SequentialReader()

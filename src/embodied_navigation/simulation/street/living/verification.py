@@ -12,7 +12,7 @@ from ..launch import check_volume, git
 from ..livo_integrity import input_evidence, online_receipt
 from ..livo_review import verified_output
 from ..native_score import verified_replay_source
-from ..rtx_audit import DEPTH, IMU, RGB, SCAN
+from ..rtx_audit import DEPTH, IMU, RGB, SCAN, mcap_inventory
 from .evidence import TRUTH, SCORE_INPUTS, verify_reference
 from .boundary import mail_inventory, require_channels
 from .metrics import safety_criteria
@@ -116,7 +116,7 @@ def _trajectory(run, folder, meta, digest, stamps):
     if (replay.parent != runs or replay.resolve() != replay or
             digest(replay / "manifest.json") != record["replay_manifest_sha256"]):
         raise ValueError("复播清单被替换")
-    source, ref, audit = verified_replay_source(replay, runs)
+    source, ref, audit = verified_replay_source(replay, runs, digest=digest)
     if (source != run or ref["source_bag"] != record["source_bag"]
             or digest(run / TRUTH) != record["truth_sha256"]):
         raise ValueError("轨迹分数与本场源包或机身真值不符")
@@ -197,8 +197,7 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *
             cache[path] = sha256_file(path)
         return cache[path]
 
-    if not bags or bags != {p.name: dict(bytes=p.stat().st_size, sha256=digest(p))
-                            for p in (run / "sensors").glob("*.mcap")}:
+    if not bags or bags != mcap_inventory(run / "sensors", digest):
         raise ValueError("原始七路分片已变化")
     plan = load_json(private / "plan.json")
     episode = load_json(private / "episode.json")

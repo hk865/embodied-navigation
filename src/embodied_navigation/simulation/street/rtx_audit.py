@@ -42,6 +42,11 @@ def compare_stamps(recorded, expected, period_ns):
                 exact=bool(expected) and expected == recorded and gaps == 0)
 
 
+def mcap_inventory(path, digest=sha256_file):
+    """从实际分片重读长度和摘要，不能只对比两份历史收据。"""
+    return {p.name: dict(bytes=p.stat().st_size, sha256=digest(p)) for p in sorted(path.glob("*.mcap"))}
+
+
 def source_rows(path):
     with path.open(encoding="utf-8") as stream:
         for line in stream:
@@ -129,7 +134,7 @@ def audit_native_bag(bag: Path, capture: Path):
                     bad_data["certificate"] += 1
     stats = {name: compare_stamps(actual[name], values, 5_000_000 if name in (CLOCK, IMU) else 100_000_000)
              for name, values in expected.items()}
-    files = {file.name: dict(bytes=file.stat().st_size, sha256=sha256_file(file)) for file in sorted(bag.glob("*.mcap"))}
+    files = mcap_inventory(bag)
     result = load_json(capture / "result.json")
     totals = result["published"]
     totals_match = (totals["rtx_lidar"] == totals["rtx_complete_scan"] == len(packets) and

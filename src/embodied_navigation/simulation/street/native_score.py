@@ -16,8 +16,9 @@ from .livo_integrity import (
     input_evidence, matching_indices, online_proof, online_receipt, source_receipt, stage_proof,
 )
 from .livo_review import bag_index, read_estimates, verified_output
+from .view_index import VIEW_INDEX
 from .living.evidence import TRUTH, verify_reference
-from .rtx_audit import IMU, POST_VIO
+from .rtx_audit import IMU, POST_VIO, mcap_inventory
 
 
 def score_group(private, truth, stamp_ns, trajectories, mount):
@@ -72,7 +73,7 @@ def _replay_poses(replay, comparison):
     return ticks, poses, updates
 
 
-def verified_replay_source(replay, runs):
+def verified_replay_source(replay, runs, *, digest=sha256_file):
     ref = load_json(replay / "manifest.json")
     if ref["status"] != "replayed" or not ref.get("fast_livo_complete_scan"):
         raise ValueError("须先封存通过完整扫描核验的回放")
@@ -84,6 +85,19 @@ def verified_replay_source(replay, runs):
     if (original["status"] != "recorded" or original["commit"] != ref["source_commit"]
             or not audit["complete"] or audit["files"] != ref["files"]):
         raise ValueError("原生采集与回放未绑定同一输入")
+    comparison = ref.get("comparison", {})
+    mode = comparison.get("view_input", "view-input/")
+    if mode == VIEW_INDEX:
+        # 索引模式自引入时已封存源包和双端元数据，不允许按旧全包缺证兼容。
+        if (not ref.get("source_receipt") or not ref.get("sensor_metadata_sha256")
+                or not comparison.get("metadata_sha256", {}).get("estimates")):
+            raise ValueError("索引复播缺少源收据、传感器或估计包索引摘要")
+        if not ref["files"] or mcap_inventory(source / "sensors", digest) != ref["files"]:
+            raise ValueError("索引复播的七路源包分片已变化")
+        verified_output(replay, "view-input", comparison)
+    elif (mode != "view-input/" or VIEW_INDEX in comparison.get("files", {})
+          or (replay / VIEW_INDEX).exists() or (replay / VIEW_INDEX).is_symlink()):
+        raise ValueError("视图模式与索引声明不一致")
     if "source_receipt" in ref and source_receipt(source) != ref["source_receipt"]:
         raise ValueError("复播后原始场次清单或原始审计发生变化")
     if "sensor_metadata_sha256" in ref and bag_index(source / "sensors") != ref["sensor_metadata_sha256"]:
