@@ -255,6 +255,29 @@ def _sealed(run):
     return meta
 
 
+def _mobility(archive, episode):
+    """分开核算演员的平面位移、动作变化和受限视线，避免把原地挥手计作巡游。"""
+    if "root" not in archive:
+        return None
+    labels = archive["labels"]
+    root = np.asarray(archive["root"], float)
+    if root.shape != (*labels.shape, 3) or not np.isfinite(root).all():
+        raise ValueError("居民根节点和动作记录不对应")
+    xy = root[:, :, :2]
+    distance = np.linalg.norm(np.diff(xy, axis=0), axis=2).sum(axis=0)
+    extent = np.linalg.norm(xy - xy[:1], axis=2).max(axis=0)
+    changes = (labels[1:] != labels[:-1]).sum(axis=0)
+    result = dict(planar_m=distance.tolist(), max_from_first_m=extent.tolist(), label_transitions=changes.tolist(),
+                  total_m=float(distance.sum()), moved_one_m=int((extent >= 1.).sum()),
+                  stationary=int((distance == 0.).sum()), all_fixed=bool((distance == 0.).all()))
+    if "acquisitions" in episode:
+        visible = np.asarray(episode["acquisitions"])
+        if visible.shape != distance.shape or np.any(visible < 0):
+            raise ValueError("视线采集计数与在线演员表不符")
+        result.update(saw_robot=int(np.count_nonzero(visible)), sight_entries=int(visible.sum()))
+    return result
+
+
 def _collect(run, meta):
     private, capture = run / "private", run / "native/capture"
     sealed = verify_seal(run, meta)
@@ -283,6 +306,7 @@ def _collect(run, meta):
         timing, ticks = clocks(episode, native, archive["times"])
         if archive["labels"].shape != (timing["skin_frames"], episode["population"]):
             raise ValueError("封存的演员或骨架帧数量与运行收据不符")
+        mobility = _mobility(archive, episode)
     audit = load_json(run / "audit.json")
     stamps = [round(row["published_time"]*1e9) for row in source_rows(capture / "camera_frames.jsonl")]
     views = camera_views(capture)
@@ -300,7 +324,7 @@ def _collect(run, meta):
     result = dict(run=run.name, source_commit=meta["commit"], source_clean=not meta["changes"],
                   capture_sealed=sealed,
                   population=episode["population"], travel_m=episode["travel_m"], profile=profile,
-                  timing=timing, sensors=sensors, gpu=gpu)
+                  timing=timing, sensors=sensors, gpu=gpu, mobility=mobility)
     return result, hashes, audit["files"]
 
 
@@ -383,6 +407,16 @@ def _report(row, table):
         share = item.get("share_of_episode")
         lines.append(f"| {label} | {_v(item.get('samples'), 0)} | {_v(item.get('p50'))} | {_v(item.get('p95'))} "
                      f"| {_v(item.get('sum'))} | {_v(None if share is None else 100 * share)} |")
+    mob = row["mobility"]
+    if mob is not None:
+        lines += ["", "## 人群实动", "",
+                  f"按曝光帧根节点统计，平面总里程 {_v(mob['total_m'])} 米。距首帧至少一米 "
+                  f"{mob['moved_one_m']} 人，完全未平移 {mob['stationary']} 人。坐姿与原地挥手可有正常停留。"]
+        if "saw_robot" in mob:
+            lines.append(f"至少一次无遮挡照见机器狗 {mob['saw_robot']} 人，共 {mob['sight_entries']} 次进入视野。"
+                         "这是延迟判定前的视线记录，不能等同于已经做出反应。")
+        if mob["all_fixed"]:
+            lines.append("**全场居民均无平移，不能据此宣称验证过动态通行。**")
     lines += ["", "## 显存采样", ""]
     reason = dict(missing_pid="旧场次未记录采集 PID", missing_file="未找到采样文件",
                   no_samples="没有可用采样", missing_memory="驱动未报告已用显存",
