@@ -342,6 +342,8 @@ def run_capture(config):
 
         cancellation.check()
         physics_options = {"rtx_lidar": True} if rtx_lidar is not None else {}
+        if crowd is not None:
+            physics_options["mirror_at_exposure"] = True
         art = setup_physics(
             roots, config.use_fabric, app, receipts.result, receipts.save, **physics_options
         )

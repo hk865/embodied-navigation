@@ -7,6 +7,7 @@
 """
 
 from dataclasses import dataclass
+from time import perf_counter
 
 from embodied_navigation.common.time import float32_sensor_time_tolerance
 
@@ -89,6 +90,8 @@ class PhysicsStepper:
         self.mirror_at_exposure = mirror_at_exposure and use_fabric and sync_usd_for_camera
         if self.mirror_at_exposure:
             self.mirror = receipts.result["usd_exposure_mirror"] = dict(fetches=0, writes=0)
+            self.spans = receipts.result["physics_wall_s"] = dict(
+                simulate_fabric=0., fetch=0., explicit_usd=0., render_and_collect=0.)
         self.art = art
         self.experiment = experiment
         self.indices = indices
@@ -104,13 +107,18 @@ class PhysicsStepper:
 
     def _sync_results(self, physx, render_tick):
         """物理与实体视图逐步完成。在线人群的 USD 副本只供曝光使用，运动和接触均直接读物理视图。"""
+        start = perf_counter()
         physx.get_physx_simulation_interface().fetch_results()
         if self.mirror_at_exposure:
+            self.spans["fetch"] += perf_counter() - start
             self.mirror["fetches"] += 1
             if not render_tick:
                 return
             self.mirror["writes"] += 1
+            start = perf_counter()
         physx.get_physx_interface().update_transformations(False, True, True, False)
+        if self.mirror_at_exposure:
+            self.spans["explicit_usd"] += perf_counter() - start
 
     def step(self, *, iteration, tau, q, qd, contact_state, sensor_rows):
         """执行一步物理并返回测量状态。
@@ -163,10 +171,14 @@ class PhysicsStepper:
             )
         else:
             # RTX由原生管理器推进；避免Replicator再次调度异步物理/渲染帧。
+            start = perf_counter()
             SimulationManager.step(steps=1, update_fabric=use_fabric)
+            if self.mirror_at_exposure:
+                self.spans["simulate_fabric"] += perf_counter() - start
             if not use_fabric or self.sync_usd_for_camera:
                 self._sync_results(omni.physx, render_tick)
         if render_tick and self.sync_usd_for_camera:
+            start = perf_counter()
             from isaacsim.core.rendering_manager import RenderingManager
             if self.capture_render_outputs is not None:
                 self.capture_render_outputs()
@@ -176,6 +188,8 @@ class PhysicsStepper:
             RenderingManager.render()
             if self.capture_render_outputs is not None:
                 self.capture_render_outputs()
+            if self.mirror_at_exposure:
+                self.spans["render_and_collect"] += perf_counter() - start
         actual_time = float(SimulationManager.get_simulation_time())
         effort_after = art.get_dof_efforts().numpy()[0].copy()
         assert np.allclose(effort_after, tau, atol=1e-5), (
