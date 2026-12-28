@@ -1,0 +1,145 @@
+"""紧急反射优先于人机互动和目击者行为。所有响应只使用本人的感官快照。"""
+
+import math
+
+import numpy as np
+
+from .citizens import Intent, NpcArchetype
+from .steering import bearing, left, normalize
+
+
+def face(xy, other):
+    return math.atan2(other[1] - xy[1], other[0] - xy[0])
+
+
+def _escape(npc, dog, graph, retreat):
+    forward = bearing(dog.yaw)
+    side = left(forward)
+    if float(side @ (npc.xy - dog.xyz[:2])) < 0:
+        side *= -1.
+    away = normalize(npc.xy - dog.xyz[:2])
+    delta = npc.traits.bubble if not retreat else 1.25
+    options = [npc.xy + normalize(v, delta) for v in (side + .4*away, -side + .4*away, away, side, -side)]
+    for goal in options:
+        if graph.free(goal) and graph.connects(npc.xy, goal[None])[0]:
+            return goal
+    return npc.xy
+
+
+def reflex(p, seen, now, network, announce):
+    if seen.startled and p.startled_clear and now >= p.startled_until:
+        p.startled_clear = False
+        p.startled_until = now + 1.65
+        p.cooldown = now + 8.
+        p.step_aside = _escape(p, seen.dog, network, True)
+        signed = float(left(bearing(p.yaw)) @ (p.step_aside - p.xy))
+        p.flinch = ("left" if signed > 0 else "right") if abs(signed) > .35 else "back"
+        announce("social_startle_penalty", p, seen.channel)
+    if now > p.startled_until + 1.2 and seen.dog_distance > 1.9:
+        p.startled_clear = True
+    if now < p.startled_until:
+        if now < p.startled_until - .79:
+            return Intent("flinch_" + p.flinch, p.step_aside, 1.75, p.flinch, .86,
+                          face=p.yaw, layer="reflex")
+        return Intent("glare", pose="watch", face=face(p.xy, seen.dog.xyz) if seen.dog else None, layer="reflex")
+    return None
+
+
+def witness(p, seen, now, network, announce):
+    direct = next((s for s in seen.visible if s.kind in ("person_down", "box_down", "taking_bag")), None)
+    if direct:
+        p.incident = direct.xyz[:2].copy()
+        p.last_witness, p.victim = now, direct.source
+        if not p.witness:
+            if direct.kind == "person_down" and p.traits.altruism > .6:
+                p.witness = "aid"
+            elif direct.kind != "person_down" and p.role == NpcArchetype.GUARD:
+                p.witness = "check"
+            elif p.traits.curiosity > .5:
+                p.witness = "spectate"
+            else:
+                p.witness = "bypass"
+            announce("witness_" + p.witness, p, "sight", direct.source)
+    elif p.witness and now - p.last_witness > 3.:
+        p.witness = ""
+        p.helped = False
+    if not p.witness:
+        group = next((s for s in seen.visible if s.kind == "gather"), None)
+        if group and p.traits.curiosity > .4 and now >= p.cooldown:
+            if p.label != "rubberneck":
+                announce("secondary_attention", p, "gather", group.source)
+            if p.label == "rubberneck" and now - p.label_since > 1.8:
+                p.cooldown = now + 7.
+            else:
+                return Intent("rubberneck", pose="watch", face=face(p.xy, group.xyz), layer="social")
+        return None
+    toward = face(p.xy, p.incident)
+    if p.witness in ("aid", "check"):
+        goal = p.incident + normalize(p.xy - p.incident, 1.)
+        if math.dist(p.xy, p.incident) > 1.25 and network.free(goal):
+            return Intent("approach_" + p.witness, goal, 1.68, layer="social")
+        if math.dist(p.xy, p.incident) > 1.45:
+            return Intent("call", pose="wave", face=toward, layer="social")
+        if not p.helped:
+            p.helped = True
+            announce("assistance" if p.witness == "aid" else "inspect_object", p, "sight", p.victim)
+        if (p.label == "kneel_check" and now - p.label_since >= 3.6) or p.label == "beckon":
+            heading = face(p.xy, seen.dog.xyz) if seen.dog else toward + math.pi / 2
+            return Intent("beckon", pose="wave", face=heading, layer="social")
+        return Intent("kneel_check", pose="bend", duration=3.6, face=toward, layer="social")
+    if p.witness == "spectate":
+        radius = 3.08 + .8 * p.phase
+        if abs(math.dist(p.xy, p.incident) - radius) < .38:
+            return Intent("watch_circle", pose="watch", face=toward, layer="social")
+        goal = p.incident + normalize(p.xy - p.incident, radius)
+        if network.free(goal):
+            return Intent("form_circle", goal, 1.12, focus=toward, layer="social")
+        return Intent("watch_circle", pose="watch", face=toward, layer="social")
+    offset = p.xy - p.incident
+    goal = p.incident + normalize(offset, 2.8) + normalize(left(offset), 1.55)
+    if np.linalg.norm(offset) < 3.2 and network.free(goal):
+        return Intent("detour", goal, p.speed, focus=toward, layer="social")
+    return None
+
+
+def encounter(p, seen, now, network, announce):
+    if seen.dog is None:
+        if p.encounter == "inspect" and now >= p.interest_until:
+            p.encounter, p.cooldown = "", now + 35.
+        if p.encounter == "yield" and now - p.saw_dog < .75:
+            return Intent("yield", p.step_aside, 1.3, layer="social")
+        return None
+    dog = seen.dog
+    p.saw_dog = now
+    toward = face(p.xy, dog.xyz)
+    if p.role == NpcArchetype.CURIOUS and now >= p.cooldown and seen.dog_distance < 7.5:
+        if p.encounter != "inspect":
+            p.interest_until = now + p.committed_s
+            p.encounter = "inspect"
+            announce("curious_approach", p, seen.channel)
+        if now >= p.interest_until:
+            p.cooldown, p.encounter = now + 35., "yield"
+            p.step_aside = _escape(p, dog, network, False)
+            return Intent("yield", p.step_aside, 1.3, layer="social")
+        ahead = dog.xyz[:2] + p.inspection_m * bearing(dog.yaw)
+        if math.dist(ahead, p.xy) < .32 or not network.free(ahead):
+            return Intent("inspect", pose="bend", duration=3., face=toward, layer="social")
+        return Intent("block", ahead, 1.22, focus=toward, layer="social")
+    if p.role == NpcArchetype.GUARD and seen.dog_distance < 5. and now >= p.cooldown:
+        if p.label == "greet" and now - p.label_since >= 2.8:
+            p.cooldown = now + 15.
+        else:
+            return Intent("greet", pose="wave", face=toward, layer="social")
+    if seen.dog_distance < max(2., p.traits.bubble + 1.) or seen.ttc < 2.8:
+        if p.traits.compliance >= .5:
+            if p.encounter != "yield" or p.step_aside is None:
+                p.step_aside = _escape(p, dog, network, False)
+                announce("yield", p, seen.channel)
+            p.encounter = "yield"
+            return Intent("yield", p.step_aside, 1.26, focus=toward, layer="social")
+        if p.encounter != "assert":
+            announce("assert_right_of_way", p, seen.channel)
+        p.encounter = "assert"
+    else:
+        p.encounter = ""
+    return None

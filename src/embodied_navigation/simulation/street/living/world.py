@@ -1,0 +1,181 @@
+"""固定频率人群世界。驱动只接收刚结束的物理步，不向机器人端返回人物状态。"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from embodied_navigation.common.geometry.rigid import wrap_angle
+
+from .activities import Activities
+from .citizens import Intent, spawn
+from .motion import Drive
+from .perception import Sense, StimulusBus
+from .reaction import encounter, face, reflex, witness
+from .schedule import Schedule
+from .steering import Network, left, normalize, steer
+
+
+class LivingWorld:
+    def __init__(self, spec, layout, motion, episode, population, seed, obstacles):
+        self.cfg = spec
+        self.layout = layout
+        self.time = 0.
+        self.dt = 1. / spec["decision_hz"]
+        self.net = Network(layout, obstacles)
+        self.people = spawn(spec, layout, motion, population, seed, self.net)
+        self.bus = StimulusBus()
+        self.senses = Sense(spec, len(self.people))
+        self.log = []
+        self.schedule = Schedule(self.net, self.people, self.announce)
+        self.activities = Activities(self.schedule, spec["episodes"][episode]["incidents"],
+                                     self.announce, self.bus, spec)
+        self.intents = [Intent("new") for _ in self.people]
+        self.observed = []
+        self.reroutes = 0
+        self.counters = {}
+
+    @property
+    def items(self):
+        return self.activities.items
+
+    def announce(self, kind, person, cause, subject=None):
+        self.log.append(dict(kind=kind, index=person.index, sim_time_s=round(self.time, 5), cause=cause,
+                             subject=subject, xyz_m=[*map(float, person.xy), self.net.height(person.xy)]))
+        if kind == "assistance":
+            target = self.people[subject]
+            target.assisted_at = min(target.assisted_at, self.time)
+
+    def _choose(self, p, seen):
+        now = self.time
+        intent = None
+        if not self.activities.priority(p):
+            intent = reflex(p, seen, now, self.net, self.announce)
+            if not intent:
+                intent = witness(p, seen, now, self.net, self.announce)
+            if not intent:
+                intent = encounter(p, seen, now, self.net, self.announce)
+        if intent:
+            # 互动抢占期间暂停原有日程的计时，不把未完成的动作算作已做完。
+            p.due += self.dt
+            p.phase_since += self.dt
+        else:
+            intent = self.activities.next(p, now, seen) or self.schedule.next(p, now, seen)
+        if intent.label != p.label:
+            p.label, p.label_since = intent.label, now
+            if intent.label in ("seated", "fallen", "pickup", "place"):
+                p.label_since = p.phase_since
+            if intent.label in ("greet", "beckon", "inspect", "block", "glare"):
+                self.announce(intent.label, p, intent.layer)
+        self.counters[intent.label] = self.counters.get(intent.label, 0) + 1
+        return intent
+
+    def _waypoint(self, p, target):
+        if p.target is None or math.dist(target, p.target) > .36:
+            p.route, p.target = self.net.route(p.xy, target), target.copy()
+            p.last_progress, p.last_dist = self.time, math.inf
+        elif p.route:
+            p.route[-1] = target
+        while len(p.route) > 1 and math.dist(p.xy, p.route[0]) < .35:
+            p.route.pop(0)
+            p.last_dist = math.inf
+        if not p.route:
+            p.blocked += self.dt
+            return None
+        goal = p.route[0]
+        distance = math.dist(p.xy, goal)
+        if distance < p.last_dist - .075:
+            p.last_progress, p.last_dist = self.time, distance
+        p.blocked = self.time - p.last_progress
+        if p.blocked > 1.7 and distance > .36 and self.time > p.detour_until + 1.2:
+            side = normalize(left(goal - p.xy))
+            for sign in (-1, 1):
+                candidate = p.xy + sign * 1.1 * side + .44 * normalize(goal - p.xy)
+                if self.net.free(candidate) and self.net.connects(p.xy, candidate[None])[0]:
+                    p.detour, p.detour_until = candidate, self.time + 1.25
+                    self.reroutes += 1
+                    break
+        if self.time < p.detour_until:
+            return p.detour
+        return goal
+
+    def _policy(self, p, intent, seen):
+        if intent.goal is None:
+            return np.zeros(2)
+        target = self._waypoint(p, intent.goal)
+        if target is None:
+            return np.zeros(2)
+        speed = intent.pace
+        if any(q.state == "removed" and q.holder == p.index for q in self.items.values()):
+            speed = 1.82
+        objects = [s.xyz[:2] for s in seen.visible if s.kind == "box_down"]
+        return steer(p, self.people, seen, target, speed, self.net, self.dt, objects, evasive=intent.layer == "reflex")
+
+    def _integrate(self, p, intent, velocity, seen):
+        dt = self.dt
+        speed = math.hypot(*velocity)
+        goal_yaw = intent.face
+        if goal_yaw is None and speed > .085:
+            goal_yaw = math.atan2(velocity[1], velocity[0])
+        change = wrap_angle(goal_yaw - p.yaw) if goal_yaw is not None else 0.
+        turn = 3.65 if intent.layer == "reflex" else 2.37
+        p.heading_rate = min(turn, max(-turn, change / dt))
+        p.yaw = wrap_angle(p.yaw + p.heading_rate * dt)
+        if intent.layer != "reflex" and intent.face is None and abs(change) > 1.02:
+            velocity = velocity * max(.0, math.cos(change))
+        p.velocity = velocity
+        p.xy = p.xy + velocity * dt
+        step = math.hypot(*velocity) * dt
+        p.covered += step
+        p.energy = max(0., min(1., p.energy - step * (.027 - .019 * p.traits.stamina)
+                               + (.082 * dt if intent.label == "seated" else 0.)))
+        focus = intent.focus
+        if seen.bearing is not None:
+            p.last_focus, p.search_until = seen.bearing, self.time + 1.2
+        if self.time < p.search_until and intent.layer != "reflex":
+            focus = p.last_focus
+            if speed < .05 and not self.activities.priority(p) and abs(wrap_angle(focus - p.yaw)) > 1.02:
+                p.yaw = wrap_angle(p.yaw + math.copysign(turn * dt, wrap_angle(focus - p.yaw)))
+        elif focus is None and seen.dog is not None and p.traits.curiosity > .42:
+            focus = face(p.xy, seen.dog.xyz)
+        if focus is not None and goal_yaw is None and speed < .05:
+            # 声源来自背后时先转头，超出颈部活动范围再带动躯干。
+            body = wrap_angle(focus - p.yaw)
+            if abs(body) > 1.02 and not self.activities.priority(p):
+                p.yaw = wrap_angle(p.yaw + math.copysign(turn * dt, body))
+        offset = wrap_angle(focus - p.yaw) if focus is not None else 0.
+        target = min(.96, max(-.96, offset))
+        p.look += max(-.31, min(.31, target - p.look))
+        pitch = .47 if p.phone_active else (.20 if focus is not None else 0.)
+        p.down += max(-.12, min(.12, pitch - p.down))
+
+    def drives(self, now=None):
+        result = []
+        for p, intent in zip(self.people, self.intents):
+            action, overlay = intent.pose, intent.overlay
+            if p.phone_active and action in ("move", "idle"):
+                overlay = "phone"
+            held = next((i for i in self.items.values() if i.holder == p.index), None)
+            if held is not None and action not in ("grip", "place", "fall"):
+                action = "carry" if action == "move" else "lift"
+                overlay = ""
+            elapsed = max(0., (self.time if now is None else now) - p.label_since)
+            result.append(Drive((*p.xy, self.net.height(p.xy)), p.yaw, math.hypot(*p.velocity), p.covered,
+                                action, elapsed, intent.duration, p.look, p.down, overlay, p.heading_rate))
+        return result
+
+    def decide(self, now, robot, heads, axes, hips, clear):
+        self.time = now
+        self.bus.begin(now)
+        self.activities.advance(robot)
+        self.activities.broadcast(now, heads, hips)
+        seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear)
+        self.observed = seen
+        self.intents = [self._choose(p, s) for p, s in zip(self.people, seen)]
+        for p, d in zip(self.people, self.intents):
+            p.anchored = d.goal is None
+        velocities = [self._policy(p, d, s) for p, d, s in zip(self.people, self.intents, seen)]
+        for p, d, v, s in zip(self.people, self.intents, velocities, seen):
+            self._integrate(p, d, v, s)
+        return self.drives(now + self.dt)

@@ -4,8 +4,88 @@
   "description": "仅供仿真编排与离线评测。任务指令须单独交付，场景绑定、事件时间、实体和评分目标不得传给智能体。",
   "type": "object",
   "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}, {"$ref": "#/$defs/errands"},
-            {"$ref": "#/$defs/storefront"}],
+            {"$ref": "#/$defs/storefront"}, {"$ref": "#/$defs/living"}],
   "$defs": {
+    "living": {
+      "type": "object",
+      "required": ["stage","seed","decision_hz","blend_s","archetypes","perception","reflex","episodes","layouts"],
+      "properties": {
+        "stage": {"const":"living"},
+        "seed": {"type":"integer","minimum":0,"maximum":4294967295},
+        "decision_hz": {"enum":[10,20]},
+        "blend_s": {"type":"number","minimum":0.15,"maximum":0.3},
+        "archetypes": {"type":"object","required":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"],"propertyNames":{"enum":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"]},"additionalProperties":{"$ref":"#/$defs/citizen"}},
+        "perception": {"type":"object","required":["central","peripheral","phone_scale","sound_m","pressure_m"],"properties":{"central":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"peripheral":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"phone_scale":{"type":"number","minimum":0,"maximum":1},"sound_m":{"type":"number","exclusiveMinimum":0},"pressure_m":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false},
+        "reflex": {"type":"object","required":["speed_mps","distance_m","ttc_s"],"properties":{"speed_mps":{"type":"number","exclusiveMinimum":0},"distance_m":{"type":"number","exclusiveMinimum":0},"ttc_s":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false},
+        "episodes": {"type":"object","required":["living_patrol_full_loop","gauntlet_crowd_reactivity","calm_bustling_negative_control"],"propertyNames":{"enum":["living_patrol_full_loop","gauntlet_crowd_reactivity","calm_bustling_negative_control"]},"additionalProperties":{"$ref":"#/$defs/living_episode"}},
+        "layouts": {"type":"object","required":["urbanverse","hospital"],"properties":{"urbanverse":{"const":"boulevard.json"},"hospital":{"const":"ward.json"}},"additionalProperties":false}
+      },
+      "additionalProperties": false
+    },
+    "citizen": {
+      "type": "object",
+      "required": ["speed_mps","reaction_s","traits","goals"],
+      "properties": {
+        "speed_mps": {"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},
+        "reaction_s": {"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},
+        "traits": {"type":"object","required":["curiosity","caution","altruism","distraction","compliance","stamina"],"propertyNames":{"enum":["curiosity","caution","altruism","distraction","compliance","stamina"]},"additionalProperties":{"type":"number","minimum":0,"maximum":1}},
+        "goals": {"type":"array","items":{"type":"string","minLength":1},"minItems":1}
+      },
+      "additionalProperties": false
+    },
+    "living_episode": {
+      "type": "object",
+      "required": ["count","seconds","incidents","seed"],
+      "properties": {
+        "count": {"type":"integer","minimum":12,"maximum":100},
+        "seconds": {"type":"integer","minimum":8,"maximum":1800},
+        "incidents": {"type":"array","items":{"enum":["fall","drop","removal"]},"minItems":0,"uniqueItems":true},
+        "seed": {"type":"integer","minimum":0,"maximum":4294967295}
+      },
+      "additionalProperties": false
+    },
+    "district_layout": {
+      "type": "object",
+      "required": ["relocate","replicas","bounds","floor_m","road","points","nodes","objects","cast","route","gates","signal_s","crossings","departures"],
+      "properties": {
+        "relocate": {"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},
+        "replicas": {"type":"array","items":{"type":"array","prefixItems":[{"type":"string","minLength":1},{"type":"number"},{"type":"number"}],"items":false,"minItems":3},"minItems":0},
+        "bounds": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
+        "floor_m": {"type":"number"},
+        "road": {"type":"object","required":["y","floor_m"],"properties":{"y":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"floor_m":{"type":"number"}},"additionalProperties":false},
+        "points": {"type":"object","minProperties":1,"additionalProperties":{"$ref":"#/$defs/scenario_point"}},
+        "nodes": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"minItems":2},
+        "objects": {"type":"array","items":{"type":"array","prefixItems":[{"type":"string","minLength":1},{"type":"number"},{"type":"number"},{"type":"number"},{"type":"number"}],"items":false,"minItems":4},"minItems":0},
+        "cast": {"type":"array","items":{"type":"array","prefixItems":[{"enum":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"]},{"type":"number"},{"type":"number"},{"type":"number"},{"type":"string","minLength":1},{"type":"string","minLength":1},{"type":"string","minLength":1}],"items":false,"minItems":6},"minItems":12},
+        "route": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"minItems":2},
+        "gates": {"type":"object","required":["fall","removal","drop","blind"],"propertyNames":{"enum":["fall","removal","drop","blind"]},"additionalProperties":{"$ref":"#/$defs/progress_gate"}},
+        "signal_s": {"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":3,"maxItems":3},
+        "crossings": {"type":"array","items":{"type":"array","items":{"type":"string","minLength":1},"minItems":2,"maxItems":2},"minItems":0},
+        "departures": {"type":"object","required":["owner","escape","browse","blind","recovery"],"propertyNames":{"enum":["owner","escape","browse","blind","recovery"]},"additionalProperties":{"type":"string","minLength":1}}
+      },
+      "additionalProperties": false
+    },
+    "scenario_point": {
+      "type": "object",
+      "required": ["kind","xy","yaw_deg","capacity"],
+      "properties": {
+        "kind": {"enum":["transit","rest","display","photo","shop","queue","chat","loading","bench","crossing"]},
+        "xy": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "yaw_deg": {"type":"number"},
+        "capacity": {"type":"integer","minimum":1}
+      },
+      "additionalProperties": false
+    },
+    "progress_gate": {
+      "type": "object",
+      "required": ["travel_m","center","radius_m"],
+      "properties": {
+        "travel_m": {"type":"number","exclusiveMinimum":0},
+        "center": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "radius_m": {"type":"number","exclusiveMinimum":0}
+      },
+      "additionalProperties": false
+    },
     "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
     "actor_pose": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
     "camera_track": {
