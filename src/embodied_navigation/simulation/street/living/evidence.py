@@ -17,6 +17,14 @@ FILES = ("audit.json", TRUTH, "private/sync.json", "private/motion.json", *("pri
                                            "camera_frames.jsonl")))
 
 
+def unique_fields(pairs):
+    """收据与提交按原始字节核对，不允许解析器静默覆盖同名字段。"""
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("收据或提交有重复键")
+    return row
+
+
 def physics_reference(source, archive, imu, count):
     """先核对整条物理网格和独立读回。驱动只取已完成的上一步位姿与速度。"""
     rows = [[r["time"], *r["position"], *r["quat_wxyz"], *r["velocity"]] for r in source_rows(source)]

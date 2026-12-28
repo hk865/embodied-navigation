@@ -17,6 +17,7 @@ from embodied_navigation.perception.street import GRID_SIDE
 from embodied_navigation.perception.street_observer import DIRECTIONS, NS, TOPICS, coverage_counts, coverage_table
 from embodied_navigation.visualization.street_bev import PANEL, front_and_bev
 from ..rtx_audit import RGB
+from .evidence import unique_fields
 
 
 STAMPS = {"stamp_ns", "rgb_stamp_ns", "lio_cloud_stamp_ns", "lio_odometry_stamp_ns",
@@ -30,13 +31,6 @@ SUMMARY = COUNTERS | {"status", "elapsed_wall_s", "started_monotonic_ns", "ttl_n
                       "discarded_groups", "first_stamp_ns", "last_stamp_ns", "stale", "coverage"}
 SCOPE = ("逐帧复核实际留存的双联图、原始彩色像素、三路消息头收据与栅格。"
          "七路原包不含去畸变云和雷惯位姿原文，无法独立重算栅格或验证未存档的瞬时观测。")
-
-
-def _object(pairs):
-    row = dict(pairs)
-    if len(row) != len(pairs):
-        raise ValueError("观测收据有重复键")
-    return row
 
 
 def _keys(row, names):
@@ -175,8 +169,8 @@ class ObserverAudit:
         self.rgb_count = 0
         if not self.files:
             return
-        self.summary = row = json.loads((root / "summary.json").read_bytes(), object_pairs_hook=_object)
-        latest = json.loads((root / "latest.json").read_bytes(), object_pairs_hook=_object)
+        self.summary = row = json.loads((root / "summary.json").read_bytes(), object_pairs_hook=unique_fields)
+        latest = json.loads((root / "latest.json").read_bytes(), object_pairs_hook=unique_fields)
         totals, last_counts = _check_summary(row, latest)
         samples = sorted((p for p in self.files if p.startswith("samples/")), key=lambda p: int(p[8:-4]))
         names = {"latest.json", "summary.json", *samples}

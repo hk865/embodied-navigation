@@ -71,6 +71,10 @@ def _summary(folder, folders, result):
         return "缺证" if value is None else "通过" if value else "未通过"
 
     obs = result["observations"]
+    qa = result.get("qa_scoring")
+    memory = ("无提交" if qa is None else
+              f"答对 {len(qa['correct'])} / {qa['graded_questions']}，缺答 {len(qa['missing'])}，"
+              f"证据不足排除 {len(qa['excluded'])}")
     lines = [
         "# 原生巡查私有复核",
         "",
@@ -91,6 +95,7 @@ def _summary(folder, folders, result):
         f"| 安全 | {state(result['safety_gate_passed'])}，非地面碰撞 {obs['collisions']}，惊扰 {obs['startles']} |",
         f"| 有诊断证据的异常 / 实际异常 | {obs['visible_emergencies']} / {obs['emergencies']} |",
         f"| 报警误报 | {obs['false_positives'] if obs['submitted'] else '无提交'} |",
+        f"| 终局记忆 | {memory} |",
         f"| 固定输入居民复算 | {state(result['fixed_input_exact'])} |",
         f"| 复播两阶段精度未退化 | {state(result['replay_accuracy']['preserved'])} |",
         "",

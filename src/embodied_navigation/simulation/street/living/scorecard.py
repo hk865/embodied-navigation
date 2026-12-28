@@ -17,11 +17,12 @@ from ..curation import outdoor_event, validate_event
 from ..launch import check_volume, git
 from ..rtx_audit import DEPTH, IMU, audit_native_bag, source_rows
 from .anatomy import verify_motion
-from .evidence import SCORE_INPUTS, TRUTH, physics_reference, verify_seal
+from .evidence import SCORE_INPUTS, TRUTH, physics_reference, unique_fields, verify_seal
 from .posture import aid_pose, prone
 from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, safety_criteria, startle_attribution
 from .progress import execution_record
-from .qa import EMERGENCIES, alarms, category, grade, prompts, revisit, sheet
+from .qa import alarms, category, grade, revisit, sheet
+from .questionnaire import EMERGENCIES, OUTCOMES, prompts
 from .visibility import MIN_PIXELS, freeze_probe, read_geometry, review_depth, review_lidar
 
 
@@ -152,7 +153,7 @@ class Ledger:
             return None
         if departure is None:
             return lift, j, None, min(t[-1], t[lift]+2.), "主人拿起，尚无离开证据", t[lift]+2. <= t[-1]
-        label = "第三人携包离开原位" if kind == "third_party_pickup" else "主人取回并携包离开"
+        label = OUTCOMES["third_party_pickup"] if kind == "third_party_pickup" else "主人取回并携包离开"
         return lift, j, float(t[departure]), min(t[-1], t[departure]+4.), label, t[departure]+4. <= t[-1]
 
     def _micro(self, cmd, i, head):
@@ -279,7 +280,7 @@ class Ledger:
                 return None
             up, _ = self._recovery(actor, down)
             return down, None, None, float(t[up] if up is not None else t[-1]), (
-                "已起身站稳" if up is not None else "采集结束时尚无恢复证据"), up is not None
+                OUTCOMES["person_fall"] if up is not None else "采集结束时尚无恢复证据"), up is not None
         end, exclusive = _label_end(self.frames, actor, t[i], t[-1])
         if kind in ("assert_right_of_way", "witness_bypass"):
             # 这两种声明不一定切换动作。继续赶路或等候不能把一次决定的可见期延长到下个路口。
@@ -378,7 +379,7 @@ class Ledger:
             if kind == "box_drop":
                 settled = self._box_settled(prop, i)
                 if settled is not None:
-                    outcome_s, outcome = float(self.t[settled]), "箱体落地后静止"
+                    outcome_s, outcome = float(self.t[settled]), OUTCOMES["box_drop"]
             nearest = min(self.layout["points"], key=lambda k: np.linalg.norm(xyz[:2]-self.layout["points"][k]["xy"]))
             event = outdoor_event(self.ns, i, ident=f"{kind}_{seq:04d}", kind=kind, xyz=xyz, origin_ns=0,
                                   anchor="hip_joint" if primary is None else "parcel_center",
@@ -576,7 +577,7 @@ def read_submission(runs, path, expected):
         if candidate.is_relative_to(runs) and "private" in candidate.relative_to(runs).parts:
             raise ValueError("报警与终局作答必须来自评分私卷以外")
     data = resolved.read_bytes()
-    payload = json.loads(data)
+    payload = json.loads(data, object_pairs_hook=unique_fields)
     if not isinstance(payload, expected):
         raise ValueError("报警须为数组，问答须为题号到答案的对象")
     return payload, str(resolved), hashlib.sha256(data).hexdigest()

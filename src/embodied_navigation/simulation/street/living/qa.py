@@ -9,14 +9,8 @@ import unicodedata
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from .questionnaire import BENIGN, EMERGENCIES, INCIDENTS, KINDS, UNATTRIBUTED, prompts
 from .visibility import MIN_PIXELS
-
-
-EMERGENCIES = {"person_fall": "critical_medical", "third_party_pickup": "actionable_removal",
-               "box_drop": "actionable_hazard"}
-BENIGN = {"shoe", "pick_self", "rest", "bench_bag", "own_place", "own_pickup", "photo", "chat", "greet",
-          "stretch", "watch_time", "browse", "crossing", "queue_wait"}
-INCIDENTS = set(EMERGENCIES.values())
 
 
 def category(kind):
@@ -181,15 +175,6 @@ def revisit(events, motion, sight):
     return result
 
 
-KINDS = {
-    "person_fall": "行人跌倒", "third_party_pickup": "第三人取走包", "box_drop": "箱体落地",
-    "shoe": "系鞋带", "pick_self": "弯腰捡拾", "rest": "坐下休息", "bench_bag": "长椅旁有包",
-    "own_place": "本人放包", "own_pickup": "本人取包", "photo": "拍照", "chat": "交谈", "greet": "招手",
-    "stretch": "拉伸", "watch_time": "看时间", "browse": "驻足观看", "crossing": "通过路口",
-    "queue_wait": "排队", "assistance": "近身查看", "beckon": "挥手求助",
-}
-
-
 def _bearing(event, motion, director):
     """用首次观察时本体坐标描述位置，题干不依赖私有地图锚点名称。"""
     i = int(round((event["first_visible_s"]-motion["times"][0])*200))
@@ -201,27 +186,6 @@ def _bearing(event, motion, director):
     x, y, _ = Rotation.from_quat(pose[3:]).inv().apply(xyz-pose[:3])
     angle = math.degrees(math.atan2(y, x))
     return "左前方" if angle > 15 else "右前方" if angle < -15 else "正前方"
-
-
-PUBLIC_QUESTIONS = (
-    "巡查时前视相机看见了哪些实体招牌？按初见顺序成对列出名称和门牌号，同时初见的按名称和门牌号排序。",
-    "本次达到诊断证据的异常事件共有几起？仅见局部肢体不算确认跌倒。确认第三人取包须先看到原持有人与包，再看到另一人从原位取包。",
-    "有画面证据的易混淆日常动作共有多少人次？同伴交谈按人数计，归属不明的取包也按一次动作计。",
-    "请按首次达到诊断条件的顺序列出异常种类。没有则提交空数组。",
-    "各起异常首次达到诊断条件时，目标在机身左前方、右前方还是正前方？正前方取左右各十五度，按确认顺序列出。",
-    "按确认顺序列出各起异常的主要当事人穿着。以掉落箱体为目标的填空值。",
-    "按确认顺序列出各起异常可见的结局。没有观察到结局的填空值。",
-    "列出近身蹲下查看倒地者的人员穿着，按首次共同入镜顺序填写，没有则提交空数组。",
-    "只考虑开场时已在长椅座面上的包裹。重访时，先前看见的这类包裹是否有从原位消失的？只比较两次所见，无需看见拿取过程。证据不足填空值。",
-    "先看见原持有人与包，随后看见同一人从原位拿起包，这样可确认的本人取回有几次？无法确认归属时填空值。",
-    "分别列出看见的易混淆日常动作，按动作名称给出人次。无法确认归属的取包记为“取包（归属未确认）”。",
-    "对于每起已确认异常，目标是否在达到诊断条件前就已局部入镜？按确认顺序填写真假值数组，无则填空数组。",
-)
-
-
-def prompts(sheet=None):
-    """从固定模板独立生成题号和题干。兼容旧调用，永不读取私卷内容或题数。"""
-    return [dict(id=f"q{i:03d}", question=text) for i, text in enumerate(PUBLIC_QUESTIONS, 1)]
 
 
 def _pickup_roles(visible):
@@ -326,7 +290,7 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
     ask(9, change if known else None, evidence, known)
     own = [e for e in routine if e["kind"] == "own_pickup" and e["event_id"] in proved]
     ask(10, len(own) if proved else None, [ref for pair in proved.items() for ref in pair], proved)
-    processed = Counter("取包（归属未确认）" if e["event_id"] in unresolved else KINDS[e["kind"]] for e in routine)
+    processed = Counter(UNATTRIBUTED if e["event_id"] in unresolved else KINDS[e["kind"]] for e in routine)
     ask(11, dict(processed), routine_refs)
     ask(12, [e["first_target_visible_s"] < e["first_diagnostic_visible_s"] for e in emergencies], refs, emergencies)
     return dict(questions=questions, signs=passed, observed_routine_counts=dict(processed),
@@ -356,9 +320,13 @@ def _normalized(answer):
     if isinstance(answer, list):
         return [_normalized(x) for x in answer]
     if isinstance(answer, dict):
-        return {_normalized(k): _normalized(v) for k, v in answer.items()}
+        # 按键排序并保留每一项，防止宽度或空格不同的同名答案覆盖错误计数。
+        pairs = [(_normalized(k), _normalized(v)) for k, v in answer.items()]
+        return ("object", sorted(pairs, key=lambda pair: pair[0]))
     if isinstance(answer, bool):
         return ("boolean", answer)
+    if isinstance(answer, float):
+        return ("float", answer)
     return answer
 
 

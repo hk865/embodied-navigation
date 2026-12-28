@@ -17,6 +17,7 @@ from .evidence import TRUTH, SCORE_INPUTS, verify_reference
 from .boundary import mail_inventory, require_channels
 from .metrics import safety_criteria
 from .observer_audit import observer_inventory
+from .qa import grade
 from .scorecard import read_submission
 from .performance import read_capture
 from .verification_records import TABLES, verify_film, verify_coverage, verify_tables
@@ -104,9 +105,25 @@ def verify_submission(run, ledger, submitted, key, explicit=None):
         if not source.is_relative_to(run) or source.resolve() != source:
             raise ValueError(f"请用 {option} 指定原场单独保存的提交文件")
         explicit = source
-    _, _, actual = read_submission(run.parent, explicit, list if key == "reports" else dict)
+    payload, _, actual = read_submission(run.parent, explicit, list if key == "reports" else dict)
     if actual != expected:
         raise ValueError("报警或答卷与原评分使用的字节不符")
+    return payload
+
+
+def verify_grade(score, answers, card):
+    """旧场沿用封存的题干，核对公共卷未混入私有字段，并从原始提交重新计分。"""
+    sheet = load_json(score / "qa.json")
+    public = load_json(score / "questions.json")
+    expected = [dict(id=q["id"], question=q["question"]) for q in sheet["questions"]]
+    if public != expected or len({q["id"] for q in expected}) != len(expected):
+        raise ValueError("公共问卷与封存题干不一致或有重复题号")
+    if answers is None:
+        if "qa_scoring" in card:
+            raise ValueError("缺少原始答卷")
+        return
+    if grade(sheet, answers) != card.get("qa_scoring"):
+        raise ValueError("终局问答成绩与原始答卷复核不符")
 
 
 def _trajectory(run, folder, meta, digest, stamps):
@@ -174,7 +191,7 @@ def summarize(card, plan, episode, det, readings, meta):
                   and execution["parking_confirmed"])
     return dict(episode=plan["episode"], population=plan["population"], seed=plan["seed"], observations=observations,
                 safety=safety, safety_gate_passed=all(safety.values()), parked=parked,
-                fixed_input_exact=bool(reproducible), replay_accuracy=readings)
+                qa_scoring=card.get("qa_scoring"), fixed_input_exact=bool(reproducible), replay_accuracy=readings)
 
 
 def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *, reports=None, answers=None):
@@ -240,7 +257,8 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *
         raise ValueError("事件、采样或复算结论与封存统计不符")
     verify_ports(run, public, meta["pose_source"], channels)
     verify_submission(run, ledger, card["reports"]["submitted"], "reports", reports)
-    verify_submission(run, ledger, "qa_scoring" in card, "answers", answers)
+    response = verify_submission(run, ledger, "qa_scoring" in card, "answers", answers)
+    verify_grade(score, response, card)
     stamps = verify_film(run, score, video, film)
     readings, replay = _trajectory(run, localization, meta, digest, stamps)
     result = summarize(card, plan, episode, det, readings, meta)
