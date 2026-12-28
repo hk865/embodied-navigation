@@ -15,6 +15,7 @@ from .handset import HandsetGrip, reading_pose, viewing_angle
 from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
 from .laces import lace_clip
 from .retreat import GuardedRetreat
+from .seating import chair_clip, seat_height
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ LEFT_PEAK = {"walk": 27, "slow": 11, "brisk": 38, "run": 8, "carry": 8}
 CLIPS = {
     "idle": (0, 131, -87), "wave": (0, 95, -90), "watch": (0, 560, -90), "look": (0, 120, -90),
     "tired": (0, 345, -90), "lift": (270, 510, -161), "grip": (42, 120, 1),
-    "bend": (13, 77, -123), "chair": (96, 339, 90), "kneel": (113, 423, 90),
+    "bend": (13, 77, -123), "chair": (81, 355, 90), "kneel": (113, 423, 90),
     "fall": (55, 245, -90), "left": (76, 110, -90), "right": (74, 108, -90),
     "back": (96, 129, -96), "turn_left": (276, 320, 108), "turn_right": (195, 240, -163),
     "phone": (36, 49, -43),
@@ -83,8 +84,7 @@ def _track(source, tag):
         xy[:] = 0.
     xy[:] = rotate_xy(xy, angle)
     if tag == "chair":
-        # 座位锚点位于坐骨中心，起立时的双足在该点前方。
-        xy -= xy[90].copy()
+        t, q = chair_clip(t, q)
     if gait:
         # 动捕裁出的相邻周期仍有小幅相位差。只校正末端，不压平整步。
         w = np.linspace(0., 1., 5, dtype=np.float32)[:, None, None]
@@ -123,6 +123,8 @@ class MotionBank:
                 part_t, part_q, start = [], [], 0
                 for tag in (*GAITS, *CLIPS):
                     t, q, stride = _track(source, tag)
+                    if tag == "chair":
+                        seat_height(self.rig, t, q, self.geometry[name]["Hip"][0])
                     if tag == "idle":
                         idle_t, idle_q = t, q
                     if tag in ("phone", "portrait"):
@@ -263,6 +265,7 @@ class MotionGraph:
         self.tags = [(None, False, "")] * len(models)
         self.start = np.zeros(len(models))
         self.elapsed = [0.] * len(models)
+        self.chair_duration = [0.] * len(models)
         self.duration = transition_s
         self.previous = None
         self.personal = None
@@ -360,6 +363,9 @@ class MotionGraph:
                 # 同一片段可被两段日程接力复用，动作时钟归零时也要从上一姿态混合。
                 # 跨步由里程驱动。反放、循环及停帧均不按采样帧序号判断。
                 restarted = key[0] not in GAITS and drives[i].elapsed + 1.e-8 < self.elapsed[i]
+                # 长休中突然决定离开时，坐姿微动的采样相位会前跳。和其他状态切换一样连续混合。
+                if key[0] == "chair" and old[0] == "chair":
+                    restarted |= drives[i].duration + 1.e-8 < self.chair_duration[i]
                 # 原地转身动捕首尾脚位不同，反复转身接缝按本人的混合时长衔接。
                 if key[0].startswith("turn_"):
                     n = self.bank.ranges[self.models[i], key[0]][1]
@@ -401,6 +407,7 @@ class MotionGraph:
                 step.apply(self.rig, t[i], q[i], drives[i], self.duration)
         self.tags = keys
         self.elapsed = [d.elapsed for d in drives]
+        self.chair_duration = [d.duration for d in drives]
         self.previous = t.copy(), q.copy()
         yaw = np.array([d.yaw for d in drives])
         base = np.asarray([d.position for d in drives])

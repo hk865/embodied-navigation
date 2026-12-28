@@ -245,7 +245,9 @@ class LivingWorld:
             elif held is not None and action not in ("grip", "place", "fall"):
                 action = "carry" if action == "move" else "lift"
                 overlay = ""
-            elapsed = max(0., (self.time if now is None else now) - p.label_since)
+            # 坐立时根位置已由本拍的座位扫掠确定，姿态不能领先一整个决策步。
+            clock = self.time if now is None or action == "chair" else now
+            elapsed = max(0., clock - p.label_since)
             down = p.down
             if intent.label == "inspect":
                 # 俯身动作原本在低头看地。下蹲期间抬头看向所拍对象，起身时解除补偿。

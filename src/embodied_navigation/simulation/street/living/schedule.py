@@ -12,6 +12,7 @@ from .citizens import Intent, NpcArchetype, seat_point
 from .kinematics import rotate_xy
 from .reaction import face
 from .reunion import CompanionMemory
+from .seating import SEAT_SLIDE_S
 from .signal import phase
 from .steering import SLOT_SPACING_M, bearing, left, near_foot
 
@@ -477,14 +478,14 @@ class Schedule:
         """入座背移或起身前移。局部扫掠被占时同步推迟动作，绝不把人直接挪到落脚点。"""
         elapsed, remaining = now - p.phase_since, p.due - now
         anchor = seat_point(q, side)
-        ratio = max(0., min(1., min(elapsed, remaining) / 1.32))
+        ratio = max(0., min(1., min(elapsed, remaining) / SEAT_SLIDE_S))
         target = p.hold_origin + (anchor - p.hold_origin) * ratio
         # 末段起立开始前先检查整个落脚区。已进入动作则每步复检，不把接触对象传给行为层。
         end = p.hold_origin if remaining <= 1.6 else target
         if math.dist(p.xy, end) > 1.e-8:
             if self._blocked_step(p, end, seen):
                 p.due += self.dt
-                if elapsed < 1.32:
+                if elapsed < SEAT_SLIDE_S:
                     p.phase_since += self.dt
                     p.label_since += self.dt
             else:

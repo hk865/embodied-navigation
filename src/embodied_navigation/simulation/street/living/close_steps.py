@@ -87,8 +87,8 @@ def _relax(drives, world, feet, soles, state, desired, urgent, step):
     state[np.linalg.norm(state, axis=2) < .0001] = 0.
 
 
-def _bend(rig, world, q, index, chains, offset, forward):
-    """缩短动作投影，保持手脚高度、末端世界朝向和骨长。膝关节始终向原来一侧弯曲。"""
+def fit_chains(rig, world, q, index, chains, offset, forward):
+    """按平面或三维偏移求解四肢，保留末端世界朝向、骨长和膝部弯曲侧。"""
     upper, lower, end = chains.T
     p, k, f = (world[index, j, :3, 3] for j in (upper, lower, end))
     # 近乎伸直的腿如果一律收掉两毫米，会在起步第一帧突然屈膝。
@@ -99,9 +99,9 @@ def _bend(rig, world, q, index, chains, offset, forward):
     arm = ~forward.any(axis=1)
     offset[arm] *= np.minimum(1., slack[arm, None] / .0003)
     target = f.copy()
-    target[:, :2] += offset
+    target[:, :offset.shape[1]] += offset
     reach = target[:, :2] - p[:, :2]
-    limit = np.sqrt(np.maximum(0., (span - slack)**2 - (f[:, 2] - p[:, 2])**2))
+    limit = np.sqrt(np.maximum(0., (span - slack)**2 - (target[:, 2] - p[:, 2])**2))
     ratio = np.minimum(1., limit / np.maximum(1.e-7, np.linalg.norm(reach, axis=1)))
     target[:, :2] = p[:, :2] + reach * ratio[:, None]
     # 直肢没有可靠的屈伸平面。保留源姿态，避免把数值噪声当作膝肘弯曲方向。
@@ -144,6 +144,6 @@ def contract(rig, t, q, world, drives, snapshot, age, state, step, soles):
         angles = np.array([drives[i].yaw for i in rows])
         forward = np.column_stack([np.cos(angles), np.sin(angles), np.zeros(len(rows))])
         forward[columns % 2 == 0] = 0.
-        _bend(rig, world, q, rows, links[columns], state[rows, columns], forward)
+        fit_chains(rig, world, q, rows, links[columns], state[rows, columns], forward)
         changed = np.unique(rows)
         world[changed] = rig.world(t[changed], q[changed])

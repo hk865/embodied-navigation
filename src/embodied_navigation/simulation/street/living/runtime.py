@@ -36,9 +36,16 @@ def _drive(a, b, fraction, remaining):
     x, y, z = a.position
     u, v, w = b.position
     xyz = x + (u - x) * fraction, y + (v - y) * fraction, z + (w - z) * fraction
+    elapsed = max(0., b.elapsed - remaining)
+    duration = b.duration
+    if a.action == b.action == "chair":
+        # 受阻时入座相位可冻结，起身期限也会顺延。按实际经过的动作时间推进，避免子步回跳。
+        elapsed = a.elapsed + (b.elapsed - a.elapsed) * fraction
+        if b.duration > a.duration:
+            duration = a.duration + (b.duration - a.duration) * fraction
     return Drive(xyz, a.yaw + wrap_angle(b.yaw - a.yaw) * fraction, b.speed,
                  a.distance + (b.distance - a.distance) * fraction,
-                 b.action, max(0., b.elapsed - remaining), b.duration,
+                 b.action, elapsed, duration,
                  a.look + (b.look - a.look) * fraction, a.pitch + (b.pitch - a.pitch) * fraction,
                  b.overlay, b.turn_rate, b.device)
 
