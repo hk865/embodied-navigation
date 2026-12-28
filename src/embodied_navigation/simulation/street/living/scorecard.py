@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 
@@ -413,7 +414,20 @@ def _export(out, rows, checks, questions, sight, schema):
     np.savez_compressed(out / "sightings.npz", **sight)
     atomic_write_json(out / "scorecard.json", checks, ensure_ascii=False, indent=2, allow_nan=False)
     atomic_write_json(out / "qa.json", questions, ensure_ascii=False, indent=2, allow_nan=False)
-    atomic_write_json(out / "questions.json", prompts(questions), ensure_ascii=False, indent=2)
+    atomic_write_json(out / "questions.json", prompts(), ensure_ascii=False, indent=2)
+
+
+def read_submission(runs, path, expected):
+    """判分和收据使用同一份提交字节。禁止将已有私卷或指向私卷的链接当成智能体作答。"""
+    resolved = path.resolve(strict=True)
+    for candidate in (path.absolute(), resolved):
+        if candidate.is_relative_to(runs) and "private" in candidate.relative_to(runs).parts:
+            raise ValueError("报警与终局作答必须来自评分私卷以外")
+    data = resolved.read_bytes()
+    payload = json.loads(data)
+    if not isinstance(payload, expected):
+        raise ValueError("报警须为数组，问答须为题号到答案的对象")
+    return payload, str(resolved), hashlib.sha256(data).hexdigest()
 
 
 def review(run: Path, reports: Path | None = None, answers: Path | None = None):
@@ -426,6 +440,10 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
     p = run / "private"
     if p.resolve() != p:
         raise ValueError("评分根目录不能重定向到外部目录")
+    submitted = {}
+    for key, path, expected in (("reports", reports, list), ("answers", answers, dict)):
+        if path is not None:
+            submitted[key] = read_submission(runs, path, expected)
     meta, plan, director, audit, frames, motion, idx = _inputs(run)
     bank = (root / plan["bank"]).resolve()
     bank.relative_to(runs)
@@ -445,12 +463,9 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
                    ground_truth=run.name+"/private/", frames="舞台世界右手米制，竖直轴向上",
                    clock="仿真秒，事件按二百赫兹物理步切窗，保留原始曝光头时戳。动作切换帧归下一动作，采集截止帧保留。",
                    reproduce=["python3", "-B", "scripts/score_living_crowd.py", str(run)])
-    if reports is not None:
-        receipt["reproduce"].extend(["--reports", str(reports.resolve())])
-        receipt["reports_sha256"] = sha256_file(reports)
-    if answers is not None:
-        receipt["reproduce"].extend(["--answers", str(answers.resolve())])
-        receipt["answers_sha256"] = sha256_file(answers)
+    for key, (_, path, digest) in submitted.items():
+        receipt["reproduce"].extend(["--"+key, path])
+        receipt[key+"_sha256"] = digest
     atomic_write_json(out / "manifest.json", receipt, ensure_ascii=False)
     layout = load_json(run / "config" / plan["layout"])
     geometry, surfaces = read_geometry(bank, director)
@@ -463,13 +478,13 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
     commands = list(source_rows(p / "events.jsonl"))
     rows = ledger.events(commands)
     checks = _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows, commands, phase,
-                        load_json(reports) if reports is not None else None)
+                        submitted["reports"][0] if reports is not None else None)
     checks.update(episode=plan["episode"], unconfirmed=ledger.unconfirmed, interruptions=ledger.interruptions,
                   interrupted_segments=len(ledger.interruptions),
                   interrupted_commands=len({(r["index"], r["command_s"]) for r in ledger.interruptions}))
     questions = sheet(rows, director["signs"], sight, checks["revisit"], motion, director)
     if answers is not None:
-        checks["qa_scoring"] = grade(questions, load_json(answers))
+        checks["qa_scoring"] = grade(questions, submitted["answers"][0])
     _export(out, rows, checks, questions, sight, schema)
     receipt.update(status="reviewed" if checks["freeze_probe"]["evidence"] != "frozen" else "invalid_frozen",
                    physical_steps=len(motion["times"]), depth_frames=checks["observations"], rows=len(rows),

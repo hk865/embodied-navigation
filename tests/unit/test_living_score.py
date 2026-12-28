@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -16,7 +17,7 @@ from embodied_navigation.simulation.street.living.metrics import (
     contact_motion, contacts, proximity, reconcile_contacts, route_coverage, startle_attribution,
 )
 from embodied_navigation.simulation.street.living.qa import alarms, grade, prompts, revisit, sheet
-from embodied_navigation.simulation.street.living.scorecard import Ledger, validate_visibility
+from embodied_navigation.simulation.street.living.scorecard import Ledger, read_submission, validate_visibility
 from embodied_navigation.simulation.street.living.visibility import cleared_pixels, freeze_probe, ray_positions, render_candidates
 from embodied_navigation.simulation.street.native_review import SUPPORT
 
@@ -571,3 +572,210 @@ class TargetAndDiagnosticEvidence(unittest.TestCase):
                             for name in ("curation.schema.json", "living_event.schema.json")]
         for key in ("movability", "optical_trust", "ghost_kind", "severity"):
             self.assertEqual(living[key]["enum"], original[key]["enum"])
+
+
+class ObjectPermanence(unittest.TestCase):
+    def patrol(self, pick="third_party_pickup", prior=True):
+        m = samples()
+        m["robot"][175:500, 0] = 9.
+        review = ledger(m)
+        rows = [command("bench_bag")]
+        if pick:
+            m["props"][199:, 0, 2] += .12
+            m["props"][399:, 0, 0] += .9
+            rows.append(command(pick, 1 if pick == "third_party_pickup" else 0, 0))
+        sight = review.sight
+        sight["prop_pixels"][6, 0] = 25
+        if prior:
+            sight["actor_pixels"][6, 0] = 25
+        sight["clear_pixels"][26, 0] = 25
+        sight["stamp_ns"][26] -= 1
+        return review, rows
+
+    @staticmethod
+    def assess(review, rows):
+        events = review.events(rows)
+        checks = revisit(events, review.motion, review.sight)
+        qa = sheet(events, [], review.sight, checks, review.motion, review.director)
+        return events, checks[0], qa
+
+    def test_unseen_take_still_allows_change_but_never_identity(self):
+        review, rows = self.patrol(prior=False)
+        events, check, qa = self.assess(review, rows)
+        self.assertTrue(all(e["first_visible_s"] is None for e in events))
+        self.assertEqual(alarms(events, [], 4.)["false_negative"], 0)
+        self.assertEqual(check["comparison"], "cleared")
+        self.assertEqual(check["returned_s"], 2.505)
+        self.assertEqual(check["first_evidence"]["pixels"], 25)
+        self.assertEqual(check["return_evidence"]["basis"], "clear_pixels")
+        self.assertEqual(check["return_evidence"]["source_stamp_ns"], 2699999999)
+        self.assertEqual(check["return_evidence"]["sim_time_s"], 2.7)
+        change, owner = qa["questions"][8:10]
+        self.assertIs(change["answer"], True)
+        self.assertEqual(change["evidence_refs"], ["sensors#/dynanav/depth@700000000",
+                                                    "sensors#/dynanav/depth@2699999999"])
+        self.assertFalse(owner["scorable"])
+        self.assertIsNone(owner["answer"])
+        self.assertEqual(qa["questions"][1]["answer"], 0)
+        self.assertIn("q009", grade(qa, {"q009": False})["incorrect"])
+        scored = grade(qa, {"q009": True, "q010": 42})
+        self.assertEqual(scored["correct"], ["q009"])
+        self.assertIn("q010", scored["excluded"])
+        self.assertNotIn("q010", scored["incorrect"])
+
+    def test_before_departure_then_staying_near_is_not_revisit(self):
+        review, rows = self.patrol()
+        review.motion["robot"][300:500, 0] = 0.
+        _, check, qa = self.assess(review, rows)
+        self.assertFalse(check["returned"])
+        self.assertFalse(check["presence_comparable"])
+        self.assertIsNone(qa["questions"][8]["answer"])
+        self.assertIn("q009", grade(qa, {})["excluded"])
+        self.assertNotIn("q009", grade(qa, {})["missing"])
+
+    def test_first_visit_after_lift_is_not_revisit(self):
+        review, rows = self.patrol()
+        review.motion["robot"][:220, 0] = 9.
+        review.motion["robot"][220:260, 0] = 0.
+        _, check, _ = self.assess(review, rows)
+        self.assertFalse(check["returned"])
+        self.assertIsNone(check["first_near_s"])
+        self.assertIsNone(check["first_evidence"])
+
+    def test_return_without_clear_view_or_with_far_rays_is_inconclusive(self):
+        for distance, stamp, pixels in ((9., 2700000000, 25), (0., -1, 25), (0., 2700000000, 24)):
+            with self.subTest(distance=distance, stamp=stamp, pixels=pixels):
+                review, rows = self.patrol()
+                review.motion["robot"][525:, 0] = distance
+                review.sight["stamp_ns"][26] = stamp
+                review.sight["clear_pixels"][26, 0] = pixels
+                _, check, qa = self.assess(review, rows)
+                self.assertTrue(check["returned"])
+                self.assertEqual(check["comparison"], "unknown")
+                self.assertFalse(qa["questions"][8]["scorable"])
+
+    def test_static_bag_verified_twice_is_negative_even_with_stray_clear_pixels(self):
+        review, rows = self.patrol(pick=None)
+        review.sight["prop_pixels"][26, 0] = 25
+        _, check, qa = self.assess(review, rows)
+        self.assertEqual(check["comparison"], "still_present")
+        self.assertEqual(check["first_verified_occupied_s"], 2.7)
+        self.assertFalse(check["change_observable"])
+        self.assertIs(qa["questions"][8]["answer"], False)
+        self.assertEqual(grade(qa, {"q009": False})["correct"], ["q009"])
+
+    def test_identity_needs_prior_pair_and_pre_departure_take(self):
+        for pick, actor in (("own_pickup", 0), ("third_party_pickup", 1)):
+            with self.subTest(kind=pick):
+                review, rows = self.patrol(pick=pick, prior=False)
+                review.sight["actor_pixels"][12, actor] = 25
+                review.sight["prop_pixels"][12, 0] = 100
+                events, _, qa = self.assess(review, rows)
+                self.assertFalse(qa["questions"][9]["scorable"])
+                self.assertEqual(qa["observed_routine_counts"]["取包（归属未确认）"], 1)
+                self.assertEqual(qa["questions"][1]["answer"], 0)
+                self.assertEqual(alarms(events, [], 4.)["false_negative"], actor)
+                review.sight["actor_pixels"][6, 0] = 25
+                events, _, supported = self.assess(review, rows)
+                self.assertEqual(supported["questions"][9]["answer"], 1-actor)
+                self.assertEqual(supported["questions"][1]["answer"], actor)
+                self.assertEqual(supported["pickup_associations"], {events[1]["event_id"]: events[0]["event_id"]})
+                review.sight["prop_pixels"][12, 0] = 0
+                review.sight["actor_pixels"][19, actor] = 25
+                review.sight["prop_pixels"][19, 0] = 100
+                _, _, carrying = self.assess(review, rows)
+                self.assertFalse(carrying["questions"][9]["scorable"])
+                self.assertEqual(list(carrying["unresolved_pickups"].values()), ["carry_only"])
+                self.assertEqual(carrying["questions"][1]["answer"], 0)
+
+
+class ScoringIsolation(unittest.TestCase):
+    def test_fixed_prompts_have_no_dependency_on_private_fields(self):
+        corrupted = {"questions": [dict(id="secret", question="查看私卷", answer="泄漏", evidence_refs=["secret"])]}
+        self.assertEqual(prompts(corrupted), prompts())
+        self.assertEqual(len(prompts()), 12)
+        self.assertNotIn("secret", json.dumps(prompts(corrupted)))
+        self.assertTrue(all(set(q) == {"id", "question"} for q in prompts()))
+        result = grade({"questions": [dict(id="a", answer=None, scorable=False)]}, {})
+        self.assertIsNone(result["accuracy"])
+        self.assertEqual(result["graded_questions"], 0)
+
+    def test_private_file_and_link_rejected_submission_snapshot_hashes_original_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            hidden = root / "run" / "private" / "score"
+            hidden.mkdir(parents=True)
+            source = hidden / "qa.json"
+            source.write_text("{}", encoding="utf-8")
+            submission = root / "run" / "answers.json"
+            submission.symlink_to(source)
+            for path in (source, submission):
+                with self.assertRaises(ValueError):
+                    read_submission(root, path, dict)
+            reports = root / "reports.json"
+            data = b'[{"category":"critical_medical","sim_time_s":1.2}]\n'
+            reports.write_bytes(data)
+            payload, path, digest = read_submission(root, reports, list)
+            reports.write_bytes(b"null")
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(path, str(reports))
+            self.assertEqual(payload[0]["sim_time_s"], 1.2)
+            with self.assertRaises(ValueError):
+                read_submission(root, reports, list)
+
+    def test_same_timestamp_repeat_cannot_consume_another_concurrent_event(self):
+        event = dict(event_id="a", ground_truth_category="critical_medical", first_unoccluded_visible_s=1.,
+                     physical_onset_s=.8, first_target_visible_s=.9, end_s=2., end_exclusive=True)
+        events = [event, dict(event, event_id="b")]
+        reports = [dict(category="critical_medical", sim_time_s=t) for t in (7.01, 1.5, .9, 1.5, .82)]
+        checks = alarms(events, reports, 8.)
+        self.assertEqual((checks["true_positive"], checks["false_positive"], checks["missed_ids"]), (1, 4, ["b"]))
+        self.assertEqual(checks["false_alarm_reasons"], {"duplicate": 1, "target_only": 1, "not_yet_visible": 1,
+                                                          "late": 1})
+        self.assertEqual(event["first_reported_s"], 1.5)
+        cutoff = [dict(category="critical_medical", sim_time_s=2.)]
+        self.assertEqual(alarms(events, cutoff, 8., grace_s=0.)["true_positive"], 0)
+        self.assertIsNone(event["first_reported_s"])
+
+    def test_helper_must_share_a_frame_with_patient(self):
+        review, patient = TargetAndDiagnosticEvidence().fall()
+        review.motion["bodies"][159:499, 1, 1, 2] = .96
+        review.sight["actor_pixels"][12, 1] = 64
+        helper, = review.events([command("assistance", 1, 0)])
+
+        def scored():
+            return sheet([patient, helper], [], review.sight, [], review.motion, review.director)["questions"][7]
+
+        self.assertFalse(scored()["scorable"])
+        review.sight["actor_pixels"][14, 1] = 64
+        self.assertEqual(scored()["answer"], ["蓝色外套"])
+        self.assertIn("sensors#/dynanav/depth@1500000000", scored()["evidence_refs"])
+
+    def test_head_without_clothing_or_recovery_does_not_force_an_answer(self):
+        m = samples()
+        m["bodies"][159:499, 0, :, 2] = [.2, .5]
+        review = ledger(m)
+        review.sight["head_pixels"][15, 0] = 25
+        review.sight["actor_pixels"][15, 0] = 48
+        events = review.events([command("person_fall")])
+        qa = sheet(events, [], review.sight, [], m, review.director)
+        self.assertEqual(qa["questions"][1]["answer"], 1)
+        self.assertEqual(qa["questions"][5]["answer"], [None])
+        self.assertEqual(qa["questions"][6]["answer"], [None])
+        self.assertTrue({"q006", "q007", "q008"} <= set(grade(qa, {})["excluded"]))
+        review.sight["head_pixels"][24, 0] = 25
+        events = review.events([command("person_fall")])
+        recovered = sheet(events, [], review.sight, [], m, review.director)
+        self.assertTrue(recovered["questions"][6]["scorable"])
+        self.assertIn("sensors#/dynanav/depth@2500000000", recovered["questions"][6]["evidence_refs"])
+
+    def test_no_exposure_excludes_sign_and_its_peak(self):
+        review = ledger(samples())
+        review.sight["sign_pixels"] = np.zeros((40, 2), int)
+        review.sight["sign_pixels"][0, :] = 500
+        review.sight["sign_pixels"][1, 0] = 26
+        review.sight["stamp_ns"][0] = -1
+        signs = [dict(text="门诊", number="12"), dict(text="药房", number="15")]
+        qa = sheet([], signs, review.sight, [], review.motion, review.director)
+        self.assertEqual(qa["questions"][0]["answer"], [["门诊", "12"]])
+        self.assertEqual(qa["signs"][0]["peak_pixels"], 26)
