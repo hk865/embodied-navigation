@@ -1,6 +1,8 @@
 # scripts（DynaNav 入口脚本与离线工具）
 
-盘点日期 2026-11-27。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
+盘点日期 2026-11-27。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，共享的传输选择器由观察脚本导入。脚本不是 Python 包或 `pyproject.toml` 的 console script。
+
+2026-12-28 独立实验版保持原命令。前端在[参数解析](dynanav_lio_options.bash)后由[检查入口](dynanav_lio_checks.py)调用[启动核验](../src/embodied_navigation/localization_mapping/livo_launch.py)。原生启动器在本进程装入[准备](../src/embodied_navigation/simulation/dynanav/launch/prepare.bash)、[冻结](../src/embodied_navigation/simulation/dynanav/launch/freeze.bash)和[进程编排](../src/embodied_navigation/simulation/dynanav/launch/wiring.bash)。这些文件不单独运行。锁、进程组与收尾仍由启动器持有。可选参数 `--lio-threads` 限制前端并行库，`--lio-cpu` 只固定定位进程，`--operator-resolution-m` 只改变人审地图分辨率。见[原生人群实验](../experiments/street-game-simulation/LIVING.md)。
 
 ## 模块定位与架构层级
 
@@ -33,8 +35,8 @@ scripts/
 ├── record_dynanav_rviz.py                    # 142 行，RViz2 防穿墙 Spring-Arm 多机位录制 CLI
 ├── render_dynanav_operator_grid.py           # 145 行，把导出的 operator grid NPZ 渲染成 PNG
 ├── run_dynanav_experiment.py                 # 7 行，experiment.main 的薄入口
-├── run_dynanav_lio.sh                        # 684 行，隔离的 LIO/LIVO observer 启动器
-├── run_dynanav_native_exploration.sh         # 396 行，D 路径唯一主入口（PCT+SCAN 探索）
+├── run_dynanav_lio.sh                        # 隔离的 LIO/LIVO observer 启动器
+├── run_dynanav_native_exploration.sh         # D 路径唯一主入口（PCT+SCAN 探索）
 ├── run_dynanav_pct_scan.py                   # 10 行，pct_scan_worker.main 的薄入口（ROS system python）
 ├── run_habitat_agent_eval.py                 # 241 行，顶层 agent/ 多轮 Habitat HM3D 评测 CLI（默认 500 原子步预算可改写、主备降级链与 concurrent_independent 共享场景并发）
 ├── run_static_streaming_task.py              # 184 行，流式静态探索任务 CLI
@@ -67,7 +69,7 @@ scripts/
 | `summarize_dynanav_experiment.py` | 汇总 run 目录的 `result.json` 与 journal（速度、位移、建图、导航、执行器指标）；缺证据写 `null`，不把「进程完成」当「导航成功」，不覆盖已存在的输出文件。 | `RUN_DIRECTORY [--output FILE] [--low-count-threshold N]`；schema `dynanav-experiment-summary/v1` |
 | `configure_data.py` | 检查或创建 `assets`、`models`、`runs` 三个数据卷软链；已存在真实内容或指向别处时报错不改。 | `--data-root DIR`（或 `PROJECT_DATA_ROOT`）、`--link`；输出 JSON，缺数据退出 2 |
 | `build_dynanav_fast_livo2.py` | 调用 `localization_mapping.fast_livo2_source.stage_fast_livo2_source` 在外部目录暂存并编译带 `0011` 等构建期补丁的 `dynanav_sensor_msgs` / `fast_livo2_core` / `fast_livo2_ros`，生成 `capture_message_env.sh` 并支持 `--with-tests` 跑核心 CTest。 | `--build-root DIR --dependency-prefix DIR [--jobs N] [--with-tests]` |
-| `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `run_dynanav_lio.sh` 的 preflight 内联导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
+| `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `dynanav_lio_checks.py` 导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
@@ -113,12 +115,12 @@ scripts/run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] 
 
 ## 配置读取点
 
-Python 脚本自身没有「启动时扫 configs 目录」的逻辑；真实读取点只有下面三处（其中 `dynanav_observer_transport.py` 由 `run_dynanav_lio.sh` 内联导入调用）：
+Python 脚本自身没有「启动时扫 configs 目录」的逻辑；真实读取点只有下面三处（其中 `dynanav_observer_transport.py` 由启动检查导入调用）：
 
 | 读取方 | 读取什么 | 时机 |
 | --- | --- | --- |
 | [`run_dynanav_lio.sh`](run_dynanav_lio.sh) | `configs/simulation/dynanav/fastlivo_lio.yaml` 或 `fastlivo_livo.yaml`、`camera_rgbd.yaml`；`--lidar-topic /dynanav/lidar_rtx` 时再追加 `fastlivo_rtx_os1_32.yaml` | 拼 `--params-file` 并做模式/post-VIO 一致性 preflight；`--config-dir` 可指向 run 内冻结副本 |
-| [`dynanav_observer_transport.py`](dynanav_observer_transport.py) | `configs/simulation/dynanav/observer_udp_rx4m.xml` | `run_dynanav_lio.sh` preflight 内联导入 `select_transport`，仅在 auto 且满足 FastRTPS/UDPv4/无既有 DDS 配置时选中 |
+| [`dynanav_observer_transport.py`](dynanav_observer_transport.py) | `configs/simulation/dynanav/observer_udp_rx4m.xml` | `dynanav_lio_checks.py` 导入 `select_transport`，仅在 auto 且满足 FastRTPS/UDPv4/无既有 DDS 配置时选中 |
 | `run_dynanav_experiment.py` 委托的 `simulation/dynanav/experiment.py` | `configs/simulation/dynanav_basement_collision.json`（运行期经 `session_collision.load_config` 读，取 `provenance` 并修复会话碰撞）、`configs/simulation/dynanav_basement_to_ground_collision.json`（只进 source snapshot） | 启动时 |
 
 目录与配置语义见 [configs README](../configs/README.md)。
