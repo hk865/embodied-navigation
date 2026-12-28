@@ -65,20 +65,27 @@ def exposure_step(completed, physics_s, native_clock):
     return round(physics_s * 200) if native_clock else completed
 
 
-class SensorProducts:
-    """相机取整拍，OS1 仍在既有坐标帧相位渲染。两种输出均用原生时戳。"""
+class MountedShutter:
+    """锁存曝光整拍上的安装基座，供同一台原生彩深相机在 OS1 坐标帧时刻绘制。"""
 
-    def __init__(self, rgb, overview, lidar):
+    def __init__(self, camera, receipt):
+        from pxr import UsdGeom
         from .lidar import COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS
 
         self.offset = COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS // 5_000_000
-        self.cameras = (rgb.hydra_texture, overview.hydra_texture)
-        self.lidar = lidar.hydra_texture
+        # 镜头的原始局部安装矩阵始终不变。避免把锁存的父矩阵再乘一次实时基座。
+        self.base = UsdGeom.Xformable(camera.GetPrim().GetParent())
+        mount = camera.GetOrderedXformOps()
+        self.latch = camera.AddTransformOp(opSuffix="exposureBase")
+        camera.SetXformOpOrder([self.latch, *mount], resetXformStack=True)
+        self.receipt = receipt["camera_exposure"] = dict(
+            samples=0, period_steps=20, render_delay_steps=self.offset, source="mounted_base_at_exposure")
+        self.latch.Set(self.base.ComputeLocalToWorldTransform(0.))
 
-    def select(self, camera, lidar):
-        for texture in self.cameras:
-            texture.set_updates_enabled(camera)
-        self.lidar.set_updates_enabled(lidar)
+    def sample(self, tick):
+        self.latch.Set(self.base.ComputeLocalToWorldTransform(0.))
+        self.receipt["samples"] += 1
+        self.receipt["last_sample_tick"] = tick
 
 
 class PhysicsStepper:
@@ -105,10 +112,10 @@ class PhysicsStepper:
         sync_usd_for_camera=False,
         capture_render_outputs=None,
         mirror_at_exposure=False,
-        products=None,
+        shutter=None,
     ):
         self.capture_render_outputs = capture_render_outputs
-        self.products = products
+        self.shutter = shutter
         self.auto_write = True
         self.sync_usd_for_camera = sync_usd_for_camera
         self.mirror_at_exposure = mirror_at_exposure and use_fabric and sync_usd_for_camera
@@ -202,11 +209,10 @@ class PhysicsStepper:
         render_stride = 20 if self.sync_usd_for_camera else 10
         tick = exposure_step(i + 1, time_before + .005, self.mirror_at_exposure)
         render_tick = tick % render_stride == 0
-        if self.products:
-            scan = tick % render_stride == self.products.offset
-            if render_tick or scan:
-                self.products.select(render_tick, scan)
-            render_tick = render_tick or scan
+        latch_tick = self.shutter is not None and render_tick
+        if self.shutter is not None:
+            render_tick = tick % render_stride == self.shutter.offset
+        write_tick = render_tick or latch_tick
         if render_tick and not self.sync_usd_for_camera:
             rep.orchestrator.step(
                 rt_subframes=1, delta_time=0.005, pause_timeline=False,
@@ -219,11 +225,13 @@ class PhysicsStepper:
                 import omni.physxfabric
 
                 self._advance_crowd(SimulationManager, omni.physxfabric.get_physx_fabric_interface(),
-                                    carb.settings.get_settings(), tick, render_stride, render_tick, time_before)
+                                    carb.settings.get_settings(), tick, render_stride, write_tick, time_before)
             else:
                 SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
-                self._sync_results(omni.physx, render_tick, results_ready=self.mirror_at_exposure)
+                self._sync_results(omni.physx, write_tick, results_ready=self.mirror_at_exposure)
+        if latch_tick:
+            self.shutter.sample(tick)
         if render_tick and self.sync_usd_for_camera:
             start = perf_counter()
             from isaacsim.core.rendering_manager import RenderingManager

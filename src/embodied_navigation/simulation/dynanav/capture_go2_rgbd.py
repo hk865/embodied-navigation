@@ -44,7 +44,7 @@ from embodied_navigation.simulation.dynanav.capture.imu_noise import (
     ImuNoiseConfig,
     ImuNoiseInjector,
 )
-from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper, SensorProducts, exposure_step
+from embodied_navigation.simulation.dynanav.capture.physics import MountedShutter, PhysicsStepper
 from embodied_navigation.simulation.dynanav.capture.policy import (
     compute_torque,
     load_policy,
@@ -291,6 +291,7 @@ def run_capture(config):
 
         cancellation.check()
         camera_rig = create_camera_rig(stage, config.experiment)
+        shutter = MountedShutter(camera_rig.camera, receipts.result) if crowd is not None else None
         imu_sensor = create_imu_sensor(camera_rig)
         if rtx_lidar_enabled:
             from embodied_navigation.simulation.dynanav.capture.lidar import RtxLidar
@@ -470,9 +471,6 @@ def run_capture(config):
             rtx_lidar.capture()
             rgbd_annotators.capture_rtx_frame(rgb_minimum_stamp_ns[0])
 
-        products = None
-        if crowd is not None:
-            products = SensorProducts(rgbd_annotators.product, overview.product, rtx_lidar.sensor._hydra_texture)
         stepper = PhysicsStepper(
             art=art,
             experiment=config.experiment,
@@ -487,7 +485,7 @@ def run_capture(config):
             sync_usd_for_camera=rtx_lidar is not None,
             capture_render_outputs=capture_render_outputs if rtx_lidar is not None else None,
             mirror_at_exposure=crowd is not None,
-            products=products,
+            shutter=shutter,
         )
         truth_pose_buffer = None
         if config.experiment.get("slam_pose_source") == "simulation_truth":
@@ -614,8 +612,7 @@ def run_capture(config):
                     actual_ns, measurement.pos, measurement.quat
                 )
             cancellation.check()
-            exposure_index = exposure_step(i + 1, measurement.actual_time, crowd is not None)
-            if rtx_lidar is not None and exposure_index % 10 == 0:
+            if rtx_lidar is not None and (i + 1) % 10 == 0:
                 rtx_lidar.capture()
             if update_stage_animation is not None:
                 update_stage_animation(measurement.actual_time)
@@ -690,7 +687,7 @@ def run_capture(config):
                         last_truth_vio_stamp_ns = vio_stamp_ns
             if rtx_lidar is not None and slam_sensors_enabled:
                 stream.publish_rtx_pending(measurement.actual_time)
-            if exposure_index % 20 == 0:
+            if (i + 1) % 20 == 0:
                 while rtx_lidar is None or rgbd_annotators.has_rtx_frame():
                     if slam_sensors_enabled:
                         stream.process(
@@ -778,8 +775,6 @@ def run_capture(config):
             # Rendering does not advance physics, clock, IMU or truth timestamps.
             from isaacsim.core.rendering_manager import RenderingManager
             before_flush = dict(ros.published)
-            if products:
-                products.select(True, True)
             for _ in range(3):
                 RenderingManager.render()
                 capture_render_outputs()
