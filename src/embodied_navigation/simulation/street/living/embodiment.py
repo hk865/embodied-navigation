@@ -23,25 +23,29 @@ def author_skins(stage, assets, bank, models):
     attributes = []
     for i, name in enumerate(models):
         path = f"/Residents/A{i:03d}"
-        UsdGeom.Xform.Define(stage, path)
+        base = UsdGeom.Xform.Define(stage, path).AddTranslateOp()
         stage.DefinePrim(path + "/Rig").GetReferences().AddReference(str(root / name / (name + ".usd")))
         skeleton = stage.GetPrimAtPath(path + bank.skeletons[name])
         animation = UsdSkel.Animation.Define(stage, path + "/Motion")
         animation.CreateJointsAttr(bank.rig.joints.tolist())
         animation.CreateScalesAttr(scales)
-        attributes.append((animation.CreateTranslationsAttr(), animation.CreateRotationsAttr()))
+        attributes.append((animation.CreateTranslationsAttr(), animation.CreateRotationsAttr(), base))
         bind(skeleton, animation)
     return attributes
 
 
 def commit_skins(attrs, frame, time_code=None):
-    from pxr import Sdf, Usd, Vt
+    from pxr import Gf, Sdf, Usd, Vt
 
-    positions = np.ascontiguousarray(frame.t, np.float32)
+    # 将整个人的平移放在父变换，使渲染器的运动包围层次可以单独采样。
+    # 骨架保留原始局部姿态。物理、私有存档和独立复播仍共用世界关节序列。
+    positions = np.array(frame.t, dtype=np.float32, order="C", copy=True)
+    positions[:, 0] = 0.
     rotations = np.ascontiguousarray(frame.q, np.float32)
     sample = Usd.TimeCode.Default() if time_code is None else Usd.TimeCode(time_code)
     with Sdf.ChangeBlock():
-        for i, (pos, rot) in enumerate(attrs):
+        for i, (pos, rot, base) in enumerate(attrs):
+            base.Set(Gf.Vec3d(*map(float, frame.t[i, 0])), sample)
             pos.Set(Vt.Vec3fArray.FromNumpy(positions[i]), sample)
             rot.Set(Vt.QuatfArray.FromNumpy(rotations[i]), sample)
 

@@ -185,8 +185,10 @@ class Crowd:
         # 出生姿态位于匿名会话层。写回较弱的根层会被出生姿态完全盖住。
         with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
             commit_skins(self.cast.skins, self.frame, time_code=sample)
-        resolved = self.cast.skins[0][0].Get(sample)
-        if not np.allclose(np.asarray(resolved), self.frame.t[0], rtol=0., atol=1e-5):
+        pos, _, base = self.cast.skins[0]
+        resolved = np.array(pos.Get(sample), copy=True)
+        resolved[0] += np.asarray(base.Get(sample))
+        if not np.allclose(resolved, self.frame.t[0], rtol=0., atol=1e-5):
             raise RuntimeError("合成舞台上的关节属性与决策帧不符")
         self.loop_cost.append(time.perf_counter() - start)
 
