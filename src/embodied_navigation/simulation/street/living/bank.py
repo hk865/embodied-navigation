@@ -40,7 +40,8 @@ def _model(kit, cfg, model, folder):
         times = range(int(source[-1]) + 1)
         info = receipt["Actor"]["clips"][name]
         info["output_frames"] = len(times)
-        info["ground"] = ground_contact(sk, anim, len(times) + 1, airborne=name in ("fall", "left", "right", "back"))
+        info["ground"] = ground_contact(sk, anim, len(times) + 1, airborne=name in cfg["airborne"])
+        info["ground"]["allow_flight"] = name in cfg["airborne"]
         body = Skin(sk)
         if not table:
             table["joints"] = np.asarray(body.paths)

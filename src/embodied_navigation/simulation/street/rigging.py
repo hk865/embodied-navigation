@@ -165,7 +165,7 @@ class Skin:
 
 
 def ground_contact(skeleton, animation, frames, *, airborne):
-    """走路和驻足至少有一处支撑。摔倒片段允许腾空，只修复穿地。"""
+    """走路和驻足至少有一处支撑。摔倒、闪避和跑步允许腾空，只修复穿地。"""
     from scipy.ndimage import gaussian_filter1d, maximum_filter1d
     from pxr import Gf
 

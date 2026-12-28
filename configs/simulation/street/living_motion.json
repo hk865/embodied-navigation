@@ -11,6 +11,7 @@
     "male_adult_construction_05_new": "黄安全帽、荧光黄背心、紫短袖、浅蓝牛仔裤",
     "female_adult_police_03_new": "淡紫色短袖制服、深蓝长裤、棕鞋"
   },
+  "airborne": ["fall", "left", "right", "back", "run"],
   "motions": {
     "idle": "Animations/stand_idle_loop.skelanim.usd",
     "look": "Animations/LookAround.skelanim.usd",
