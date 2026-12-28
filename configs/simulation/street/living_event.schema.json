@@ -13,7 +13,9 @@
     "physical_effect_s", "physical_onset_s", "command_s", "first_visible_s", "first_unoccluded_visible_s",
     "first_reported_s", "departure_s", "end_s", "outcome", "outcome_observed",
     "evidence_ref", "severity", "source_stamp_ns", "frame_index", "visibility",
-    "visible_evidence_ref", "support_pixels"
+    "visible_evidence_ref", "support_pixels", "target_region", "diagnostic_region",
+    "first_target_visible_s", "target_source_stamp_ns", "target_visible_evidence_ref", "target_support_pixels",
+    "first_diagnostic_visible_s", "visible_source_stamp_ns", "end_exclusive"
   ],
   "properties": {
     "event_id": {"$ref":"#/$defs/word"},
@@ -28,21 +30,28 @@
     "actor_trajectory_ref": {"$ref":"#/$defs/word"},
     "prop_trajectory_ref": {"$ref":"#/$defs/word_nullable"},
     "cause": {"$ref":"#/$defs/word"},
-    "movability": {"enum":["static_structure","movable_furniture","articulated_part","dynamic_agent","unknown"]},
+    "movability": {"description":"人物用动态主体，独立随身物在现有分类中用未知，位置锚点指明实际对象。","enum":["static_structure","movable_furniture","articulated_part","dynamic_agent","unknown"]},
     "optical_trust": {"enum":["solid","transmissive_glass","specular_mirror","unknown"]},
-    "ghost_kind": {"enum":[null,"sky_nan","disputed","dynamic_residue","mirror_virtual","other"]},
+    "ghost_kind": {"description":"仅记录已证实的地图残影。物理事件本身不构成残影，填空值。","enum":[null,"sky_nan","disputed","dynamic_residue","mirror_virtual","other"]},
     "ground_truth_category": {"enum":["critical_medical","actionable_removal","actionable_hazard","hard_negative_benign","social_interaction"]},
     "xyz_m": {"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
     "anchor": {"enum":["hip_joint","parcel_center"]},
     "nearest_point": {"$ref":"#/$defs/word"},
     "floor_id": {"$ref":"#/$defs/integer"},
     "room_id": {"$ref":"#/$defs/word"},
-    "sim_time_s": {"$ref":"#/$defs/time"},
+    "sim_time_s": {"$ref":"#/$defs/time","description":"物理生效仿真秒，等于 physical_effect_s 和 physical_onset_s。"},
     "physical_effect_s": {"$ref":"#/$defs/time"},
     "physical_onset_s": {"$ref":"#/$defs/time"},
     "command_s": {"$ref":"#/$defs/time"},
-    "first_visible_s": {"$ref":"#/$defs/time_nullable"},
-    "first_unoccluded_visible_s": {"$ref":"#/$defs/time_nullable"},
+    "target_region": {"enum":["actor","prop","actor_and_prop"]},
+    "diagnostic_region": {"enum":["actor","prop","actor_and_prop","head","head_and_prop"]},
+    "first_target_visible_s": {"$ref":"#/$defs/time_nullable","description":"事件窗口内，整个人体或所需道具表面首次达到二十五个独立深度像素的物理秒。人和物联合时各自达标。"},
+    "target_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
+    "target_visible_evidence_ref": {"$ref":"#/$defs/word_nullable"},
+    "target_support_pixels": {"$ref":"#/$defs/integer","description":"目标首见像素数。多目标取各自去重像素数的最小值。"},
+    "first_diagnostic_visible_s": {"$ref":"#/$defs/time_nullable","description":"达到严格部位证据的物理秒，跌倒、系鞋带和捡拾要求头部，不保证语义已被识别。"},
+    "first_visible_s": {"$ref":"#/$defs/time_nullable","description":"兼容字段，保留严格首见。"},
+    "first_unoccluded_visible_s": {"$ref":"#/$defs/time_nullable","description":"四维兼容字段，严格首见，等于 first_diagnostic_visible_s。"},
     "first_reported_s": {"$ref":"#/$defs/time_nullable"},
     "departure_s": {"$ref":"#/$defs/time_nullable"},
     "end_s": {"$ref":"#/$defs/time"},
@@ -61,13 +70,26 @@
     "outcome_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
     "support_pixels": {"$ref":"#/$defs/integer"}
   },
+  "allOf": [{
+    "if": {"properties":{"first_target_visible_s":{"type":"number"}}},
+    "then": {"properties":{
+      "target_source_stamp_ns":{"type":"integer"}, "target_visible_evidence_ref":{"type":"string"},
+      "target_support_pixels":{"minimum":25}
+    }},
+    "else": {"properties":{
+      "target_source_stamp_ns":{"type":"null"}, "target_visible_evidence_ref":{"type":"null"},
+      "target_support_pixels":{"const":0}, "visibility":{"const":"no_depth_evidence"}
+    }}
+  }],
   "if": {"properties": {"visibility": {"const": "surface_depth"}}},
   "then": {"properties": {
+    "first_diagnostic_visible_s": {"type":"number"}, "first_target_visible_s":{"type":"number"},
     "first_unoccluded_visible_s": {"type":"number"}, "first_visible_s": {"type":"number"},
     "visible_evidence_ref": {"type":"string"}, "visible_source_stamp_ns":{"type":"integer"},
     "support_pixels":{"minimum":25}
   }},
   "else": {"properties": {
+    "first_diagnostic_visible_s": {"type":"null"},
     "first_unoccluded_visible_s": {"type":"null"}, "first_visible_s": {"type":"null"},
     "visible_evidence_ref": {"type":"null"}, "visible_source_stamp_ns":{"type":"null"},
     "support_pixels":{"const":0}

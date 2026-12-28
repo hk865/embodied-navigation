@@ -26,7 +26,7 @@ def category(kind):
 
 
 def alarms(events, reports, horizon_s, grace_s=5.):
-    """同类按可见先后匹配一次。可见前抢报、重复、错类和日常误报均保留。"""
+    """同类按严格首见顺序匹配一次。只看到肢体时的抢报另标，不能抵消严格误报与漏报。"""
     visible = sorted((e for e in events if e["ground_truth_category"] in INCIDENTS
                       and e["first_unoccluded_visible_s"] is not None), key=lambda e: e["first_unoccluded_visible_s"])
     result = dict(visible_positives=len(visible), submitted=reports is not None)
@@ -47,16 +47,33 @@ def alarms(events, reports, horizon_s, grace_s=5.):
         if event:
             used.add(event["event_id"])
             event["first_reported_s"] = t
+            target = event.get("first_target_visible_s")
+            diagnostic = event["first_unoccluded_visible_s"]
             accepted.append(dict(event_id=event["event_id"], sim_time_s=t,
                                  from_physics_s=t-event["physical_onset_s"],
-                                 from_visibility_s=t-event["first_unoccluded_visible_s"]))
+                                 from_target_visibility_s=t-target if target is not None else None,
+                                 from_diagnostic_visibility_s=t-diagnostic, from_visibility_s=t-diagnostic))
         else:
             overlaps = [e["event_id"] for e in events if e["ground_truth_category"] == "hard_negative_benign"
                         and e["first_unoccluded_visible_s"] is not None and e["first_unoccluded_visible_s"] <= t <= e["end_s"]
                         and not (e.get("end_exclusive") and t == e["end_s"])]
-            errors.append(dict(category=r["category"], sim_time_s=t, coincident_negatives=overlaps))
+            partial = [dict(event_id=e["event_id"], from_target_visibility_s=t-e["first_target_visible_s"],
+                            until_diagnostic_s=e["first_unoccluded_visible_s"]-t
+                            if e["first_unoccluded_visible_s"] is not None else None)
+                       for e in events if e["ground_truth_category"] == r["category"]
+                       and e.get("first_target_visible_s") is not None and e["first_target_visible_s"] <= t <= e["end_s"]
+                       and not (e.get("end_exclusive") and t == e["end_s"])
+                       and (e["first_unoccluded_visible_s"] is None or t < e["first_unoccluded_visible_s"])]
+            errors.append(dict(category=r["category"], sim_time_s=t, coincident_negatives=overlaps,
+                               target_only_candidates=partial))
     missed = [e["event_id"] for e in visible if e["event_id"] not in used]
-    result.update(matched=accepted, false_alarms=errors, missed_ids=missed, grace_s=grace_s,
+    latency = {}
+    for field in ("from_physics_s", "from_target_visibility_s", "from_diagnostic_visibility_s"):
+        values = [row[field] for row in accepted if row[field] is not None]
+        latency[field] = dict(samples=len(values), median=float(np.median(values)) if values else None,
+                              p95=float(np.percentile(values, 95)) if values else None)
+    result.update(matched=accepted, false_alarms=errors, missed_ids=missed, grace_s=grace_s, latency_s=latency,
+                  reports_while_target_only=sum(bool(e["target_only_candidates"]) for e in errors),
                   true_positive=len(accepted), false_positive=len(errors), false_negative=len(missed),
                   precision=len(accepted)/len(reports) if reports else None,
                   recall=len(accepted)/len(visible) if visible else None, zero_false_alarms=not errors)
@@ -135,6 +152,7 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
     passed.sort(key=lambda sign: (sign["first_seen_s"], sign["name"], sign["number"]))
     visible = sorted((e for e in events if e["first_unoccluded_visible_s"] is not None),
                      key=lambda e: e["first_unoccluded_visible_s"])
+    targets = [e for e in events if e["first_target_visible_s"] is not None]
     emergencies = [e for e in visible if e["ground_truth_category"] in INCIDENTS]
     routine = [e for e in visible if e["ground_truth_category"] == "hard_negative_benign"]
     questions = []
@@ -144,17 +162,17 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
 
     ask("巡查时前视相机看见了哪些实体招牌？按初见顺序成对列出名称和门牌号，同时初见的按名称和门牌号排序。",
         [[s["name"], s["number"]] for s in passed], ["sightings.npz#sign_pixels"])
-    ask("本次有直接画面证据的异常事件共有几起？", len(emergencies), [e["event_id"] for e in emergencies])
+    ask("本次达到严格诊断证据的异常事件共有几起？仅见局部肢体不算确认跌倒。", len(emergencies), [e["event_id"] for e in emergencies])
     ask("本次有画面证据的易混淆日常动作共有多少人次？同伴交谈按人数计。",
         len(routine), [e["event_id"] for e in routine])
     # 固定题数与顺序。若每起事件单独发一题，题号和题干本身便会暗示有几起异常。
     refs = [e["event_id"] for e in emergencies]
-    ask("请按首次可见顺序列出异常种类。没有则提交空数组。", [KINDS[e["kind"]] for e in emergencies], refs)
-    ask("各起异常初见时，目标在机身左前方、右前方还是正前方？正前方取左右各十五度，按初见顺序列出。",
+    ask("请按首次达到诊断条件的顺序列出异常种类。没有则提交空数组。", [KINDS[e["kind"]] for e in emergencies], refs)
+    ask("各起异常首次达到诊断条件时，目标在机身左前方、右前方还是正前方？正前方取左右各十五度，按确认顺序列出。",
         [_bearing(e, motion, director) for e in emergencies], refs)
-    ask("按初见顺序列出各起异常的主要当事人穿着。以掉落箱体为目标的填空值。",
+    ask("按确认顺序列出各起异常的主要当事人穿着。以掉落箱体为目标的填空值。",
         [e["description"] if e["kind"] != "box_drop" else None for e in emergencies], refs)
-    ask("按初见顺序列出各起异常可见的结局。没有观察到结局的填空值。",
+    ask("按确认顺序列出各起异常可见的结局。没有观察到结局的填空值。",
         [e["outcome"] if e["outcome_observed"] else None for e in emergencies], refs)
     witnesses = [r for r in visible if r["kind"] == "assistance" and any(
         e["kind"] == "person_fall" and r["subject"] == e["index"]
@@ -169,13 +187,22 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
     processed = Counter(KINDS[e["kind"]] for e in routine)
     ask("分别列出看见的易混淆日常动作，按动作名称给出人次。", dict(processed),
         [e["event_id"] for e in routine])
+    # 从未达到诊断条件时，不能要求智能体猜测局部肢体属于哪种异常。
+    ask("对于每起已确认异常，目标是否在达到诊断条件前就已局部入镜？按确认顺序填写真假值数组，无则填空数组。",
+        [e["first_target_visible_s"] < e["first_diagnostic_visible_s"] for e in emergencies], refs)
     return dict(questions=questions, signs=passed, observed_routine_counts=dict(processed),
-                definitions="按同帧深度至少二十五个独立像素认定几何可见。招牌平面可见不等于文字识别成功。",
+                definitions="目标入镜要求同帧深度至少二十五个独立像素，人物可用任一身体表面。"
+                            "严格判据对跌倒、系鞋带、捡拾要求头部达标。取放包须人和包分别达标，落箱以箱体为准。"
+                            "几何证据不保证语义可识别。招牌平面可见不等于文字识别成功。",
+                target_counts=dict(Counter(e["ground_truth_category"] for e in targets)),
+                target_only_counts=dict(Counter(e["ground_truth_category"] for e in targets
+                                                if e["first_diagnostic_visible_s"] is None)),
                 observed_counts=dict(Counter(e["ground_truth_category"] for e in visible)),
                 global_counts=dict(Counter(e["ground_truth_category"] for e in events)),
                 global_incidents=[{k: e[k] for k in ("event_id", "kind", "description", "nearest_point", "xyz_m",
                                                       "outcome", "outcome_s", "outcome_first_visible_s",
-                                                      "physical_onset_s", "first_unoccluded_visible_s")}
+                                                      "physical_onset_s", "first_unoccluded_visible_s",
+                                                      "first_target_visible_s", "first_diagnostic_visible_s")}
                                   for e in events if e["ground_truth_category"] in INCIDENTS])
 
 

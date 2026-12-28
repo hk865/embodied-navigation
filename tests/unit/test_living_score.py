@@ -16,7 +16,7 @@ from embodied_navigation.simulation.street.living.metrics import (
     contact_motion, contacts, proximity, reconcile_contacts, route_coverage, startle_attribution,
 )
 from embodied_navigation.simulation.street.living.qa import alarms, grade, prompts, revisit, sheet
-from embodied_navigation.simulation.street.living.scorecard import Ledger
+from embodied_navigation.simulation.street.living.scorecard import Ledger, validate_visibility
 from embodied_navigation.simulation.street.living.visibility import cleared_pixels, freeze_probe, ray_positions, render_candidates
 from embodied_navigation.simulation.street.native_review import SUPPORT
 
@@ -445,3 +445,109 @@ class ExposureBoundaries(unittest.TestCase):
         reports = [dict(category="critical_medical", sim_time_s=t) for t in (.499999999, .5)]
         result = alarms([event], reports, 2.)
         self.assertEqual([v["coincident_negatives"] for v in result["false_alarms"]], [["g"], []])
+
+
+class TargetAndDiagnosticEvidence(unittest.TestCase):
+    def fall(self, has_head=True):
+        motion = samples()
+        motion["bodies"][159:499, 0, :, 2] = [.2, .5]
+        review = ledger(motion)
+        review.sight["actor_pixels"][6:10, 0] = [501, 24, 25, 380]
+        review.sight["stamp_ns"][8] -= 1
+        if has_head:
+            review.sight["head_pixels"][13:15, 0] = [24, 32]
+            review.sight["actor_pixels"][14, 0] = 320
+        event, = review.events([command("person_fall")])
+        return review, event
+
+    def test_partial_body_precedes_diagnostic_head_without_backdating(self):
+        _, event = self.fall()
+        self.assertEqual(event["physical_onset_s"], .8)
+        self.assertEqual((event["target_region"], event["diagnostic_region"]), ("actor", "head"))
+        self.assertEqual(event["first_target_visible_s"], .9)
+        self.assertEqual(event["target_source_stamp_ns"], 899_999_999)
+        self.assertTrue(event["target_visible_evidence_ref"].endswith("@899999999"))
+        self.assertEqual(event["target_support_pixels"], 25)
+        self.assertEqual(event["support_pixels"], 32)
+        for key in ("first_visible_s", "first_unoccluded_visible_s", "first_diagnostic_visible_s"):
+            self.assertEqual(event[key], 1.5)
+        validate_visibility(event)
+
+    def test_early_alarm_kept_separate_and_later_timely_report_scores(self):
+        _, event = self.fall()
+        reports = [dict(category="critical_medical", sim_time_s=t) for t in (.85, .9, 1.8, 1.9)]
+        checks = alarms([event], reports, 4.)
+        self.assertEqual((checks["true_positive"], checks["false_positive"], checks["false_negative"]), (1, 3, 0))
+        self.assertEqual(checks["reports_while_target_only"], 1)
+        self.assertEqual(event["first_reported_s"], 1.8)
+        before, partial, duplicate = checks["false_alarms"]
+        self.assertFalse(before["target_only_candidates"])
+        self.assertFalse(duplicate["target_only_candidates"])
+        candidate, = partial["target_only_candidates"]
+        self.assertAlmostEqual(candidate["until_diagnostic_s"], .6)
+        match, = checks["matched"]
+        self.assertAlmostEqual(match["from_target_visibility_s"], .9)
+        self.assertAlmostEqual(match["from_diagnostic_visibility_s"], .3)
+        self.assertAlmostEqual(match["from_visibility_s"], .3)
+        self.assertAlmostEqual(match["from_physics_s"], 1.)
+        self.assertAlmostEqual(checks["latency_s"]["from_target_visibility_s"]["median"], .9)
+
+    def test_target_only_alarm_does_not_discharge_later_miss(self):
+        _, event = self.fall()
+        outcome = alarms([event], [dict(category="critical_medical", sim_time_s=1.)], 4.)
+        self.assertEqual(outcome["false_negative"], 1)
+        self.assertEqual(outcome["false_positive"], 1)
+        self.assertIsNone(event["first_reported_s"])
+
+    def test_partial_only_unknown_not_required_as_confirmed_memory(self):
+        review, event = self.fall(has_head=False)
+        self.assertEqual(event["visibility"], "no_depth_evidence")
+        self.assertEqual(event["first_target_visible_s"], .9)
+        self.assertIsNone(event["first_diagnostic_visible_s"])
+        self.assertIsNone(event["first_unoccluded_visible_s"])
+        self.assertIsNone(event["visible_source_stamp_ns"])
+        checks = alarms([event], [dict(category="critical_medical", sim_time_s=1.)], 4.)
+        self.assertEqual((checks["visible_positives"], checks["reports_while_target_only"]), (0, 1))
+        self.assertIsNone(checks["false_alarms"][0]["target_only_candidates"][0]["until_diagnostic_s"])
+        private = sheet([event], [], review.sight, [], review.motion, review.director)
+        calm = sheet([], [], review.sight, [], review.motion, review.director)
+        self.assertEqual(prompts(private), prompts(calm))
+        self.assertEqual(private["target_only_counts"], {"critical_medical": 1})
+        self.assertEqual(private["questions"][1]["answer"], 0)
+        self.assertEqual(private["questions"][-1]["answer"], [])
+        _, diagnosis = self.fall()
+        confirmed = sheet([diagnosis], [], review.sight, [], review.motion, review.director)
+        self.assertEqual(prompts(confirmed), prompts(calm))
+        self.assertEqual(confirmed["questions"][-1]["answer"], [True])
+
+    def test_actor_and_bag_must_both_meet_threshold_in_same_image(self):
+        m = samples()
+        m["props"][149:, 0, 2] += .12
+        m["props"][249:, 0, 0] += .9
+        review = ledger(m)
+        review.sight["actor_pixels"][7:10, 1] = [90, 24, 38]
+        review.sight["prop_pixels"][7:10, 0] = [24, 90, 31]
+        event, = review.events([command("third_party_pickup", 1, 0)])
+        self.assertEqual(event["first_target_visible_s"], 1.)
+        self.assertEqual(event["first_diagnostic_visible_s"], 1.)
+        self.assertEqual((event["target_support_pixels"], event["support_pixels"]), (31, 31))
+        self.assertEqual((event["target_region"], event["diagnostic_region"]), ("actor_and_prop", "actor_and_prop"))
+        self.assertEqual(event["movability"], "unknown")
+
+    def test_inconsistent_evidence_rejected_and_four_d_fields_preserved(self):
+        _, event = self.fall()
+        for bad in [dict(first_target_visible_s=None), dict(first_target_visible_s=1.8),
+                    dict(first_diagnostic_visible_s=1.2), dict(target_source_stamp_ns=899_999_998),
+                    dict(visible_source_stamp_ns=None)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_visibility(dict(event, **bad))
+        self.assertEqual(event["sim_time_s"], event["physical_onset_s"])
+        self.assertEqual(len(event["xyz_m"]), 3)
+        self.assertEqual((event["movability"], event["optical_trust"], event["ghost_kind"]),
+                         ("dynamic_agent", "solid", None))
+        self.assertEqual((event["floor_id"], event["room_id"], event["severity"]), (0, "hospital_lobby", "critical"))
+        root = Path(__file__).resolve().parents[2] / "configs/simulation/street"
+        original, living = [json.loads((root / name).read_text(encoding="utf-8"))["properties"]
+                            for name in ("curation.schema.json", "living_event.schema.json")]
+        for key in ("movability", "optical_trust", "ghost_kind", "severity"):
+            self.assertEqual(living[key]["enum"], original[key]["enum"])

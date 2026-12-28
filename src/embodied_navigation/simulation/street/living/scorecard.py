@@ -202,13 +202,21 @@ class Ledger:
         return i, None, None, end, "动作结束" if exclusive else "采集截止", exclusive
 
     def _support(self, actor, kind, prop):
+        """目标入镜和严格判据分别核算。涉及人和物时，两者须在同一幅曝光各自达标。"""
         if kind == "box_drop":
-            return self.sight["prop_pixels"][:, prop]
-        pixels = self.sight["head_pixels" if kind in ("person_fall", "shoe", "pick_self")
-                            else "actor_pixels"][:, actor]
+            obj = self.sight["prop_pixels"][:, prop]
+            return obj, obj, "prop", "prop"
+        target = self.sight["actor_pixels"][:, actor]
+        needs_head = kind in ("person_fall", "shoe", "pick_self")
+        diagnostic = self.sight["head_pixels"][:, actor] if needs_head else target
+        # 头部属于整个人体。两次投影可能命中相同像素，禁止相加。
+        if needs_head:
+            target = np.maximum(target, diagnostic)
+        region = "head" if needs_head else "actor"
         if prop is not None:
-            pixels = np.minimum(pixels, self.sight["prop_pixels"][:, prop])
-        return pixels
+            obj = self.sight["prop_pixels"][:, prop]
+            return np.minimum(target, obj), np.minimum(diagnostic, obj), "actor_and_prop", region+"_and_prop"
+        return target, diagnostic, "actor", region
 
     def events(self, commands):
         result = []
@@ -252,15 +260,25 @@ class Ledger:
                          outcome=outcome, outcome_s=outcome_s, outcome_first_visible_s=None,
                          outcome_observed=False, outcome_source_stamp_ns=None, support_pixels=0)
             stamp = self.sight["stamp_ns"]
-            pixels = self._support(actor, kind, prop)
+            target, pixels, target_region, diagnostic_region = self._support(actor, kind, prop)
+            event.update(target_region=target_region, diagnostic_region=diagnostic_region,
+                         first_target_visible_s=None, target_source_stamp_ns=None, target_support_pixels=0,
+                         target_visible_evidence_ref=None, first_diagnostic_visible_s=None)
             # 深度消息头可能因浮点秒转换而早一纳秒。只在已按原戳配对过的物理帧上切窗，原戳另存。
-            supported = (stamp >= 0) & (pixels >= MIN_PIXELS)
             before_end = self.frame_ns < round(end*1e9) + int(not exclusive)
-            seen = np.flatnonzero(supported & (self.frame_ns >= self.ns[i]) & before_end)
+            window = (self.frame_ns >= self.ns[i]) & before_end & (stamp >= 0)
+            in_view = np.flatnonzero(window & (target >= MIN_PIXELS))
+            if in_view.size:
+                j = in_view[0]
+                event.update(first_target_visible_s=int(self.frame_ns[j])/1e9, target_source_stamp_ns=int(stamp[j]),
+                             target_support_pixels=int(target[j]), target_visible_evidence_ref=f"sensors#/dynanav/depth@{stamp[j]}")
+            supported = (stamp >= 0) & (pixels >= MIN_PIXELS)
+            seen = np.flatnonzero(window & supported)
             if seen.size:
                 s = int(stamp[seen[0]])
                 visible = int(self.frame_ns[seen[0]])/1e9
-                event.update(first_unoccluded_visible_s=visible, first_visible_s=visible, visibility="surface_depth",
+                event.update(first_diagnostic_visible_s=visible, first_unoccluded_visible_s=visible,
+                             first_visible_s=visible, visibility="surface_depth",
                              visible_source_stamp_ns=s, support_pixels=int(pixels[seen[0]]),
                              visible_evidence_ref=f"sensors#/dynanav/depth@{s}")
                 if outcome_s is not None:
@@ -339,15 +357,31 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
     probe = freeze_probe(frames["bodies"][:, :, head], motion["bodies"][0, :, head], sight)
     criteria = dict(contact_ledger_consistent=touching["consistent"], zero_non_ground_collisions=touching["collision_free"],
                     zero_startles=startles == 0)
+    diagnosed = sum(e["first_diagnostic_visible_s"] is not None for e in severity)
+    appeared = sum(e["first_target_visible_s"] is not None for e in severity)
     return dict(contacts=touching, safety_gate_passed=all(criteria.values()), hard_criteria=criteria,
                 startle_attribution=signals,
                 startle_count=startles, social_startle_penalty=startles, proximity=interaction,
                 startles_per_minute=startles*60./(stamps[-1]-stamps[0]), route=patrol, revisit=revisit_checks,
                 counts=dict(counts), emergencies=len(severity),
-                visible_emergencies=sum(e["first_visible_s"] is not None for e in severity),
+                visible_emergencies=diagnosed, diagnostic_visible_emergencies=diagnosed,
+                target_visible_emergencies=appeared, target_only_emergencies=appeared-diagnosed,
                 reports=alarms(rows, reports, stamps[-1]), phase=phase, freeze_probe=probe,
                 observations=int((sight["stamp_ns"] >= 0).sum()), unexposed_ticks=int((sight["stamp_ns"] < 0).sum()),
                 notes="严格安全达标要求接触账相符、零非地面碰撞且零惊扰。归责独立展示。相位扫查只作对照，冻结场次不能用来评估智能体。")
+
+
+def validate_visibility(row):
+    """相同事件必须先物理生效，再有目标表面，最后达到严格判据。旧字段始终表示严格首见。"""
+    target, diagnosed = row["first_target_visible_s"], row["first_diagnostic_visible_s"]
+    onset, end = row["physical_onset_s"], row["end_s"]
+    if (onset != row["physical_effect_s"] or end < onset or row["first_unoccluded_visible_s"] != diagnosed
+            or row["first_visible_s"] != diagnosed or diagnosed is not None and (target is None or target > diagnosed)):
+        raise ValueError("物理生效、目标入镜或严格判据时刻不相容")
+    for moment, stamp in ((target, row["target_source_stamp_ns"]), (diagnosed, row["visible_source_stamp_ns"])):
+        if moment is not None and (not onset <= moment <= end or row["end_exclusive"] and moment == end
+                                   or stamp is None or abs(round(moment*1e9)-stamp) > 1):
+            raise ValueError("首见超出物理区间或原始曝光不对应")
 
 
 def _export(out, rows, checks, questions, sight, schema):
@@ -357,12 +391,7 @@ def _export(out, rows, checks, questions, sight, schema):
     with (out / "events.jsonl").open("x", encoding="utf-8") as stream:
         for row in rows:
             validate_event(row, validator)
-            if (row["physical_onset_s"] != row["physical_effect_s"]
-                    or row["first_unoccluded_visible_s"] != row["first_visible_s"]
-                    or row["end_s"] < row["physical_onset_s"]
-                    or row["first_visible_s"] is not None and (row["first_visible_s"] > row["end_s"]
-                           or row["end_exclusive"] and row["first_visible_s"] == row["end_s"])):
-                raise ValueError("物理生效、动作结束与可见时刻不相容")
+            validate_visibility(row)
             print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=stream)
     np.savez_compressed(out / "sightings.npz", **sight)
     atomic_write_json(out / "scorecard.json", checks, ensure_ascii=False, indent=2, allow_nan=False)
