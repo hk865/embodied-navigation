@@ -253,3 +253,88 @@ class StreetPortTests(unittest.TestCase):
         self.assertEqual(result["/Root/door"]["headers"], 24)
         self.assertEqual(result["/Root/door"]["first_s"], 4)
         self.assertEqual(result["/Root/door"]["last_s"], 6)
+
+    def test_port_rejects_mismatched_envelope_before_epoch_or_motion(self):
+        current = dict(run_id=self.mail.parent.name, source_ns=221, frame_id="dynanav_lio_map",
+                       child_frame_id="go2_imu", no_gt_pose_used=True, pose_source="livo_post_vio",
+                       pose=self.pose, waypoints={"current_epoch": 900})
+        for bad in (dict(run_id="another"), dict(no_gt_pose_used=False), dict(no_gt_pose_used=1),
+                    dict(frame_id="map"), dict(child_frame_id="other"), dict(source_ns=222),
+                    dict(source_ns=221.), dict(odom_stamp_s=.43), dict(pose_source="backend_corrected")):
+            with self.subTest(bad=bad):
+                (self.mail / "observation.json").write_text(json.dumps(dict(current, **bad)))
+                with self.assertRaises(ValueError):
+                    self.native.read_observation()
+                with self.assertRaises(ValueError):
+                    self.native.submit_goto([1, 0, 0])
+                with self.assertRaises(ValueError):
+                    self.native.submit_turn("TURN_LEFT", step_rad=.2)
+        self.assertFalse((self.mail / "request.json").exists())
+        self.write_observation()
+        self.assertEqual(self.native.read_observation()["action_epoch"], 3)
+        self.assertEqual(self.native.submit_goto([1, 0, 0])["action_epoch"], 4)
+
+    def test_time_watermark_rejects_invalid_and_backward_but_allows_repeated_stamp(self):
+        self.assertEqual(self.native.read_observation(), self.native.read_observation())
+        for stamp in (-1, True, 221., "221", 220, None):
+            with self.subTest(stamp=stamp):
+                self.pose.update(stamp_ns=stamp)
+                self.write_observation()
+                with self.assertRaisesRegex(ValueError, "时戳"):
+                    self.native.read_observation()
+        self.pose.update(stamp_ns=222, stamp_s=223.e-9)
+        self.write_observation()
+        with self.assertRaisesRegex(ValueError, "时戳"):
+            self.native.read_observation()
+        self.pose["stamp_s"] = 222.e-9
+        self.write_observation()
+        self.assertEqual(self.native.read_observation()["pose"]["stamp_ns"], 222)
+
+    def test_empty_pose_keeps_cancel_stop_and_does_not_trigger_observe_until(self):
+        self.pose.update(stamp_ns=None, fresh=False, position_xyz_m=None, yaw_rad=None)
+        self.write_observation()
+        self.assertIsNone(self.native.read_observation())
+        self.assertIsNone(stop_after_observation(self.mail.parent, until_s=1.))
+        self.assertEqual(self.native.submit_cancel()["action_epoch"], 4)
+        self.assertEqual(self.native.submit_stop()["action_epoch"], 5)
+
+    def test_symbolic_observation_never_used_as_pose_or_motion_authority(self):
+        path = self.mail / "observation.json"
+        target = self.mail.parent / "outside.json"
+        path.rename(target)
+        path.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "重定向"):
+            self.native.read_observation()
+        with self.assertRaisesRegex(ValueError, "重定向"):
+            self.native.submit_goto([1, 0, 0])
+        self.assertFalse((self.mail / "request.json").exists())
+
+    def test_corrected_stop_requires_matching_source_timestamp(self):
+        self.pose.update(source="backend_corrected", map_frame="map", stamp_ns=2000000000)
+        sample = dict(pose=self.pose, source_ns=1000000000, pose_source="backend_corrected")
+        path = self.mail / "observation.json"
+        path.write_text(json.dumps(sample))
+        with self.assertRaisesRegex(ValueError, "时戳"):
+            stop_after_observation(self.mail.parent, until_s=2., backend_pose=True)
+        self.assertFalse((self.mail / "request.json").exists())
+        path.write_text(json.dumps(dict(sample, source_ns=2000000000)))
+        sent = stop_after_observation(self.mail.parent, until_s=2., backend_pose=True)
+        self.assertEqual(sent["observation_ns"], 2000000000)
+        self.assertEqual(json.loads((self.mail / "request.json").read_text())["action"], "stop")
+
+    def test_versioned_observation_requires_native_envelope_even_when_empty(self):
+        path = self.mail / "observation.json"
+        row = dict(pose=self.pose, run_id=self.mail.parent.name, protocol_version=1,
+                   source_ns=221, no_gt_pose_used=True, pose_source="livo_post_vio")
+        for key in ("source_ns", "run_id", "pose_source", "no_gt_pose_used"):
+            path.write_text(json.dumps({k: v for k, v in row.items() if k != key}))
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "声明"):
+                self.native.read_observation()
+        self.pose.update(position_xyz_m=None, yaw_rad=None, stamp_ns=None, fresh=False)
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "时戳"):
+            self.native.read_observation()
+        row.update(source_ns=None)
+        self.pose.update(map_frame=None, sensor_frame=None)
+        path.write_text(json.dumps(row))
+        self.assertIsNone(self.native.read_observation())

@@ -11,6 +11,7 @@ import numpy as np
 from embodied_navigation.agent.adapters.dynanav_adapter import DynaNavAdapter
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
 from embodied_navigation.perception.street import StreetMeasurement, lio_measurement, local_slice, street_measurement
+from embodied_navigation.planning.exploration import waypoint_mailbox
 from embodied_navigation.visualization.street_bev import observation_packet
 
 __all__ = [
@@ -32,33 +33,79 @@ class StreetView:
         return observation_packet(measurement)
 
 
+class _StreetSession(DynaNavAdapter):
+    """同一入口检查读观测和发动作前的邮箱快照，拒绝的数据不能推进动作代次。"""
+
+    def __init__(self, capture: Path, backend_pose: bool):
+        if capture.is_symlink():
+            raise ValueError("场次目录不能指向另一场采集")
+        source, self._frame = ("backend_corrected", "map") if backend_pose else ("livo_post_vio", "dynanav_lio_map")
+        super().__init__(capture.resolve(), pose_source=source)
+        self._last_stamp = None
+
+    def read_observation(self) -> dict[str, Any] | None:
+        if self.mailbox.is_symlink() or (self.mailbox / "observation.json").is_symlink():
+            raise ValueError("观测邮箱不能重定向")
+        obs = waypoint_mailbox.read_observation(self.mailbox)
+        if obs is None:
+            return None
+        # 旧版精简观测没有外层声明。原生邮箱如有声明，必须与绑定场次和内层观测一致。
+        if (not isinstance(obs, dict) or obs.get("run_id", self.run_id) != self.run_id
+                or obs.get("no_gt_pose_used", True) is not True
+                or obs.get("pose_source", self.pose_source) != self.pose_source):
+            raise ValueError("拒绝场次、估计来源或真值隔离声明不符的观测")
+        if "protocol_version" in obs and not {"run_id", "pose_source", "no_gt_pose_used", "source_ns"} <= obs.keys():
+            raise ValueError("原生观测缺少场次、来源或隔离声明")
+        pose = obs.get("pose")
+        if pose is None:
+            return None
+        if not isinstance(pose, dict) or pose.get("source") != self.pose_source:
+            raise ValueError("只接收本场次指定的估计位姿")
+        # 预热、停车及终止阶段允许原生控制器没有可用估计，仍须同步合法动作代次。
+        empty = pose.get("position_xyz_m") is None and pose.get("yaw_rad") is None and not pose.get("fresh")
+        frames = ((pose.get("map_frame"), self._frame), (pose.get("sensor_frame"), "go2_imu"),
+                  (obs.get("frame_id", self._frame), self._frame), (obs.get("child_frame_id", "go2_imu"), "go2_imu"))
+        if any(value != expected and not (empty and value is None) for value, expected in frames):
+            raise ValueError("当前观测坐标系与原生惯导不符")
+        stamp = pose.get("stamp_ns")
+        source = obs.get("source_ns", stamp)
+        if stamp is None:
+            if not empty or source is not None or pose.get("stamp_s") is not None or obs.get("odom_stamp_s") is not None:
+                raise ValueError("缺失时戳的观测夹带位姿或来源")
+        else:
+            if (type(stamp) is not int or stamp < 0 or type(source) is not int or source != stamp
+                    or not empty and self._last_stamp is not None and stamp < self._last_stamp):
+                raise ValueError("估计时戳倒退或与来源不符")
+            for data, key in ((pose, "stamp_s"), (obs, "odom_stamp_s")):
+                if key in data:
+                    seconds = data[key]
+                    if type(seconds) not in (float, int) or not np.isfinite(seconds) or round(seconds*1e9) != stamp:
+                        raise ValueError("估计秒数与纳秒时戳不符")
+        if empty:
+            self._sync_epoch_from_obs(obs)
+            return None
+        position = np.asarray(pose.get("position_xyz_m"), dtype=float)
+        yaw = pose.get("yaw_rad")
+        if (position.shape != (3,) or not np.isfinite(position).all()
+                or type(yaw) not in (float, int) or not np.isfinite(yaw)):
+            raise ValueError("原生位姿必须给出有限三维坐标及航向")
+        self._sync_epoch_from_obs(obs)
+        self._last_stamp = stamp
+        return dict(pose=dict(position_xyz_m=position.tolist(), yaw_rad=float(yaw), fresh=pose.get("fresh") is True,
+                              source=self.pose_source, map_frame=self._frame, sensor_frame="go2_imu",
+                              stamp_ns=stamp), action_epoch=self.action_epoch)
+
+
 class StreetGo2:
     """仅绑定原生在线邮箱。预占、取消、停机都走原有序列号和动作代次。"""
 
     def __init__(self, capture: Path, *, backend_pose: bool = False):
-        self._source, self._frame = ("backend_corrected", "map") if backend_pose else ("livo_post_vio", "dynanav_lio_map")
-        self._native = DynaNavAdapter(capture, pose_source=self._source)
+        self._native = _StreetSession(Path(capture), backend_pose)
         self._sensors: SensorPerceptionPort = self._native
         self._motion: LocomotionActuatorPort = self._native
 
     def read_observation(self) -> dict[str, Any] | None:
-        obs = self._sensors.read_observation()
-        if not obs or not obs.get("pose"):
-            return None
-        pose = obs["pose"]
-        if pose.get("source") != self._source or obs.get("pose_source", self._source) != self._source:
-            raise ValueError("只接收本场次指定的估计位姿")
-        if pose.get("position_xyz_m") is None or pose.get("yaw_rad") is None:
-            return None
-        if pose.get("map_frame") != self._frame or pose.get("sensor_frame") != "go2_imu":
-            raise ValueError("当前观测坐标系与原生惯导不符")
-        position = np.asarray(pose["position_xyz_m"], dtype=float)
-        yaw = float(pose["yaw_rad"])
-        if position.shape != (3,) or not np.isfinite(position).all() or not np.isfinite(yaw):
-            raise ValueError("原生位姿必须给出有限三维坐标及航向")
-        return dict(pose=dict(position_xyz_m=position.tolist(), yaw_rad=yaw, fresh=pose.get("fresh") is True,
-                              source=self._source, map_frame=self._frame, sensor_frame="go2_imu",
-                              stamp_ns=int(pose["stamp_ns"])), action_epoch=self._native.action_epoch)
+        return self._sensors.read_observation()
 
     def submit_goto(self, goal_xyz: Sequence[float], *, preempt=False):
         if preempt:

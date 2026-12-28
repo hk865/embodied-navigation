@@ -15,7 +15,9 @@ import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root
-from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_CONFIG_ID, COMPLETE_SCAN_SENSOR_ID
+from embodied_navigation.simulation.dynanav.capture.lidar import (
+    COMPLETE_SCAN_CONFIG_ID, COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS, COMPLETE_SCAN_PERIOD_NS, COMPLETE_SCAN_SENSOR_ID,
+)
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
 from ..launch import check_volume, git
 from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, RGB, SCAN, source_rows
@@ -46,6 +48,9 @@ SENSITIVE = {
     "npc_id", "npc_state", "object_id", "percept", "personality", "physical_onset_s", "private",
     "residents", "roles", "agent_pose", "observer_pose", "stimulus_bus", "event_id", "role", "sim_truth", "stimulus", "stimuli", "traits", "truth", "witness",
     "box_down", "shockwave", "victim", "stimulus_id", "actor_index", "body_paths", "saw_dog", "witness_key",
+    "bodies", "joints_t", "joints_q", "labels", "appearance", "subject_description", "prop_index", "prop_name",
+    "actor_trajectory_ref", "prop_trajectory_ref", "first_target_visible_s", "first_diagnostic_visible_s",
+    "target_visible_evidence_ref", "physical_effect_s", "witness_id", "movability",
     "first_unoccluded_visible_s", "altruism", "compliance", "curiosity", "distraction", "stamina", "caution",
 }
 
@@ -95,6 +100,25 @@ def inspect_message(topic, message):
             raise ValueError("惯导消息附带不可用的姿态或额外协方差内容")
 
 
+def verify_scan_session(message, previous):
+    """录包必须来自同一次完整扫描会话，逐帧对照原生扫描序号、区间与嵌套点云头。"""
+    stamp = message_stamp_ns(message.cloud)
+    end = stamp + COMPLETE_SCAN_PERIOD_NS
+    if (message.contract_version != 1 or not message.scan_complete or not message.accumulate_outputs
+            or message.source_start_ns != stamp or message.source_end_ns != end
+            or message.coordinate_frame_start_ns != stamp + COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS
+            or message.coordinate_frame_end_ns != end):
+        raise ValueError("完整扫描证书与点云曝光区间不符")
+    if previous is None:
+        if message.sequence != 1:
+            raise ValueError("完整扫描会话缺少首帧")
+    elif (previous["session_id"] != message.session_id or previous["sequence"]+1 != message.sequence
+          or previous["source_end_ns"] != stamp or previous["native_frame_id"] >= message.native_frame_id):
+        raise ValueError("完整扫描会话、序号或时间不连续")
+    return dict(session_id=message.session_id, sequence=message.sequence,
+                native_frame_id=message.native_frame_id, source_end_ns=end)
+
+
 def _wire(run, audit):
     import rosbag2_py
     from rclpy.serialization import deserialize_message
@@ -117,6 +141,7 @@ def _wire(run, audit):
     types = {name: get_message(kind) for name, kind in TOPICS.items()}
     counts, photos = Counter(), {}
     point_count = 0
+    session = None
     while reader.has_next():
         name, data, _ = reader.read_next()
         msg = deserialize_message(data, types[name])
@@ -125,10 +150,13 @@ def _wire(run, audit):
             photos[message_stamp_ns(msg)] = sha256(msg.data).hexdigest()
         elif name == LIDAR:
             point_count += msg.width
+        elif name == SCAN:
+            session = verify_scan_session(msg, session)
         counts[name] += 1
     if any(counts[k] != v["received"] for k, v in expected.items()) or len(photos) != counts[RGB]:
         raise ValueError("消息数量与封存记录不符，或出现重复相机时戳")
-    return dict(topics=counts, point_fields=[f[0] for f in FIELDS], points=point_count, files=files), photos
+    return dict(topics=counts, point_fields=[f[0] for f in FIELDS], points=point_count,
+                files=files, scan_session=session), photos
 
 
 def keywords(director):
@@ -161,11 +189,12 @@ def check_public(value, forbidden, pose_source="livo_post_vio"):
             check_public(item, forbidden, pose_source)
     elif isinstance(value, str):
         text = value.lower().replace("\\", "/")
-        if any(token in text for token in forbidden) or text in {"simulation_truth", "world_gt", "oracle"}:
+        if (any(token in text for token in forbidden) or text in {"simulation_truth", "world_gt", "oracle"}
+                or re.search(r"(?<![A-Za-z0-9])A[0-9]{3}(?![A-Za-z0-9])", value)):
             raise ValueError("公开记录含私有场景、角色或事件标识")
 
 
-def _map(file, forbidden, pose_source="livo_post_vio"):
+def _map(file, forbidden, pose_source="livo_post_vio", *, capture=None):
     with np.load(file, allow_pickle=False) as log:
         if set(log.files) != MEASURED:
             raise ValueError("规划器地图存在未授权数组")
@@ -174,13 +203,26 @@ def _map(file, forbidden, pose_source="livo_post_vio"):
         if (origin.get("pose_source") != pose_source or origin.get("cloud_topic") != LIO_CLOUD
                 or origin.get("pose_topic") != LIO_ODOMETRY):
             raise ValueError("规划器地图不是原生测量来源")
+        expected = dict(map_frame=POSE_SOURCES[pose_source][0], child_frame="go2_imu",
+                        pairing="exact_integer_nanoseconds",
+                        transform="backend_rigid_correction" if pose_source == "backend_corrected" else "none_already_world")
+        if capture is not None:
+            expected["run_id"] = capture.name
+        if any(origin.get(k) != v for k, v in expected.items() if capture is not None or k in origin):
+            raise ValueError("实测地图坐标系、配对方式或会话不一致")
         for k, columns, stamps in (("points_xyz_m", 3, "point_source_stamp_ns"),
                                   ("trajectory_body_xyz_m", 3, None), ("lio_pose_xyz_xyzw", 7, "lio_pose_stamp_ns")):
             array = log[k]
-            if array.ndim != 2 or array.shape[1] != columns or array.dtype.kind != "f":
+            if array.ndim != 2 or array.shape[1] != columns or array.dtype.kind != "f" or not np.isfinite(array).all():
                 raise ValueError("规划器地图存在额外列或非测量字段")
             if stamps and (log[stamps].shape != (len(array),) or log[stamps].dtype != np.int64):
                 raise ValueError("规划器地图时间轴与观测行不一致")
+        stamps = log["lio_pose_stamp_ns"]
+        if (not len(stamps) or stamps[0] < 0 or np.any(np.diff(stamps) <= 0)
+                or not np.isin(log["point_source_stamp_ns"], stamps).all()):
+            raise ValueError("实测点没有对应的同戳雷惯估计或位姿时序异常")
+        if capture is not None and origin.get("source_interval_ns") != [int(stamps[0]), int(stamps[-1])]:
+            raise ValueError("实测地图时间范围与封存来源不符")
 
 
 def _rgb(file, digest):
@@ -232,16 +274,63 @@ def _scan_evidence(path, name, forbidden, pose_source="livo_post_vio"):
         check_public(config, forbidden, pose_source)
         params = config["/**"]["ros__parameters"]
         seq = int(path.stem.rsplit("_", 1)[1])
-        if (params["fsm.reference_epoch"] != seq or params["grid_map.frame_id"] != "dynanav_lio_map"
+        if (params["fsm.reference_epoch"] != seq or params.get("fsm.reference_run_id") != path.parent.parent.name
+                or params["grid_map.frame_id"] != POSE_SOURCES[pose_source][0]
                 or Path(params["diagnostics.voxel_trace_path"]) != path.with_name(f"scan_voxel_{seq}")):
             raise ValueError("局部规划器诊断目录或观测参考系与本次请求不符")
     elif re.fullmatch(r"scan_[0-9]+\.log", name):
         contents = path.read_text(encoding="utf-8")
-        check_public(contents, forbidden)
+        check_public(contents, forbidden, pose_source)
         if re.search(r"(?i)\b(?:npc|actor|truth|stimulus|ground_truth|bbox)(?:_\w+)?\b", contents):
             raise ValueError("规划器日志出现未授权字段")
     else:
         raise ValueError("未知的交互文件，需先核对契约 " + name)
+
+
+def verify_mail_source(name, row, capture, pose_source):
+    """核对保存下来的最终消息。原生停车帧可没有位姿，但不得把无时戳的坐标标成新鲜。"""
+    frame, topic = POSE_SOURCES[pose_source]
+    if not isinstance(row, dict):
+        raise ValueError("交互记录没有结构化来源")
+    if name == "observation.json":
+        pose = row.get("pose")
+        if (not isinstance(pose, dict) or row.get("no_gt_pose_used") is not True or row.get("pose_source") != pose_source
+                or pose.get("source") != pose_source or pose.get("map_frame") != frame
+                or pose.get("sensor_frame") != "go2_imu"):
+            raise ValueError("原生观测与冻结估计来源、坐标系或隔离声明不符")
+        stamp = pose.get("stamp_ns")
+        if stamp is None:
+            if (pose.get("fresh") is not False or pose.get("position_xyz_m") is not None or pose.get("yaw_rad") is not None
+                    or row.get("source_ns") is not None or row.get("odom_stamp_s") is not None or pose.get("stamp_s") is not None):
+                raise ValueError("未取得估计的终止帧夹带位姿或来源时戳")
+        else:
+            if type(stamp) is not int or stamp < 0 or type(row.get("source_ns")) is not int or row["source_ns"] != stamp:
+                raise ValueError("位姿时戳与原始观测不符")
+            for seconds in (row.get("odom_stamp_s"), pose.get("stamp_s")):
+                if type(seconds) not in (int, float) or not np.isfinite(seconds) or round(seconds*1e9) != stamp:
+                    raise ValueError("原生观测的秒数与纳秒时戳不符")
+    if name == "planner_worker_parameters.json":
+        speed = row.get("body_velocity", {})
+        if (not isinstance(speed, dict) or row.get("pose_source") != pose_source or row.get("vio_topic") != topic
+                or row.get("raw_vio_topic") != (POST_VIO if pose_source == "backend_corrected" else None)
+                or row.get("cloud_topic") != LIO_CLOUD or row.get("lio_topic") != LIO_ODOMETRY
+                or speed.get("input_topic") != topic or speed.get("raw_odometry_twist_used") is not False):
+            raise ValueError("规划器速度、控制或点云测量来源不匹配")
+    measured = ("planner_request.json", "planner_yaw_query.json", "planner_path.json", "planner_provenance.jsonl")
+    framed = (*measured, "observation.json", "planner_global_route.json", "planner_yaw_space.json")
+    if name in measured and row.get("pose_source") != pose_source:
+        raise ValueError("规划请求未声明本场估计来源")
+    if name in framed and (row.get("frame_id") != frame or row.get("child_frame_id") != "go2_imu"):
+        raise ValueError("规划请求与估计坐标系不符")
+    if name in (*framed, "request.json", "receipts.jsonl") or name.startswith("waypoint-inbox/"):
+        if row.get("run_id") != capture.name:
+            raise ValueError("交互记录的场次标识不符")
+    if name == "planner_global_route.json":
+        from embodied_navigation.planning.exploration.waypoint_candidates import run_binding
+
+        _, binding = run_binding(capture)
+        if any(row.get(k) != value for k, value in binding.items()):
+            raise ValueError("路线不属于当前采集目录")
 
 
 def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
@@ -270,18 +359,13 @@ def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
                 continue
             name = str(path.relative_to(directory))
             if name == "planner_measured_map.npz":
-                _map(path, forbidden, pose_source)
+                _map(path, forbidden, pose_source, capture=capture)
             elif name == ".operator-state.lock" and path.stat().st_size == 0:
                 continue
             elif name in MAIL or re.fullmatch(r"waypoint-inbox/[0-9]+\.json", name):
                 for row in (source_rows(path) if path.suffix == ".jsonl" else [load_json(path)]):
                     check_public(row, forbidden, pose_source)
-                    if name == "observation.json":
-                        pose = row.get("pose", {})
-                        if (row.get("no_gt_pose_used") is not True or row.get("pose_source") != pose_source
-                                or pose.get("source") != pose_source or pose.get("map_frame") != POSE_SOURCES[pose_source][0]
-                                or pose.get("sensor_frame") != "go2_imu"):
-                            raise ValueError("原生观测与冻结估计来源、坐标系或隔离声明不符")
+                    verify_mail_source(name, row, capture, pose_source)
             else:
                 _scan_evidence(path, name, forbidden, pose_source)
         if channel != "interactive":
@@ -309,6 +393,7 @@ def audit_boundary(run: Path):
     if (pose_source not in POSE_SOURCES or experiment.get("slam_pose_source") != pose_source
             or experiment.get("odometry_topic") != POSE_SOURCES[pose_source][1]
             or experiment.get("navigation_pose_source") != "measured_" + pose_source
+            or experiment.get("interactive_mailbox") != str(capture / "interactive")
             or experiment.get("record_simulation_truth") or experiment.get("point_cloud_source") != "rtx_lidar"
             or experiment.get("rtx_camera_depth") is not True):
         raise ValueError("本场次不是隔离真值的原生传感器运行")

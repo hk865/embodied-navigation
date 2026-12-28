@@ -84,6 +84,32 @@ class WireTests(TestCase):
         with self.assertRaisesRegex(ValueError, "协方差"):
             boundary.inspect_message(boundary.IMU, imu)
 
+    def test_complete_session_rejects_switch_drop_and_clock_drift(self):
+        session = str(uuid4())
+
+        def packet(seq):
+            stamp = seq*boundary.COMPLETE_SCAN_PERIOD_NS
+            data = cloud()
+            data.header.stamp = SimpleNamespace(sec=0, nanosec=stamp)
+            end = stamp + boundary.COMPLETE_SCAN_PERIOD_NS
+            return SimpleNamespace(contract_version=1, cloud=data, sequence=seq, session_id=session,
+                                   native_frame_id=seq+20, scan_complete=True, accumulate_outputs=True,
+                                   source_start_ns=stamp, source_end_ns=end, coordinate_frame_end_ns=end,
+                                   coordinate_frame_start_ns=stamp+boundary.COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS)
+
+        first = boundary.verify_scan_session(packet(1), None)
+        self.assertEqual(boundary.verify_scan_session(packet(2), first)["sequence"], 2)
+        with self.assertRaisesRegex(ValueError, "首帧"):
+            boundary.verify_scan_session(packet(2), None)
+        for key, value in (("session_id", str(uuid4())), ("native_frame_id", 21), ("sequence", 3),
+                           ("source_start_ns", 1), ("coordinate_frame_start_ns", 1), ("source_end_ns", 1),
+                           ("coordinate_frame_end_ns", 1), ("scan_complete", False), ("accumulate_outputs", False)):
+            with self.subTest(key=key):
+                sample = packet(2)
+                setattr(sample, key, value)
+                with self.assertRaises(ValueError):
+                    boundary.verify_scan_session(sample, first)
+
 
 class MailTests(TestCase):
     def setUp(self):
@@ -194,3 +220,98 @@ class MailTests(TestCase):
         path.write_bytes(signature + struct.pack(">I4sI", 0, b"IEND", 0) + b"actor_id")
         with self.assertRaisesRegex(ValueError, "尾部"):
             boundary._rgb(path, "")
+
+    def test_reject_real_private_pose_arrays_ids_and_event_evidence(self):
+        for data in (dict(bodies=[[1., 2., 3.]]), dict(joints_t=[]), dict(joints_q=[]), dict(labels=["fall"]),
+                     dict(first_target_visible_s=.5), dict(first_diagnostic_visible_s=.8),
+                     dict(prop_trajectory_ref="trace"), dict(observer="A006"), dict(tag="/A003_Head")):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                boundary.check_public(data, self.forbidden)
+        boundary.check_public(dict(ack_nonce="aa0fa123fb", sample_id=1), self.forbidden)
+
+    def test_scan_yaml_uses_the_selected_pose_frame_and_run(self):
+        path = self.mail / "scan_parameters_9.yaml"
+        for source, frame in (("backend_corrected", "map"), ("livo_post_vio", "dynanav_lio_map")):
+            params = {"fsm.reference_epoch": 9, "grid_map.frame_id": frame,
+                      "fsm.reference_run_id": self.capture.name,
+                      "diagnostics.voxel_trace_path": str(self.mail / "scan_voxel_9")}
+            for delta in ({}, {"grid_map.frame_id": "map" if frame != "map" else "dynanav_lio_map"},
+                          {"fsm.reference_run_id": "elsewhere"}, {"fsm.reference_epoch": 8}):
+                with self.subTest(source=source, delta=delta):
+                    path.write_text(json.dumps({"/**": {"ros__parameters": {**params, **delta}}}))
+                    if delta:
+                        with self.assertRaises(ValueError):
+                            boundary._scan_evidence(path, path.name, self.forbidden, source)
+                    else:
+                        boundary._scan_evidence(path, path.name, self.forbidden, source)
+
+    def test_corrected_map_requires_contemporaneous_lio_and_correct_generation(self):
+        source = "backend_corrected"
+        origin = dict(self.origin, pose_source=source, map_frame="map", child_frame="go2_imu",
+                      run_id=self.capture.name, transform="backend_rigid_correction",
+                      pairing="exact_integer_nanoseconds", source_interval_ns=[0, 1])
+        data = dict(self.map, provenance_json=json.dumps(origin))
+        np.savez(self.map_path, **data)
+        boundary._map(self.map_path, self.forbidden, source, capture=self.capture)
+        for delta in (dict(map_frame="dynanav_lio_map"), dict(child_frame="other"), dict(run_id="elsewhere"),
+                      dict(pairing="latest"), dict(source_interval_ns=[0, 3]), dict(transform="none_already_world")):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                np.savez(self.map_path, **dict(data, provenance_json=json.dumps(dict(origin, **delta))))
+                boundary._map(self.map_path, self.forbidden, source, capture=self.capture)
+        for bad in (dict(point_source_stamp_ns=np.array([0, 2], dtype=np.int64)),
+                    dict(lio_pose_stamp_ns=np.array([1, 0], dtype=np.int64)),
+                    dict(lio_pose_stamp_ns=np.array([0, 0], dtype=np.int64)),
+                    dict(points_xyz_m=np.full((2, 3), np.nan))):
+            with self.subTest(keys=list(bad)), self.assertRaises(ValueError):
+                np.savez(self.map_path, **dict(data, **bad))
+                boundary._map(self.map_path, self.forbidden, source, capture=self.capture)
+
+    def test_worker_uses_raw_lio_for_cloud_and_explicit_backend_for_controls(self):
+        for source, (_, topic) in boundary.POSE_SOURCES.items():
+            params = dict(pose_source=source, cloud_topic=boundary.LIO_CLOUD,
+                          lio_topic=boundary.LIO_ODOMETRY, vio_topic=topic,
+                          raw_vio_topic=boundary.POST_VIO if source == "backend_corrected" else None,
+                          body_velocity=dict(input_topic=topic, raw_odometry_twist_used=False))
+            name = "planner_worker_parameters.json"
+            boundary.verify_mail_source(name, params, self.capture, source)
+            for bad in (dict(cloud_topic="/other"), dict(lio_topic=topic), dict(vio_topic=boundary.LIO_ODOMETRY),
+                        dict(raw_vio_topic="/wrong"), dict(body_velocity=dict(input_topic=topic, raw_odometry_twist_used=True))):
+                with self.subTest(source=source, bad=bad), self.assertRaises(ValueError):
+                    boundary.verify_mail_source(name, dict(params, **bad), self.capture, source)
+
+    def test_terminal_and_fresh_timestamps_are_distinct(self):
+        source = "backend_corrected"
+        name = "observation.json"
+        pose = dict(source=source, map_frame="map", sensor_frame="go2_imu", stamp_s=.5, stamp_ns=500000000,
+                    position_xyz_m=[1., 2., 0.], yaw_rad=.1, fresh=True)
+        row = dict(pose_source=source, pose=pose, run_id=self.capture.name, frame_id="map",
+                   child_frame_id="go2_imu", no_gt_pose_used=True, source_ns=500000000, odom_stamp_s=.5)
+        boundary.verify_mail_source(name, row, self.capture, source)
+        for delta in (dict(run_id="elsewhere"), dict(odom_stamp_s=.4), dict(source_ns=500000001),
+                      dict(source_ns=500000000.), dict(pose=dict(pose, stamp_ns=None))):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                boundary.verify_mail_source(name, dict(row, **delta), self.capture, source)
+        pose.update(position_xyz_m=None, yaw_rad=None, stamp_s=None, stamp_ns=None, fresh=False)
+        row.update(source_ns=None, odom_stamp_s=None)
+        boundary.verify_mail_source(name, row, self.capture, source)
+        pose["fresh"] = True
+        with self.assertRaisesRegex(ValueError, "终止帧"):
+            boundary.verify_mail_source(name, row, self.capture, source)
+
+    def test_planner_session_reference_and_canonical_path_must_match(self):
+        from embodied_navigation.planning.exploration.waypoint_candidates import run_binding
+
+        source = "backend_corrected"
+        row = dict(frame_id="map", child_frame_id="go2_imu", pose_source=source, run_id=self.capture.name)
+        for name in ("planner_request.json", "planner_provenance.jsonl", "planner_path.json", "planner_yaw_query.json"):
+            boundary.verify_mail_source(name, row, self.capture, source)
+            for delta in (dict(frame_id="dynanav_lio_map"), dict(pose_source="livo_post_vio"), dict(run_id="other")):
+                with self.subTest(name=name, delta=delta), self.assertRaises(ValueError):
+                    boundary.verify_mail_source(name, dict(row, **delta), self.capture, source)
+        _, binding = run_binding(self.capture)
+        route = dict(row, **binding)
+        name = "planner_global_route.json"
+        boundary.verify_mail_source(name, route, self.capture, source)
+        for key in ("canonical_run_dir", "canonical_run_path_sha256"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                boundary.verify_mail_source(name, {**route, key: "other"}, self.capture, source)
