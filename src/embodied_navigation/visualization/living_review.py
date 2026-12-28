@@ -58,6 +58,35 @@ def _recipe(ref, args):
     return recipe
 
 
+def reading_results(directory):
+    """终局几何题、实际经过、前视识字与指路文字各自计数。"""
+    receipt = load_json(directory / "manifest.json")
+    for key in ("qa_signs.json", "summary.json"):
+        if sha256_file(directory / key) != receipt["outputs"][key]:
+            raise ValueError("识字汇总或补卷在封存后被改写")
+    qa = load_json(directory / "qa_signs.json")
+    result = load_json(directory / "summary.json")
+    if (receipt["status"] != "reviewed" or qa["status"] != "reviewed"
+            or qa["reading_sha256"]["summary.json"] != receipt["outputs"]["summary.json"]
+            or result["sampled"] != result["exposures"]):
+        raise ValueError("不能用部分抽样或其他识字结果代替本次全帧复核")
+    supported = sum(s["depth_strict"]["pair"] > 0 for s in result["signs"])
+    lines = [f"前视共 {result['exposures']} 帧。经过 {qa['passed_signs']} 处门面，"
+             f"入镜 {qa['visible_signs']} 块招牌。整帧识字同帧读对店名和门牌 {qa['strict_signs']} 块，"
+             f"其中逐框深度支持 {supported} 块。以上是离线读数，终局作答独立计分。"]
+    if "wayfinding" in result:
+        guides = result["wayfinding"]
+        if guides["sampled"] != result["exposures"]:
+            raise ValueError("导览判读缺曝光")
+        rows = guides["rows"]
+        paired = sum(r["joint_supported"] > 0 for r in rows)
+        strict = sum(r["strict_joint"] > 0 for r in rows)
+        folded = sum(r["folded_joint"] > 0 for r in rows)
+        lines.append(f"导览共 {len(rows)} 行，文字区和箭头均有同帧深度支持 {paired} 行。"
+                     f"这些帧中逐字读对 {strict} 行，忽略空格与大小写读对 {folded} 行。没有考核箭头方向识别。")
+    return lines
+
+
 def _summary(folder, folders, result):
     """仅引用本次核验过的相对路径，分开显示缺证、未通过和已通过。"""
     def link(title, stage, file):
@@ -105,7 +134,9 @@ def _summary(folder, folders, result):
                    link("交叉核对", "verification", "checks.json"))),
     ]
     if "reading" in folders:
-        lines.extend(["", link("全帧招牌识字", "reading", "summary.json")])
+        lines.extend(["", link("全帧招牌识字", "reading", "summary.json") + " · "
+                      + link("招牌问答证据", "reading", "qa_signs.json"), ""])
+        lines.extend(reading_results(folders["reading"]))
     return "\n".join(lines) + "\n"
 
 

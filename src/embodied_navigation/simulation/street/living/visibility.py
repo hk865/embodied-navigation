@@ -114,7 +114,7 @@ def _motion_samples(heads, robot, i, min_distance):
     return valid[np.argsort(d[valid])]
 
 
-def _in_view(center, radius, view, cam, shape):
+def in_view(center, radius, view, cam, shape):
     """球形宽筛只节省画外人的变换开销，最终命中仍逐顶点复核。"""
     x, y, z = (center @ view[:3, :3] + view[3, :3]) * [1., -1., -1.]
     return (z+radius > .05 and abs(x)-radius <= (z+radius)*max(shape[1]-cam.cx, cam.cx)/cam.fx
@@ -154,9 +154,9 @@ def review_depth(run, frames, motion, director, surfaces):
         out["stamp_ns"][t] = stamp
         matches = {}
         for j, poses in enumerate(motion["bodies"][i]):
-            if _in_view(heads[0, j, :3], .29, view, camera, depth.shape):
+            if in_view(heads[0, j, :3], .29, view, camera, depth.shape):
                 out["initial_head_pixels"][t, j] = observed_surface(initial[j], view, camera, depth)
-            if not _in_view(poses[hip, :3], 1.8, view, camera, depth.shape):
+            if not in_view(poses[hip, :3], 1.8, view, camera, depth.shape):
                 continue
             layers = surfaces[models[j]]
             matches["actor_pixels", j] = surface_matches(_character(layers, poses), view, camera, depth)
@@ -180,7 +180,7 @@ def review_depth(run, frames, motion, director, surfaces):
         if seq % max(1, (len(views)+159)//160):
             continue
         for j in _motion_samples(heads, motion["robot"], i, 1.):
-            if _in_view(heads[i, j, :3], .2, view, camera, depth.shape):
+            if in_view(heads[i, j, :3], .2, view, camera, depth.shape):
                 surface = surfaces[models[j]].head
                 sweep += [observed_surface(rigid(surface, heads[i+off, j]), view, camera, depth) for off in OFFSETS]
                 subjects.add(int(j))

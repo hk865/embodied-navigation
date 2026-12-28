@@ -111,13 +111,18 @@ def assign_boxes(boxes, signs, view, camera):
         for j, sign in enumerate(signs):
             x, y, z = sign["xyz_m"]
             w, h = sign["size_m"]
-            if (eye[1] - y) * sign.get("normal_y", 1) <= 0 or abs(ray[1]) < 1e-12:
+            # 橱窗沿街道布设。灯杆上的导览牌还可能面朝横街方向。
+            nx, ny = sign.get("normal_xy", (0., sign.get("normal_y", 1)))
+            start = (eye[0] - x) * nx + (eye[1] - y) * ny
+            slope = ray[0] * nx + ray[1] * ny
+            if start <= 0 or slope >= -1e-12:
                 continue
-            distance = (y - eye[1]) / ray[1]
+            distance = -start / slope
             if not .05 < distance < nearest:
                 continue
             point = eye + distance * ray
-            if abs(point[0] - x) <= w/2 and abs(point[2] - z) <= h/2:
+            horizontal = (point[1] - y) * nx - (point[0] - x) * ny
+            if abs(horizontal) <= w/2 and abs(point[2] - z) <= h/2:
                 nearest, match = distance, j
         if match is not None:
             assignment[match].append(i)
@@ -147,6 +152,7 @@ def _judge(run, score, out, audit, frames, observations):
     from embodied_navigation.common.geometry.camera import PinholeCamera
     from ..native_curation import camera_views, native_depth_pairs
     from ..rtx_audit import source_rows, RGB
+    from .reading_guides import open_guides
     from .visibility import MIN_PIXELS
 
     private, capture = run / "private", run / "native/capture"
@@ -159,7 +165,8 @@ def _judge(run, score, out, audit, frames, observations):
             or any(refs["private/" + k] != manifest["inputs"][k] for k in ("director.json", "plan.json"))
             or manifest["outputs"]["sightings.npz"] != refs[str((score / "sightings.npz").relative_to(run))]):
         raise ValueError("私有判卷依据和原包不属于同一次封存")
-    config = load_json(private / "plan.json")["inputs"]
+    plan = load_json(private / "plan.json")
+    config = plan["inputs"]
     if manifest["config"] != config or any(sha256_file(run / "config" / k) != v for k, v in config.items()):
         raise ValueError("冻结配置已变更")
     signs = load_json(private / "director.json")["signs"]
@@ -171,19 +178,23 @@ def _judge(run, score, out, audit, frames, observations):
     if pixels.shape != (len(stamps), len(signs)):
         raise ValueError("招牌列与封存几何不一致")
     valid = verify_exposures(frames, stamps, views, raw, audit["stamps"][RGB]["received"])
+    guides = open_guides(run, plan, manifest, refs)
     summary = compare(frames, observations, signs, pixels[valid], views, camera, out, MIN_PIXELS,
-                      depth_pairs=native_depth_pairs(run / "sensors"))
+                      depth_pairs=native_depth_pairs(run / "sensors"), guides=guides)
+    if guides is not None:
+        summary["wayfinding"] = guides.summary()
     summary["depth_definition"] = ("原严格得分不变。新增逐框证据要求原牌面投影的独立采样像素在框内过半"
                                    "与实测深度相差至多两厘米，且最邻近框中心的投影点获支持。"
                                    "争用像素按最坏归属扣除。不替代字符分割，不推断智能体已识别。")
     return summary, refs, config
 
 
-def compare(frames, observations, signs, pixels, views, camera, out, minimum, *, depth_pairs=None):
+def compare(frames, observations, signs, pixels, views, camera, out, minimum, *, depth_pairs=None, guides=None):
     """逐个封存的曝光归还给对应的原始彩色帧；每个店牌分别记录分母和误读。"""
     from .visibility import sign_surfaces
 
     scored = [[] for _ in signs]
+    targets = [*signs, *guides.plane] if guides is not None else signs
     if depth_pairs is not None:
         depth_pairs = iter(depth_pairs)
         surfaces = list(sign_surfaces(dict(signs=signs)))
@@ -204,7 +215,9 @@ def compare(frames, observations, signs, pixels, views, camera, out, minimum, *,
                 raise ValueError("整帧识字结果缺失、错序或像素不一致")
             boxes, stamp = observations[n]["boxes"], frame["stamp_ns"]
             text_counts.update(b["text"] for b in boxes)
-            assignment = assign_boxes(boxes, signs, views[stamp], camera)
+            assignment = assign_boxes(boxes, targets, views[stamp], camera)
+            if guides is not None:
+                guides.accept(stamp, views[stamp], camera, depth, boxes, assignment[len(signs):])
             for j, sign in enumerate(signs):
                 support = int(pixels[i, j])
                 sampled_pixels[j].append(support)
@@ -275,6 +288,8 @@ def audit_signs(run: Path, interval_s=.5, score=None):
     receipt = out / "manifest.json"
     scripts = [repo / "scripts/audit_living_signs.py", Path(__file__).resolve(),
                Path(__file__).with_name("reading_qa.py").resolve(), Path(__file__).with_name("reading_boxes.py"),
+               Path(__file__).with_name("reading_guides.py"), Path(__file__).with_name("guideposts.py"),
+               Path(__file__).with_name("signal.py"),
                Path(__file__).with_name("visibility.py"), Path(__file__).parent.parent / "storefront_review.py"]
     command = ["python3", "-B", "scripts/audit_living_signs.py", str(run), "--score", str(score)]
     command.extend(["--all"] if interval_s is None else ["--interval-s", str(interval_s)])

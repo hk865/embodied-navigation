@@ -3,7 +3,7 @@
 import numpy as np
 
 
-def _compact(text):
+def compact(text):
     return "".join(text.casefold().split())
 
 
@@ -23,15 +23,21 @@ def match_boxes(boxes, indices, sign):
         both = any(i != j and distinct(i, j) for i in words for j in digits)
         return dict(name=bool(words), number=bool(digits), pair=both, name_boxes=words, number_boxes=digits)
 
-    strict, folded = hits(str), hits(_compact)
-    merged = [_compact(name + number), _compact(number + name)]
-    joined = [i for i in indices if _compact(boxes[i]["text"]) in merged]
+    strict, folded = hits(str), hits(compact)
+    merged = [compact(name + number), compact(number + name)]
+    joined = [i for i in indices if compact(boxes[i]["text"]) in merged]
     wrong = sorted(set(indices) - set(folded["name_boxes"] + folded["number_boxes"] + joined))
     return dict(strict=strict, folded=folded, merged_boxes=joined, other_boxes=wrong)
 
 
 def depth_boxes(boxes, indices, sign, points, view, camera, depth, support):
     """复用评分器的投影、舍入与容差。只比较框内已采样的牌面像素，避免斜视或近拍稀疏采样误差。"""
+    checks = box_evidence(boxes, indices, points, view, camera, depth, support)
+    return confirmed_boxes(boxes, checks, sign)
+
+
+def box_evidence(boxes, indices, points, view, camera, depth, support):
+    """以同一规则核验店招和导览文字的中心与框内可见比例。"""
     from ..storefront_review import surface_matches
 
     checks = []
@@ -58,11 +64,15 @@ def depth_boxes(boxes, indices, sign, points, view, camera, depth, support):
                 center = int(measured[inside][radius == radius.min()].sum()) > unresolved
             checks.append(dict(index=i, projected=count, supported_lower_bound=lower,
                                center_supported=center, disputed=unresolved))
-    return confirmed_boxes(boxes, checks, sign)
+    return checks
+
+
+def supported_indices(checks):
+    return [item["index"] for item in checks if item["center_supported"] is True
+            and 0 <= item["projected"]/2 < item["supported_lower_bound"] <= item["projected"]]
 
 
 def confirmed_boxes(boxes, checks, sign):
     """只有中心与严格多数均有支持的框可参与额外配对。原判卷不受影响。"""
-    accepted = [item["index"] for item in checks if item["center_supported"] is True
-                and 0 <= item["projected"]/2 < item["supported_lower_bound"] <= item["projected"]]
+    accepted = supported_indices(checks)
     return dict(boxes=accepted, evidence=checks, strict=match_boxes(boxes, accepted, sign)["strict"])
