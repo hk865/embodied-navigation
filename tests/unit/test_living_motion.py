@@ -5,15 +5,23 @@ import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from embodied_navigation.simulation.street.living.anatomy import support_pair
 from embodied_navigation.simulation.street.living.bottle import PersonalBottle
 from embodied_navigation.simulation.street.living.handset import HandsetGrip
 from embodied_navigation.simulation.street.living.kinematics import blend, spin, transform_array
 from embodied_navigation.simulation.street.living.laces import elbow_point
-from embodied_navigation.simulation.street.living.motion import Drive, choose_clip, key_frame
+from embodied_navigation.simulation.street.living.motion import Drive, choose_clip, key_frame, transfer_phase
 from living_fixtures import read, world
 
 
 class LivingMotionTest(unittest.TestCase):
+    def test_support_vertex_is_not_selected_by_horizontal_speed(self):
+        vertices = np.array([[.1, 0., 0.], [0., 0., .05]])
+        tr = np.array([[0., 0., 0., 0., 0., 0., 1.], [0., 0., 0., 0., 0., 1., 0.]])
+        displacement, above = support_pair(vertices, tr, np.zeros(2))
+        self.assertAlmostEqual(displacement[0], .2)
+        self.assertEqual(above[0], 0.)
+
     def test_laces_limit_reach_without_stretching_or_reversing_the_elbow(self):
         start = np.zeros((3, 3))
         elbow = np.tile([.3, 0., 0.], (3, 1))
@@ -96,6 +104,19 @@ class LivingMotionTest(unittest.TestCase):
         self.assertEqual(choose_clip(d), "idle")
         self.assertEqual(choose_clip(Drive((0, 0, 0), 0, turn_rate=-1.)), "turn_right")
         self.assertEqual(choose_clip(Drive((0, 0, 0), 0, speed=1.6)), "brisk")
+
+    def test_changing_speed_keeps_the_same_foot_forward(self):
+        before, after = (5, 80, 2.67), (98, 75, 2.7)
+        d = Drive((0, 0, 0), 0., distance=57.3, speed=1.41)
+        phase = (27/80 - d.distance / before[2]) % 1.
+        new = transfer_phase("walk", "brisk", d.distance, phase, before, after)
+        self.assertAlmostEqual(key_frame("walk", d, *before, phase), 32.)
+        self.assertAlmostEqual(key_frame("brisk", d, *after, new), 136.)
+        old = "walk"
+        for speed in [1.35, 1.27] * 8:
+            old = choose_clip(Drive(d.position, 0., speed=speed), old)
+            self.assertEqual(old, "walk")
+        self.assertEqual(choose_clip(d, old), "brisk")
 
     def test_injury_has_variable_dwell_without_reversing_impact(self):
         def sample(seconds, duration):

@@ -16,6 +16,7 @@ from embodied_navigation.project import data_root, project_root
 from ..curation import outdoor_event, validate_event
 from ..launch import check_volume, git
 from ..rtx_audit import DEPTH, audit_native_bag, source_rows
+from .anatomy import verify_motion
 from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, startle_attribution
 from .qa import EMERGENCIES, alarms, category, grade, prompts, revisit, sheet
 from .visibility import MIN_PIXELS, freeze_probe, read_geometry, review_depth, review_lidar
@@ -331,7 +332,7 @@ def _inputs(run):
     with np.load(p / "motion_samples.npz", allow_pickle=False) as archive:
         samples = dict(archive)
     with np.load(p / "frames.npz", allow_pickle=False) as archive:
-        frames = {k: archive[k] for k in ("times", "bodies", "props", "robot", "labels")}
+        frames = {k: archive[k] for k in ("times", "bodies", "props", "robot", "labels", "root", "joints_t", "joints_q")}
     stamps = np.rint(samples["times"] * 1e9).astype("i8")
     if len(stamps) <= 1 or not (np.diff(stamps) == 5_000_000).all():
         raise ValueError("物理步缺失或不满足二百赫兹")
@@ -469,6 +470,7 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
     atomic_write_json(out / "manifest.json", receipt, ensure_ascii=False)
     layout = load_json(run / "config" / plan["layout"])
     geometry, surfaces = read_geometry(bank, director)
+    anatomy = verify_motion(bank, frames, director, geometry)
     sight, depth = review_depth(run, frames, motion, director, surfaces)
     phase = dict(depth=depth, lidar=review_lidar(run, motion, director, surfaces))
     box = next((j for j, prop in enumerate(director["props"]) if prop["kind"] == "box"), None)
@@ -479,7 +481,8 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
     rows = ledger.events(commands)
     checks = _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows, commands, phase,
                         submitted["reports"][0] if reports is not None else None)
-    checks.update(episode=plan["episode"], unconfirmed=ledger.unconfirmed, interruptions=ledger.interruptions,
+    checks.update(episode=plan["episode"], anatomy=anatomy,
+                  unconfirmed=ledger.unconfirmed, interruptions=ledger.interruptions,
                   interrupted_segments=len(ledger.interruptions),
                   interrupted_commands=len({(r["index"], r["command_s"]) for r in ledger.interruptions}))
     questions = sheet(rows, director["signs"], sight, checks["revisit"], motion, director)

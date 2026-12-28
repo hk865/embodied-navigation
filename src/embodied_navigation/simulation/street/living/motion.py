@@ -42,6 +42,8 @@ class Frame:
 
 # 循环段裁在真实脚峰之间。非循环段第三列是源角色朝向，单位为度。
 GAITS = {"walk": (0, 80), "slow": (32, 121), "brisk": (51, 126), "run": (56, 102), "carry": (37, 105)}
+# 各片段包含两个完整跨步周期。以下是在裁剪片段内量出的首次左足前伸峰值帧。
+LEFT_PEAK = {"walk": 27, "slow": 11, "brisk": 38, "run": 8, "carry": 8}
 CLIPS = {
     "idle": (0, 131, -87), "wave": (0, 95, -90), "watch": (0, 560, -90), "look": (0, 120, -90),
     "tired": (0, 345, -90), "lift": (270, 510, -161), "grip": (42, 120, 1),
@@ -174,18 +176,35 @@ def _hold(t, total, first, last, end):
     return float(np.interp(t, (0, a, b, b + (end - last) / 30), (0, first, last, end)))
 
 
-def choose_clip(d):
+def choose_clip(d, old=None):
     if d.action != "move":
         return d.action
     if d.speed < 0.085:
         if abs(d.turn_rate) > 0.52:
             return "turn_left" if d.turn_rate > 0 else "turn_right"
         return "idle"
+    # 在相邻步态间留出滞回，防止速度在分界线两侧抖动时不断从混合起点重启。
+    if old == "slow" and d.speed < .94:
+        return old
+    if old == "walk" and .76 <= d.speed < 1.39:
+        return old
+    if old == "brisk" and 1.19 <= d.speed < 1.95:
+        return old
+    if old == "run" and d.speed >= 1.73:
+        return old
     if d.speed < 0.85:
         return "slow"
     if d.speed < 1.29:
         return "walk"
     return "brisk" if d.speed < 1.84 else "run"
+
+
+def transfer_phase(old, new, distance, phase, old_range, new_range):
+    """以同一个左脚触地周期换算偏移，不能用两套步长分别对累计里程取模。"""
+    _, n, stride = old_range
+    _, m, next_stride = new_range
+    cycle = distance / stride + phase - LEFT_PEAK[old] / n
+    return (cycle + LEFT_PEAK[new] / m - distance / next_stride) % 1.
 
 
 def key_frame(tag, d, offset, length, stride, phase):
@@ -221,23 +240,36 @@ class MotionGraph:
         self.models = models
         self.ids = np.array([bank.models.index(name) for name in models])
         self.phases = phases
-        self.tags = [""] * len(models)
+        self.gait_phase = list(phases)
+        self.crossfade = {}
+        self.tags = [(None, False, "")] * len(models)
         self.start = np.zeros(len(models))
         self.duration = transition_s
         self.previous = None
         self.rig = bank.rig
 
+    def _arm(self, tag):
+        arm = self.rig.arms["L"]
+        return arm if tag in ("phone", "portrait") else arm + self.rig.arms["R"]
+
     def evaluate(self, seconds, drives):
         frames, keys, overlays, samples = [], [], [], []
         for i, (model, d) in enumerate(zip(self.models, drives)):
-            tag = choose_clip(d)
+            old = self.tags[i][0]
+            tag = choose_clip(d, old)
             if tag == "carry" and d.speed < .085:
                 tag = "lift"
             reverse = tag == "place"
             if reverse:
                 tag = "grip"
             info = self.bank.ranges[model, tag]
-            frame = key_frame(tag, d, *info, self.phases[i])
+            if tag != old:
+                self.crossfade.pop(i, None)
+                if tag in GAITS and old in GAITS:
+                    previous = self.bank.ranges[model, old]
+                    self.crossfade[i] = (old, previous, self.gait_phase[i])
+                    self.gait_phase[i] = transfer_phase(old, tag, d.distance, self.gait_phase[i], previous, info)
+            frame = key_frame(tag, d, *info, self.gait_phase[i] if tag in GAITS else self.phases[i])
             frames.append(2 * info[0] + info[1] - frame if reverse else frame)
             keys.append((tag, reverse, d.overlay))
             if d.overlay:
@@ -248,9 +280,7 @@ class MotionGraph:
             # 手部特写也按相同的浮点帧插值，避免握持道具每隔几步跳动一次。
             ot, oq = self.bank.sample(self.ids[overlays], np.asarray(samples))
             for j, i in enumerate(overlays):
-                arm = self.rig.arms["L"]
-                if drives[i].overlay not in ("phone", "portrait"):
-                    arm = arm + self.rig.arms["R"]
+                arm = self._arm(drives[i].overlay)
                 q[i, arm], t[i, arm] = oq[j, arm], ot[j, arm]
             # 蹲姿拍摄时躯干已经向前屈曲，肩带转回拍摄朝向，避免把相机对准地面。
             crouch = [j for j, i in enumerate(overlays) if drives[i].overlay == "portrait" and drives[i].action == "bend"]
@@ -266,6 +296,7 @@ class MotionGraph:
             q[np.ix_(devices, grip.indices)] = grip.fingers[self.ids[devices]]
         if self.previous is None:
             self.origins = t.copy(), q.copy()
+            self.start.fill(seconds - self.duration)
         else:
             for i, (key, old) in enumerate(zip(keys, self.tags)):
                 if key != old:
@@ -273,6 +304,22 @@ class MotionGraph:
                     self.origins[0][i] = self.previous[0][i]
                     self.origins[1][i] = self.previous[1][i]
             x = np.minimum(1., (seconds - self.start) / self.duration).astype(np.float32)[:, None, None]
+            if self.crossfade:
+                # 两个步态同时按当前里程推进。把旧步态冻在原地会让支撑足跟着机体向前滑。
+                old_frames = {}
+                for i, (tag, info, phase) in list(self.crossfade.items()):
+                    if x[i, 0, 0] >= 1.:
+                        del self.crossfade[i]
+                    else:
+                        old_frames[i] = key_frame(tag, drives[i], *info, phase)
+                if old_frames:
+                    rows = list(old_frames)
+                    a, b = self.bank.sample(self.ids[rows], np.array(list(old_frames.values())))
+                    for j, i in enumerate(rows):
+                        if drives[i].overlay and drives[i].overlay == self.tags[i][2]:
+                            arm = self._arm(drives[i].overlay)
+                            a[j, arm], b[j, arm] = t[i, arm], q[i, arm]
+                    self.origins[0][rows], self.origins[1][rows] = a, b
             w = x * x * (3. - 2. * x)
             t = self.origins[0] * (1 - w) + t * w
             q = blend(self.origins[1], q, w)
