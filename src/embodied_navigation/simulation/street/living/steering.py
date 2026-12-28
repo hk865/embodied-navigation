@@ -148,6 +148,29 @@ def solve_velocity(preferred, maximum, constraints):
     return value
 
 
+def sweep_fraction(start, displacement, radius=.60):
+    """最后一道机械接触约束，不用于视觉决策。投影到两人连线，按比例限幅向内分量。
+
+    沿原轨段缩短动作不会增加对静态墙体的侵入，任一中间时刻的间距也不小于轴向投影。
+    """
+    change = np.asarray(displacement)
+    delta = start[None, :, :] - start[:, None, :]
+    distance = np.linalg.norm(delta, axis=-1)
+    ii, jj = np.nonzero(np.triu(distance < radius + 2 * np.linalg.norm(change, axis=1).max(), 1))
+    weight = np.ones(len(start))
+    if not len(ii):
+        return weight
+    d = distance[ii, jj]
+    normal = delta[ii, jj] / np.maximum(d[:, None], 1.e-8)
+    first = np.einsum("ij,ij->i", change[ii], normal)
+    second = np.einsum("ij,ij->i", -change[jj], normal)
+    inward = np.maximum(first, 0.) + np.maximum(second, 0.)
+    frac = np.maximum(0., d - radius) / np.maximum(inward, 1.e-9)
+    np.minimum.at(weight, ii, np.where(first > 0., frac, 1.))
+    np.minimum.at(weight, jj, np.where(second > 0., frac, 1.))
+    return weight
+
+
 def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=False):
     """决策器给目标，社会力给偏好，互惠约束给速度。静态结构和机器狗不承担互惠义务。"""
     at = person.xy

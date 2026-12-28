@@ -119,8 +119,9 @@ class MotionBank:
         contact = self.ranges[self.models[0], "grip"]
         mid = contact[0] + contact[1] // 2
         pose = self.rig.world(self.t[:, mid], self.q[:, mid])
-        palms = pose[:, :, :2, 3][:, self.rig.hands].mean(axis=1)
-        self.reach = dict(zip(self.models, palms))
+        palms = pose[:, :, :3, 3][:, self.rig.hands].mean(axis=1)
+        self.reach = dict(zip(self.models, palms[:, :2]))
+        self.grip_height = dict(zip(self.models, palms[:, 2]))
 
     def sample(self, model_indices, frames):
         i = np.floor(frames).astype(int)

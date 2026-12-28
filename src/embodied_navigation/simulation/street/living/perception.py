@@ -111,6 +111,10 @@ class Visibility:
         body = candidates[:count]
         return not body.any() or not intersects(eye, point, self.lo[body], self.hi[body]).any()
 
+    def adjacent(self, a, b):
+        """近身挤压可被遮住眼睛的人感知，但不能穿过实墙。"""
+        return not intersects(a, b, self.static[:, 0], self.static[:, 1]).any()
+
 
 @dataclass
 class Percept:
@@ -136,7 +140,7 @@ class Sense:
         self.acquisitions = np.zeros(n, dtype=int)
         self.near_ticks = np.zeros(n, dtype=int)
 
-    def sample(self, now, people, heads, axes, hips, robot, bus, clear):
+    def sample(self, now, people, heads, axes, hips, robot, bus, clear, adjacent=None):
         cfg = self.spec["perception"]
         reflex = self.spec["reflex"]
         targets = np.vstack([robot.xyz, *(v.xyz for v in bus.images), hips])
@@ -184,7 +188,10 @@ class Sense:
             norm = np.linalg.norm(hips[:, :2] - hips[i, :2], axis=1)
             near_body = (norm <= 1.2) | ((zone[offset:] > 0) & (norm <= 4.5))
             for j in np.flatnonzero(near_body):
-                if i != j and clear(i, int(j), eye, hips[j]):
+                if i == j:
+                    continue
+                squeezed = norm[j] <= 1.2 and adjacent is not None and adjacent(hips[i], hips[j])
+                if squeezed or clear(i, int(j), eye, hips[j]):
                     reading.neighbors.append(int(j))
             frames.append(reading)
         return frames

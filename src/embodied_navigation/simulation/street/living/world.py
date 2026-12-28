@@ -8,13 +8,14 @@ import numpy as np
 
 from embodied_navigation.common.geometry.rigid import wrap_angle
 
+from ..patrol_metrics import closest_approach
 from .activities import Activities
 from .citizens import Intent, spawn
 from .motion import Drive
 from .perception import Sense, StimulusBus
 from .reaction import encounter, face, reflex, witness
 from .schedule import Schedule
-from .steering import Network, left, normalize, steer
+from .steering import Network, left, normalize, steer, sweep_fraction
 
 
 class LivingWorld:
@@ -44,9 +45,16 @@ class LivingWorld:
     def items(self):
         return self.activities.items
 
-    def announce(self, kind, person, cause, subject=None):
+    def announce(self, kind, person, cause, subject=None, *, seen=None):
         self.log.append(dict(kind=kind, index=person.index, sim_time_s=round(self.time, 5), cause=cause,
                              subject=subject, xyz_m=[*map(float, person.xy), self.net.height(person.xy)]))
+        if kind == "social_startle_penalty":
+            delta = seen.dog.xyz[:2] - person.xy
+            radial = -float(seen.dog.velocity[:2] @ delta) / max(seen.dog_distance, 1.e-9)
+            alternative = float(closest_approach(delta, -person.velocity, .62))
+            self.log[-1].update(perceived_dog_speed_mps=seen.dog.speed, dog_closing_mps=radial,
+                                dog_distance_m=seen.dog_distance, ttc_s=seen.ttc if math.isfinite(seen.ttc) else None,
+                                ttc_if_dog_still_s=alternative if math.isfinite(alternative) else None)
         if kind == "assistance" and subject is not None and subject >= 0:
             target = self.people[subject]
             target.assisted_at = min(target.assisted_at, self.time)
@@ -175,17 +183,18 @@ class LivingWorld:
                                 action, elapsed, intent.duration, p.look, p.down, overlay, p.heading_rate))
         return result
 
-    def decide(self, now, robot, heads, axes, hips, clear):
+    def decide(self, now, robot, heads, axes, hips, clear, adjacent=None):
         self.time = now
         self.bus.begin(now)
         self.activities.advance(robot)
         self.activities.broadcast(now, heads, hips)
-        seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear)
+        seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear, adjacent)
         self.observed = seen
         self.intents = [self._choose(p, s) for p, s in zip(self.people, seen)]
         for p, d in zip(self.people, self.intents):
             p.anchored = d.goal is None
         velocities = [self._policy(p, d, s) for p, d, s in zip(self.people, self.intents, seen)]
-        for p, d, v, s in zip(self.people, self.intents, velocities, seen):
-            self._integrate(p, d, v, s)
+        fractions = sweep_fraction(np.array([p.xy for p in self.people]), np.array(velocities) * self.dt)
+        for p, d, v, s, ratio in zip(self.people, self.intents, velocities, seen, fractions):
+            self._integrate(p, d, v * ratio, s)
         return self.drives(now + self.dt)

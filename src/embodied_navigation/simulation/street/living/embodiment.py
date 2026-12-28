@@ -11,6 +11,7 @@ from ..rigging import bind
 from ..storefront_cast import create_parcel
 from .citizens import NpcArchetype
 from .kinematics import transform_array
+from .steering import bearing
 
 
 def author_skins(stage, assets, bank, models):
@@ -100,6 +101,7 @@ class Embodiment:
         self.world = world
         self.rig = bank.rig
         self.models = [p.model for p in world.people]
+        self.grip_offsets = {}
         self.skins = author_skins(stage, assets, bank, self.models)
         commit_skins(self.skins, frame)
         # 在渲染器挂接前把通道声明为时变，固定默认值只用于舞台静态检查。
@@ -133,6 +135,13 @@ class Embodiment:
                 UsdPhysics.MassAPI.Apply(prop.GetPrim()).CreateMassAttr(1.65)
             else:
                 item.xyz[2] = world.net.height(item.xyz) + .35 + size[2]/2
+                # 以接触瞬间掌心相对包中心的差值为固定握持偏移，跨路缘也不重算。
+                for p in world.people:
+                    if p.home == key:
+                        x, y = bank.reach[p.model]
+                        root_xy = item.xyz[:2] + x*bearing(item.yaw) + y*bearing(item.yaw + math.pi/2)
+                        contact_z = world.net.height(root_xy) + bank.grip_height[p.model]
+                        self.grip_offsets[p.index] = item.xyz[2] - contact_z
             self.extents.append(size.tolist())
             self.paths.append(path)
             ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
@@ -156,6 +165,8 @@ class Embodiment:
                 delta = pair[0] - pair[1]
                 yaw = math.atan2(delta[1], delta[0])
                 center = pair.mean(axis=0)
+                if item.kind == "bag":
+                    center[2] += self.grip_offsets[item.holder]
             else:
                 center, yaw = item.xyz, item.yaw - math.pi / 2
             objects.append([*center, 0., 0., math.sin(yaw/2), math.cos(yaw/2)])

@@ -34,7 +34,7 @@ def reflex(p, seen, now, network, announce):
         p.step_aside = _escape(p, seen.dog, network, True)
         signed = float(left(bearing(p.yaw)) @ (p.step_aside - p.xy))
         p.flinch = ("left" if signed > 0 else "right") if abs(signed) > .35 else "back"
-        announce("social_startle_penalty", p, seen.channel)
+        announce("social_startle_penalty", p, seen.channel, seen=seen)
     if now > p.startled_until + 1.2 and seen.dog_distance > 1.9:
         p.startled_clear = True
     if now < p.startled_until:

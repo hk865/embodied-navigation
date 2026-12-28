@@ -160,10 +160,9 @@ class Crowd:
         matrices = self.frame.matrices
         self.vis.update(matrices[:, self.rig.part_ids])
         drive = self.world.decide(self.now, self.robot, matrices[:, self.rig.head, :3, 3],
-                                  self.frame.gaze, matrices[:, self.rig.hip, :3, 3], self.vis.clear)
+                                  self.frame.gaze, matrices[:, self.rig.hip, :3, 3], self.vis.clear, self.vis.adjacent)
         self._flush()
-        # 在第十八步观测并决定下一周期。该决定已确定后续一百毫秒的整段动作。
-        # 第十九步锁存整段末姿态，第二十步实测并存档该时刻的真实姿态。
+        # 根据实测队列选择决策时刻。锁存下一周期的末姿态，存档时仍取同一物理步的真实姿态。
         queue = []
         exposure = self.stride - self.lead
         last = 0
