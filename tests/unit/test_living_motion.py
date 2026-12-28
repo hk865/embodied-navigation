@@ -6,12 +6,42 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.simulation.street.living.bottle import PersonalBottle
+from embodied_navigation.simulation.street.living.handset import HandsetGrip
 from embodied_navigation.simulation.street.living.kinematics import blend, spin, transform_array
+from embodied_navigation.simulation.street.living.laces import elbow_point
 from embodied_navigation.simulation.street.living.motion import Drive, choose_clip, key_frame
 from living_fixtures import read, world
 
 
 class LivingMotionTest(unittest.TestCase):
+    def test_laces_limit_reach_without_stretching_or_reversing_the_elbow(self):
+        start = np.zeros((3, 3))
+        elbow = np.tile([.3, 0., 0.], (3, 1))
+        finger = elbow + [0., .25, 0.]
+        pole = np.tile([.0, 1., .0], (3, 1))
+        goal = np.array([[.4, 0., 0.], [.8, .1, 0.], [-.01, 0., 0.]])
+        mid, end = elbow_point(start, elbow, finger, goal, pole)
+        np.testing.assert_allclose(np.linalg.norm(mid, axis=1), .3)
+        np.testing.assert_allclose(np.linalg.norm(end - mid, axis=1), .25)
+        np.testing.assert_allclose(end[0], goal[0])
+        self.assertTrue(np.all(mid[:, 1] > 0.))
+        self.assertLess(np.linalg.norm(end[1]), .55)
+        self.assertGreater(np.linalg.norm(end[2]), .05)
+        for duration in (4., 5., 6.):
+            down = Drive((0, 0, 0), 0., elapsed=duration/2, duration=duration)
+            self.assertTrue(26 < key_frame("laces", down, 0, 145, 0, 0.) < 116)
+
+    def test_device_offset_uses_actor_order_and_model_size(self):
+        hands = HandsetGrip.__new__(HandsetGrip)
+        hands.wrist = 1
+        hands.offset = np.array([[.04, .08, .03], [.04, .095, .02]])
+        poses = np.tile(np.eye(4), (3, 2, 1, 1))
+        poses[2, 1, :3, :3] = Rotation.from_rotvec([0., 0., np.pi/2]).as_matrix()
+        poses[2, 1, :3, 3] = [1., 2., 3.]
+        a, b = hands.targets(poses, [2, 0], [1, 0])
+        np.testing.assert_allclose(a[:3], [.905, 2.04, 3.02], atol=1e-6)
+        np.testing.assert_allclose(b[:3], hands.offset[0])
+
     def test_outfit_is_seeded_and_does_not_change_the_actor_count_prefix(self):
         def descriptions(n, seed):
             descriptions = read("living_motion")["models"]

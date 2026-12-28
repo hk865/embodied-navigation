@@ -156,7 +156,7 @@ class LivingWorld:
         # 超出颈部转角时将声源和视线合成一个转身目标，每个决策步只积分一次。
         if (focus is not None and speed < .05 and intent.layer != "reflex"
                 and (searching or goal_yaw is None) and abs(wrap_angle(focus - p.yaw)) > 1.02
-                and intent.pose != "retrieve" and not self.activities.priority(p)):
+                and intent.label not in ("pick_self", "shoe") and not self.activities.priority(p)):
             goal_yaw = focus
         change = wrap_angle(goal_yaw - p.yaw) if goal_yaw is not None else 0.
         turn = 3.65 if intent.layer == "reflex" else 2.37
@@ -171,9 +171,11 @@ class LivingWorld:
         p.energy = max(0., min(1., p.energy - step * (.027 - .019 * p.traits.stamina)
                                + (.082 * dt if intent.label == "seated" else 0.)))
         offset = wrap_angle(focus - p.yaw) if focus is not None else 0.
+        if p.phone_active and focus is None:
+            offset = .25
         target = min(.96, max(-.96, offset))
         p.look += max(-.31, min(.31, target - p.look))
-        pitch = .47 if p.phone_active else (.20 if focus is not None else 0.)
+        pitch = .56 if p.phone_active else (.20 if focus is not None else 0.)
         if intent.label == "watch_time":
             pitch = .44
         p.down += max(-.12, min(.12, pitch - p.down))
@@ -182,6 +184,8 @@ class LivingWorld:
         result = []
         for p, intent in zip(self.people, self.intents):
             action, overlay = intent.pose, intent.overlay
+            if intent.label == "shoe":
+                action = "laces"
             if intent.label in ("chat", "greet", "beckon") and action == "wave":
                 if intent.label == "chat" and p.index % 2:
                     action = "point"
@@ -189,6 +193,8 @@ class LivingWorld:
                     action = "signal"
             if intent.label == "inspect":
                 overlay = "portrait"
+            if intent.label == "browse" and p.has_device and now is not None and now - p.label_since > 1.:
+                action, overlay = "lean", "portrait"
             if p.phone_active and action in ("move", "idle"):
                 overlay = "phone"
             held = next((i for i in self.items.values() if i.holder == p.index), None)
@@ -198,8 +204,12 @@ class LivingWorld:
                 action = "carry" if action == "move" else "lift"
                 overlay = ""
             elapsed = max(0., (self.time if now is None else now) - p.label_since)
+            down = p.down
+            if intent.label == "inspect":
+                # 俯身动作原本在低头看地。下蹲期间抬头看向所拍对象，起身时解除补偿。
+                down -= .68 * np.clip(min(elapsed, intent.duration - elapsed) / .9, 0., 1.)
             result.append(Drive((*p.xy, self.net.height(p.xy)), p.yaw, math.hypot(*p.velocity), p.covered,
-                                action, elapsed, intent.duration, p.look, p.down, overlay, p.heading_rate))
+                                action, elapsed, intent.duration, p.look, down, overlay, p.heading_rate, p.has_device))
         return result
 
     def decide(self, now, robot, heads, axes, hips, clear, adjacent=None):

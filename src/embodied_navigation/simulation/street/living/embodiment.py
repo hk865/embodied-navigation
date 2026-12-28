@@ -10,8 +10,7 @@ from ..body_collision import create_hull
 from ..rigging import bind
 from ..storefront_cast import create_parcel
 from .bottle import PersonalBottle
-from .citizens import NpcArchetype
-from .kinematics import transform_array
+from .handset import create_device
 from .steering import bearing
 
 
@@ -59,41 +58,12 @@ def commit_skins(attrs, frame, time_code=None, displacement=None):
             rot.Set(Vt.QuatfArray.FromNumpy(rotations[i]), sample)
 
 
-def _handset(stage, path):
-    """按米制作圆角手持设备。机身与亮屏分别着色，轮廓同时用于接触。"""
-    from pxr import UsdGeom, UsdPhysics
-
-    device = UsdGeom.Xform.Define(stage, path)
-    outline = []
-    for i, (x, z) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1))):
-        for theta in np.linspace(i * np.pi / 2, (i + 1) * np.pi / 2, 6):
-            outline.append((.028*x + .009*np.cos(theta), .068*z + .009*np.sin(theta)))
-    n = len(outline)
-    for k, (name, scale, color) in enumerate((("Case", 1., (.012, .016, .02)), ("Screen", .91, (.31, .58, .75)))):
-        part = UsdGeom.Mesh.Define(stage, path + "/" + name)
-        vertices = [(x * scale, y, z * scale) for y in (-.005 - .0005*k, .005 + .0005*k) for x, z in outline]
-        ids = list(range(n)) + list(reversed(range(n, 2*n)))
-        for j in range(n):
-            m = (j+1) % n
-            ids.extend([m, j, j+n, m+n])
-        part.CreateSubdivisionSchemeAttr("none")
-        part.CreatePointsAttr(vertices)
-        part.CreateFaceVertexCountsAttr([n, n] + [4]*n)
-        part.CreateFaceVertexIndicesAttr(ids)
-        part.CreateDisplayColorAttr([color])
-        if not k:
-            UsdPhysics.CollisionAPI.Apply(part.GetPrim())
-            UsdPhysics.MeshCollisionAPI.Apply(part.GetPrim()).CreateApproximationAttr("convexHull")
-    UsdPhysics.RigidBodyAPI.Apply(device.GetPrim()).CreateKinematicEnabledAttr(True)
-    return device, np.array([.074, .011, .154])
-
-
 def create_prop(stage, path, assets, kind):
     """在线场景与独立复播共用相同的握持物尺寸和模型中心。"""
     from pxr import Usd, UsdGeom, UsdPhysics
 
     if kind == "phone":
-        return _handset(stage, path)
+        return create_device(stage, path)
     name, scale = {"bag": ("SM_MedicalBag_01a.usd", .334), "box": ("SM_MedicalBox_01g.usd", .58),
                    "bottle": ("SM_BottleA.usd", 1.)}[kind]
     prop, size = create_parcel(stage, path, assets / "indoor/Isaac/Environments/Hospital/Props" / name, scale)
@@ -163,13 +133,15 @@ class Embodiment:
             self.paths.append(path)
             ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
         for p in world.people:
-            if p.role in (NpcArchetype.PHONE, NpcArchetype.CURIOUS) or p.assignment == "photo":
+            if p.has_device:
                 path = self.root + f"/T{p.index:03d}"
                 prop, size = create_prop(stage, path, assets, "phone")
                 self.paths.append(path)
                 self.devices.append(p.index)
                 self.extents.append(size.tolist())
                 ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
+        self.grip = bank.handset
+        self.hand_models = [bank.models.index(self.models[i]) for i in self.devices]
         self.bottles = {}
         for p in world.people:
             if p.carries_bottle:
@@ -197,9 +169,7 @@ class Embodiment:
                 center, yaw = item.xyz, item.yaw - math.pi / 2
             objects.append([*center, 0., 0., math.sin(yaw/2), math.cos(yaw/2)])
         if self.devices:
-            matrices = frame.matrices[self.devices, self.rig.hands[0]].copy()
-            matrices[:, :3, 3] += .043 * matrices[:, :3, 1]
-            objects.extend(transform_array(matrices))
+            objects.extend(self.grip.targets(frame.matrices, self.devices, self.hand_models))
         for i, bottle in self.bottles.items():
             objects.append(bottle.target(frame.palms[i, 0], drives[i] if drives else None, seconds))
         return np.vstack([frame.hulls.reshape(-1, 7), np.asarray(objects, np.float32)])

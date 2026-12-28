@@ -135,6 +135,10 @@ class Citizen:
         return self.role == NpcArchetype.PHONE and not self.label.startswith("flinch")
 
     @property
+    def has_device(self):
+        return self.role in (NpcArchetype.PHONE, NpcArchetype.CURIOUS) or self.assignment == "photo"
+
+    @property
     def carries_bottle(self):
         return (self.assignment in ("pick_self", "rest", "line") or
                 (self.assignment == "ambient" and self.role in (NpcArchetype.TOURIST, NpcArchetype.ELDER)))

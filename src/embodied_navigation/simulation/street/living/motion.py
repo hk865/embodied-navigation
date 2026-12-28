@@ -6,9 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
+from .handset import HandsetGrip, viewing_angle
 from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
+from .laces import lace_clip
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class Drive:
     pitch: float = 0.
     overlay: str = ""
     turn_rate: float = 0.
+    device: bool = False
 
 
 @dataclass
@@ -44,7 +48,7 @@ CLIPS = {
     "bend": (13, 77, -123), "chair": (96, 339, 90), "kneel": (113, 423, 90),
     "fall": (55, 245, -90), "left": (76, 110, -90), "right": (74, 108, -90),
     "back": (96, 129, -96), "turn_left": (276, 320, 108), "turn_right": (195, 240, -163),
-    "phone": (50, 83, -43),
+    "phone": (36, 49, -43),
     "portrait": (112, 134, -43), "retrieve": (650, 725, -43),
     "lean": (0, 66, -90), "point": (0, 99, -93), "signal": (0, 95, 94),
 }
@@ -116,6 +120,8 @@ class MotionBank:
                     t, q, stride = _track(source, tag)
                     if tag == "idle":
                         idle_t, idle_q = t, q
+                    if tag in ("phone", "portrait"):
+                        viewing_angle(self.rig, q, tag)
                     if tag == "look":
                         # 张望片段只给头颈有效运动，其他关节为展开的绑定姿态。
                         # 保留待机的躯干、双臂和双足，将张望的局部旋转叠到头颈子树。
@@ -128,12 +134,20 @@ class MotionBank:
                     part_q.append(q)
                     self.ranges[name, tag] = (start, len(t) - 1, stride)
                     start += len(t)
+                    if tag == "bend":
+                        shoe_t, shoe_q = lace_clip(self.rig, t, q)
+                        self.ranges[name, "laces"] = (start, len(shoe_t) - 1, 0.)
+                        part_t.append(shoe_t)
+                        part_q.append(shoe_q)
+                        start += len(shoe_t)
                 translations.append(np.concatenate(part_t))
                 rotations.append(np.concatenate(part_q))
         if geometry_only:
             return
         self.t = np.stack(translations)
         self.q = np.stack(rotations)
+        index = self.ranges[self.models[0], "phone"][0] + 4
+        self.handset = HandsetGrip(self.rig, self.t[:, index], self.q[:, index])
         # 双手触物帧按具体骨架求工作距离，衣着和身高变化时不共用一套腕部外参。
         contact = self.ranges[self.models[0], "grip"]
         mid = contact[0] + contact[1] // 2
@@ -178,8 +192,8 @@ def key_frame(tag, d, offset, length, stride, phase):
     t = d.elapsed
     if tag in GAITS:
         return offset + (d.distance / stride + phase) % 1 * length
-    if tag in ("bend", "kneel", "chair"):
-        held = {"bend": (26, 35), "kneel": (39, 246), "chair": (41, 196)}[tag]
+    if tag in ("bend", "kneel", "chair", "laces"):
+        held = {"bend": (26, 35), "kneel": (39, 246), "chair": (41, 196), "laces": (26, 116)}[tag]
         frame = _hold(t, d.duration, *held, length)
     elif tag == "grip":
         frame = length * min(1., t / d.duration)
@@ -190,7 +204,8 @@ def key_frame(tag, d, offset, length, stride, phase):
     elif tag in ("left", "right", "back"):
         frame = length * min(1., t / max(d.duration, .5))
     elif tag in ("idle", "lift", "tired", "phone", "portrait", "lean", "watch", "look"):
-        frame = length - abs((t * 30 + phase * length) % (2 * length) - length)
+        rate = 6 if tag in ("phone", "portrait") else 30
+        frame = length - abs((t * rate + phase * length) % (2 * length) - length)
     elif tag.startswith("turn_"):
         frame = (t * 30) % length
     else:
@@ -237,6 +252,18 @@ class MotionGraph:
                 if drives[i].overlay not in ("phone", "portrait"):
                     arm = arm + self.rig.arms["R"]
                 q[i, arm], t[i, arm] = oq[j, arm], ot[j, arm]
+            # 蹲姿拍摄时躯干已经向前屈曲，肩带转回拍摄朝向，避免把相机对准地面。
+            crouch = [j for j, i in enumerate(overlays) if drives[i].overlay == "portrait" and drives[i].action == "bend"]
+            if crouch:
+                rows = [overlays[j] for j in crouch]
+                joint = self.rig.arms["L"][0]
+                local = self.rig.parent_orientation(q[rows], joint)
+                target = self.rig.parent_orientation(oq[crouch], joint) * Rotation.from_quat(oq[crouch, joint])
+                q[rows, joint] = (local.inv() * Rotation.from_euler("y", .31) * target).as_quat()
+        devices = [i for i, d in enumerate(drives) if d.device]
+        if devices:
+            grip = self.bank.handset
+            q[np.ix_(devices, grip.indices)] = grip.fingers[self.ids[devices]]
         if self.previous is None:
             self.origins = t.copy(), q.copy()
         else:

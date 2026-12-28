@@ -34,7 +34,7 @@ def _drive(a, b, fraction, remaining):
     return Drive(tuple(lerp(x, y) for x, y in zip(a.position, b.position)),
                  a.yaw + wrap_angle(b.yaw - a.yaw) * fraction, b.speed, lerp(a.distance, b.distance),
                  b.action, max(0., b.elapsed - remaining), b.duration, lerp(a.look, b.look), lerp(a.pitch, b.pitch),
-                 b.overlay, b.turn_rate)
+                 b.overlay, b.turn_rate, b.device)
 
 
 def interpolate(a, b, steps):

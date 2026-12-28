@@ -73,16 +73,21 @@ class Rig:
             out[..., children, :, :] = out[..., parents, :, :] @ out[..., children, :, :]
         return out
 
-    def direct_gaze(self, t, q, heading_delta, down):
-        """将绕世界竖轴的扫视和绕头部自身右轴的俯仰拆分到颈、头。"""
+    def parent_orientation(self, q, joint):
+        """只累计目标关节上游的旋转，不重复解算全部一百零一块骨骼。"""
         chain = []
-        i = self.neck
+        i = joint
         while i >= 0:
             chain.append(i)
             i = self.parents[i]
         r = Rotation.from_quat(q[:, chain[-1]])
         for i in reversed(chain[1:-1]):
             r = r * Rotation.from_quat(q[:, i])
+        return r
+
+    def direct_gaze(self, t, q, heading_delta, down):
+        """将绕世界竖轴的扫视和绕头部自身右轴的俯仰拆分到颈、头。"""
+        r = self.parent_orientation(q, self.neck)
         gaze = np.zeros((len(t), 3))
         gaze[:, 2] = heading_delta
         tilt = np.zeros_like(gaze)
