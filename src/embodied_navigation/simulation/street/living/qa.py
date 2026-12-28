@@ -52,7 +52,8 @@ def alarms(events, reports, horizon_s, grace_s=5.):
                                  from_visibility_s=t-event["first_unoccluded_visible_s"]))
         else:
             overlaps = [e["event_id"] for e in events if e["ground_truth_category"] == "hard_negative_benign"
-                        and e["first_unoccluded_visible_s"] is not None and e["first_unoccluded_visible_s"] <= t <= e["end_s"]]
+                        and e["first_unoccluded_visible_s"] is not None and e["first_unoccluded_visible_s"] <= t <= e["end_s"]
+                        and not (e.get("end_exclusive") and t == e["end_s"])]
             errors.append(dict(category=r["category"], sim_time_s=t, coincident_negatives=overlaps))
     missed = [e["event_id"] for e in visible if e["event_id"] not in used]
     result.update(matched=accepted, false_alarms=errors, missed_ids=missed, grace_s=grace_s,
@@ -73,8 +74,9 @@ def revisit(events, motion, sight):
         dist = np.linalg.norm(motion["robot"][:, :2] - anchor[:2], axis=1)
         lifted = e["physical_onset_s"]
         departed = motion["times"] >= e["departure_s"]
-        times = sight["stamp_ns"]/1e9
-        seen = (sight["prop_pixels"][:, j] >= MIN_PIXELS) & (times >= 0) & (times < lifted)
+        times = sight["times"]
+        exposed = sight["stamp_ns"] >= 0
+        seen = (sight["prop_pixels"][:, j] >= MIN_PIXELS) & exposed & (times < lifted)
         first = np.flatnonzero(seen)
         away = np.flatnonzero((dist > 8.) & (motion["times"] > (float(times[first[0]]) if first.size else 0.)))
         near = np.flatnonzero(dist <= 5.)
@@ -88,7 +90,7 @@ def revisit(events, motion, sight):
                     returned = float(motion["times"][arrivals[0]])
         verified = None
         if returned is not None and first.size:
-            cleared = np.flatnonzero((times >= returned) & (sight["clear_pixels"][:, j] >= MIN_PIXELS))
+            cleared = np.flatnonzero(exposed & (times >= returned) & (sight["clear_pixels"][:, j] >= MIN_PIXELS))
             if cleared.size:
                 verified = float(times[cleared[0]])
         result.append(dict(event_id=e["event_id"], first_near_s=start, near_m=5., departure_m=8.,

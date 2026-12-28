@@ -46,6 +46,7 @@
     "first_reported_s": {"$ref":"#/$defs/time_nullable"},
     "departure_s": {"$ref":"#/$defs/time_nullable"},
     "end_s": {"$ref":"#/$defs/time"},
+    "end_exclusive": {"type":"boolean","description":"动作切换的边界属于下一个动作，采集截断时才包含末帧。"},
     "outcome": {"$ref":"#/$defs/word"},
     "outcome_s": {"$ref":"#/$defs/time_nullable"},
     "outcome_first_visible_s": {"$ref":"#/$defs/time_nullable"},
@@ -56,16 +57,20 @@
     "frame_index": {"$ref":"#/$defs/integer"},
     "visibility": {"enum":["surface_depth","no_depth_evidence"]},
     "visible_evidence_ref": {"$ref":"#/$defs/word_nullable"},
+    "visible_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
+    "outcome_source_stamp_ns": {"$ref":"#/$defs/index_nullable"},
     "support_pixels": {"$ref":"#/$defs/integer"}
   },
   "if": {"properties": {"visibility": {"const": "surface_depth"}}},
   "then": {"properties": {
     "first_unoccluded_visible_s": {"type":"number"}, "first_visible_s": {"type":"number"},
-    "visible_evidence_ref": {"type":"string"}, "support_pixels":{"minimum":25}
+    "visible_evidence_ref": {"type":"string"}, "visible_source_stamp_ns":{"type":"integer"},
+    "support_pixels":{"minimum":25}
   }},
   "else": {"properties": {
     "first_unoccluded_visible_s": {"type":"null"}, "first_visible_s": {"type":"null"},
-    "visible_evidence_ref": {"type":"null"}, "support_pixels":{"const":0}
+    "visible_evidence_ref": {"type":"null"}, "visible_source_stamp_ns":{"type":"null"},
+    "support_pixels":{"const":0}
   }},
   "$defs": {
     "word": {"type":"string","minLength":1},

@@ -35,18 +35,20 @@ def _commands(rows, frames):
         mask = frames["labels"] == label
         for f, i in zip(*np.nonzero(mask & ~np.vstack([np.zeros_like(mask[:1]), mask[:-1]]))):
             t = float(frames["times"][f])
-            if not any(r["index"] == i and r["kind"] == label and abs(r["sim_time_s"]-t) <= .11 for r in rows):
+            previous = float(frames["times"][f-1]) if f else -np.inf
+            if not any(r["index"] == i and r["kind"] == label and previous <= r["sim_time_s"] < t for r in rows):
                 events.append(dict(index=int(i), kind=label, sim_time_s=t, cause="observed_state", subject=None))
     return sorted(events, key=lambda r: r["sim_time_s"])
 
 
 def _label_end(frames, actor, t, last):
+    """结束帧已经是下一状态，须排除。仅因采集截止而结束时，保留最后一幅有效曝光。"""
     labels = frames["labels"][:, actor]
-    i = int(np.searchsorted(frames["times"], t + 1e-7))
+    i = int(np.searchsorted(frames["times"], t - 1e-7))
     if i >= len(labels):
-        return last
+        return last, False
     k = _first(labels != labels[i], i+1, len(labels))
-    return float(frames["times"][k]) if k is not None else last
+    return (float(frames["times"][k]), True) if k is not None else (last, False)
 
 
 class Ledger:
@@ -56,6 +58,7 @@ class Ledger:
         self.actors, self.props = director["actors"], director["props"]
         self.t = motion["times"]
         self.ns = np.rint(self.t*1e9).astype("i8")
+        self.frame_ns = np.rint(frames["times"]*1e9).astype("i8")
         self.stage = stage
         self.hip = motion["bodies"][:, :, director["parts"].index("Hip"), :3]
         self.head = motion["bodies"][:, :, director["parts"].index("Head"), :3]
@@ -98,24 +101,25 @@ class Ledger:
                 if center[2] > poses[0, 2]-.08:
                     continue
                 if self._box_gap(poses[k]) <= .02:
-                    return k, j, None, float(t[-1]), "箱体落地，尚无静止证据"
+                    return k, j, None, float(t[-1]), "箱体落地，尚无静止证据", False
             return None
         j = self._bag_index(subject if kind == "third_party_pickup" else actor)
         pos = self.motion["props"][:, j, :3]
         if kind == "bench_bag":
-            return i, j, None, _label_end(self.frames, actor, t[i], t[-1]), "包位于主人身旁"
+            end, exclusive = _label_end(self.frames, actor, t[i], t[-1])
+            return i, j, None, end, "包位于主人身旁", exclusive
         if kind == "own_place":
             seat = self.layout["floor_m"] + .35 + self.props[j]["size_xyz_m"][2]/2
             settled = (np.abs(pos[:, 2]-seat) < .025) & (pos[:, 2] < pos[0, 2]-.08)
             start = _first(settled, i, min(len(t), i+101))
             if start is not None:
-                return start, j, None, min(t[-1], t[start]+2.), "主人将包放到座面"
+                return start, j, None, min(t[-1], t[start]+2.), "主人将包放到座面", t[start]+2. <= t[-1]
             return None
         if kind == "left_bag":
             dist = np.linalg.norm(pos[:, :2] - self.hip[:, actor, :2], axis=1)
             start = _first((dist >= 2.6) & (np.linalg.norm(pos-pos[0], axis=1) < .1), i, len(t))
             if start is not None:
-                return start, j, None, min(t[-1], t[start]+2.), "主人离开，包仍在原位"
+                return start, j, None, min(t[-1], t[start]+2.), "主人离开，包仍在原位", t[start]+2. <= t[-1]
             return None
         baseline = pos[max(0, i-40)]
         lift = _first(pos[:, 2] >= baseline[2]+.08, i, min(len(t), i+401))
@@ -125,9 +129,9 @@ class Ledger:
         if kind == "third_party_pickup" and departure is None:
             return None
         if departure is None:
-            return lift, j, None, min(t[-1], t[lift]+2.), "主人拿起，尚无离开证据"
+            return lift, j, None, min(t[-1], t[lift]+2.), "主人拿起，尚无离开证据", t[lift]+2. <= t[-1]
         label = "第三人携包离开原位" if kind == "third_party_pickup" else "主人取回并携包离开"
-        return lift, j, float(t[departure]), min(t[-1], t[departure]+4.), label
+        return lift, j, float(t[departure]), min(t[-1], t[departure]+4.), label, t[departure]+4. <= t[-1]
 
     def _micro(self, cmd, i, head):
         """只在同一指令的下蹲区间内核验。被插入动作中断后，须有姿态和同帧深度双重证据。"""
@@ -154,25 +158,29 @@ class Ledger:
                                                if number+1 < len(segments) else None))
                 continue
             a = int(np.searchsorted(self.t, times[start]-1e-7))
-            b = int(np.searchsorted(self.t, stop-1e-7))
+            b = int(np.searchsorted(self.t, stop-1e-7)) if end < len(times) else len(self.t)
             lowered = _first(head < 1.2, a, b)
             if lowered is None:
                 continue
             if number:
                 ticks = np.searchsorted(self.t, times[start:end]-1e-7)
                 pixels = self.sight["head_pixels"][start:end, actor]
-                if not np.any((pixels >= MIN_PIXELS) & (head[ticks] < 1.2)):
+                valid = self.sight["stamp_ns"][start:end] >= 0
+                if not np.any(valid & (pixels >= MIN_PIXELS) & (head[ticks] < 1.2)):
                     continue
-            proof = lowered, None, None, stop, "动作结束" if stop < self.t[-1] else "采集截止"
+            proof = lowered, None, None, stop, "动作结束" if end < len(times) else "采集截止", end < len(times)
         return proof
 
     def _physical(self, command):
         kind, actor = command["kind"], command["index"]
         t, n = self.t, len(self.t)
-        i = int(np.searchsorted(t, command["sim_time_s"]-1e-7))
+        # 导演读取的是刚完成的物理步，决策后下一步才执行动作。直接观察到的状态和道具读数沿用原步。
+        props = ("bench_bag", "own_place", "left_bag", "own_pickup", "third_party_pickup", "box_drop")
+        observed = command["cause"] == "observed_state" or kind in props
+        i = int(np.searchsorted(self.ns, round(command["sim_time_s"]*1e9), side="left" if observed else "right"))
         if i >= n:
             return None
-        if kind in ("bench_bag", "own_place", "left_bag", "own_pickup", "third_party_pickup", "box_drop"):
+        if kind in props:
             return self._prop_event(kind, actor, command.get("subject"), i)
         head = self.head[:, actor, 2] - self.floor[:, actor]
         hip = self.hip[:, actor, 2] - self.floor[:, actor]
@@ -182,16 +190,16 @@ class Ledger:
                 return None
             up = _first((head > 1.35) & (hip > .78), down+1, n)
             return down, None, None, float(t[up] if up is not None else t[-1]), (
-                "已起身站稳" if up is not None else "采集结束时尚无恢复证据")
-        end = _label_end(self.frames, actor, t[i], t[-1])
+                "已起身站稳" if up is not None else "采集结束时尚无恢复证据"), up is not None
+        end, exclusive = _label_end(self.frames, actor, t[i], t[-1])
         if kind in ("shoe", "pick_self"):
             return self._micro(command, i, head)
         if kind in ("rest", "assistance"):
-            lowered = _first(head < 1.2, i, int(np.searchsorted(t, end)))
+            lowered = _first(head < 1.2, i, int(np.searchsorted(t, end)) if exclusive else n)
             if lowered is None:
                 return None
             i = lowered
-        return i, None, None, end, "动作结束" if end < t[-1] else "采集截止"
+        return i, None, None, end, "动作结束" if exclusive else "采集截止", exclusive
 
     def _support(self, actor, kind, prop):
         if kind == "box_drop":
@@ -212,7 +220,7 @@ class Ledger:
             if measured is None:
                 self.unconfirmed.append(cmd)
                 continue
-            i, prop, depart, end, outcome = measured
+            i, prop, depart, end, outcome, exclusive = measured
             xyz = self.hip[i, actor] if prop is None else self.motion["props"][i, prop, :3]
             label = category(kind)
             severity = "critical" if kind == "person_fall" else "warning" if kind in EMERGENCIES else "info"
@@ -221,7 +229,7 @@ class Ledger:
             prop_ref = source + f"props[:,{prop}]" if prop is not None else None
             track_ref = prop_ref or actor_ref
             outcome_s = depart
-            if kind == "person_fall" and end < self.t[-1]:
+            if kind == "person_fall" and exclusive:
                 outcome_s = end
             if kind == "box_drop":
                 settled = self._box_settled(prop, i)
@@ -238,28 +246,33 @@ class Ledger:
                          subject_description=self.actors[subject]["description"] if subject is not None and subject >= 0 else None,
                          room_id="outdoor" if self.stage == "urbanverse" else "hospital_lobby",
                          trajectory_ref=track_ref, actor_trajectory_ref=actor_ref, prop_trajectory_ref=prop_ref,
-                         physical_onset_s=onset, end_s=float(end), departure_s=depart,
+                         physical_onset_s=onset, end_s=float(end), end_exclusive=bool(exclusive), departure_s=depart,
                          prop_index=prop, prop_name=self.props[prop]["name"] if prop is not None else None,
-                         first_unoccluded_visible_s=None, visibility="no_depth_evidence",
+                         first_unoccluded_visible_s=None, visible_source_stamp_ns=None, visibility="no_depth_evidence",
                          outcome=outcome, outcome_s=outcome_s, outcome_first_visible_s=None,
-                         outcome_observed=False, support_pixels=0)
+                         outcome_observed=False, outcome_source_stamp_ns=None, support_pixels=0)
             stamp = self.sight["stamp_ns"]
             pixels = self._support(actor, kind, prop)
-            seen = np.flatnonzero((stamp >= self.ns[i]) & (stamp <= round(end*1e9)) & (pixels >= MIN_PIXELS))
+            # 深度消息头可能因浮点秒转换而早一纳秒。只在已按原戳配对过的物理帧上切窗，原戳另存。
+            supported = (stamp >= 0) & (pixels >= MIN_PIXELS)
+            before_end = self.frame_ns < round(end*1e9) + int(not exclusive)
+            seen = np.flatnonzero(supported & (self.frame_ns >= self.ns[i]) & before_end)
             if seen.size:
                 s = int(stamp[seen[0]])
-                event.update(first_unoccluded_visible_s=s/1e9, first_visible_s=s/1e9, visibility="surface_depth",
-                             support_pixels=int(pixels[seen[0]]), visible_evidence_ref=f"sensors#/dynanav/depth@{s}")
+                visible = int(self.frame_ns[seen[0]])/1e9
+                event.update(first_unoccluded_visible_s=visible, first_visible_s=visible, visibility="surface_depth",
+                             visible_source_stamp_ns=s, support_pixels=int(pixels[seen[0]]),
+                             visible_evidence_ref=f"sensors#/dynanav/depth@{s}")
                 if outcome_s is not None:
-                    latest = end+2. if kind == "person_fall" else end
-                    present = ((stamp >= round(outcome_s*1e9)) & (stamp <= round(latest*1e9))
-                               & (pixels >= MIN_PIXELS))
+                    eligible = self.frame_ns <= round((end+2.)*1e9) if kind == "person_fall" else before_end
+                    present = supported & (self.frame_ns >= round(outcome_s*1e9)) & eligible
                     if kind == "box_drop":
                         target = self.motion["props"][settled, prop, :3]
                         now = self.frames["props"][:, prop, :3]
                         present &= np.linalg.norm(now-target, axis=1) <= .04
                     if present.any():
-                        event.update(outcome_first_visible_s=int(stamp[present][0])/1e9, outcome_observed=True)
+                        event.update(outcome_first_visible_s=int(self.frame_ns[present][0])/1e9,
+                                     outcome_source_stamp_ns=int(stamp[present][0]), outcome_observed=True)
             result.append(event)
         return sorted(result, key=lambda event: (event["physical_onset_s"], event["event_id"]))
 
@@ -347,7 +360,8 @@ def _export(out, rows, checks, questions, sight, schema):
             if (row["physical_onset_s"] != row["physical_effect_s"]
                     or row["first_unoccluded_visible_s"] != row["first_visible_s"]
                     or row["end_s"] < row["physical_onset_s"]
-                    or row["first_visible_s"] is not None and row["first_visible_s"] > row["end_s"] + 1e-9):
+                    or row["first_visible_s"] is not None and (row["first_visible_s"] > row["end_s"]
+                           or row["end_exclusive"] and row["first_visible_s"] == row["end_s"])):
                 raise ValueError("物理生效、动作结束与可见时刻不相容")
             print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=stream)
     np.savez_compressed(out / "sightings.npz", **sight)
@@ -383,7 +397,7 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
                    inputs={name: sha256_file(p/name) for name in source}, config=plan["inputs"],
                    schema_sha256=sha256_file(schema), backup=None, report="experiments/street-game-simulation/LIVING.md",
                    ground_truth=run.name+"/private/", frames="舞台世界右手米制，竖直轴向上",
-                   clock="仿真秒，已完成的物理步为二百赫兹，相机以原始曝光头时戳为准。",
+                   clock="仿真秒，事件按二百赫兹物理步切窗，保留原始曝光头时戳。动作切换帧归下一动作，采集截止帧保留。",
                    reproduce=["python3", "-B", "scripts/score_living_crowd.py", str(run)])
     if reports is not None:
         receipt["reproduce"].extend(["--reports", str(reports.resolve())])

@@ -40,7 +40,7 @@ def samples():
 def ledger(m):
     times = m["times"][19::20]
     frames = dict(times=times, labels=np.full((len(times), 2), "idle", dtype="<U24"), props=m["props"][19::20])
-    sight = dict(stamp_ns=np.rint(times*1e9).astype("i8"))
+    sight = dict(stamp_ns=np.rint(times*1e9).astype("i8"), times=times)
     for k in ("prop_pixels", "actor_pixels", "head_pixels", "clear_pixels"):
         sight[k] = np.zeros((len(times), 2), int)
     director = dict(actors=[dict(model="test", description="灰色外套"), dict(model="test", description="蓝色外套")],
@@ -351,3 +351,97 @@ class IncidentDetails(unittest.TestCase):
         review.sight["sign_pixels"][2, 0] = 29
         questions = sheet([], marks, review.sight, [], m, review.director)
         self.assertEqual(questions["questions"][0]["answer"], [["药房", "07"], ["候车厅", "02"]])
+
+
+class ExposureBoundaries(unittest.TestCase):
+    def test_one_frame_chat_keeps_source_nanoseconds_but_cuts_on_physics(self):
+        review = ledger(samples())
+        review.frames["labels"][4, 0] = "chat"
+        review.sight["actor_pixels"][4:6, 0] = [25, 400]
+        review.sight["stamp_ns"][4:6] -= 1
+        event, = review.events([])
+        self.assertEqual(event["command_s"], .5)
+        self.assertEqual(event["physical_onset_s"], .5)
+        self.assertEqual(event["first_visible_s"], .5)
+        self.assertEqual(event["support_pixels"], 25)
+        self.assertEqual(event["visible_source_stamp_ns"], 499_999_999)
+        self.assertTrue(event["visible_evidence_ref"].endswith("@499999999"))
+        self.assertTrue(event["end_exclusive"])
+        self.assertEqual(event["end_s"], .6)
+        review.sight["actor_pixels"][4, 0] = 24
+        event, = review.events([])
+        self.assertIsNone(event["first_visible_s"])
+        self.assertIsNone(event["visible_source_stamp_ns"])
+
+    def test_decision_cannot_be_seen_in_already_finished_physics_step(self):
+        review = ledger(samples())
+        review.frames["labels"][5:8, 0] = "block"
+        review.sight["actor_pixels"][4, 0] = 100
+        event, = review.events([command("block")])
+        self.assertEqual(event["physical_onset_s"], .505)
+        self.assertEqual(event["end_s"], .9)
+        self.assertIsNone(event["first_visible_s"])
+
+    def test_next_command_does_not_erase_previous_observed_chat(self):
+        review = ledger(samples())
+        review.frames["labels"][4, 0] = "chat"
+        review.frames["labels"][6:9, 0] = "chat"
+        cmd = dict(command("chat"), sim_time_s=.605)
+        first, second = review.events([cmd])
+        self.assertEqual((first["physical_onset_s"], first["end_s"]), (.5, .6))
+        self.assertEqual((second["physical_onset_s"], second["end_s"]), (.61, 1.))
+
+    def test_final_frame_distinguishes_truncation_and_new_state(self):
+        review = ledger(samples())
+        review.frames["labels"][-4:, 0] = "queue_wait"
+        review.sight["actor_pixels"][-1, 0] = 25
+        event, = review.events([])
+        self.assertFalse(event["end_exclusive"])
+        self.assertEqual((event["first_visible_s"], event["end_s"]), (4., 4.))
+        review.frames["labels"][-1, 0] = "going"
+        event, = review.events([])
+        self.assertTrue(event["end_exclusive"])
+        self.assertIsNone(event["first_visible_s"])
+
+    def test_first_standing_frame_cannot_certify_earlier_fall(self):
+        m = samples()
+        m["bodies"][159:499, 0, :, 2] = [.2, .5]
+        review = ledger(m)
+        review.sight["stamp_ns"][[7, 24]] -= 1
+        review.sight["head_pixels"][24, 0] = 28
+        event, = review.events([command("person_fall")])
+        self.assertEqual(event["end_s"], 2.5)
+        self.assertIsNone(event["first_visible_s"])
+        review.sight["head_pixels"][7, 0] = 25
+        event, = review.events([command("person_fall")])
+        self.assertEqual(event["first_visible_s"], .8)
+        self.assertEqual(event["outcome_first_visible_s"], 2.5)
+        self.assertEqual(event["outcome_source_stamp_ns"], 2_499_999_999)
+
+    def test_no_exposure_cannot_support_visibility(self):
+        review = ledger(samples())
+        review.frames["labels"][-1, 0] = "chat"
+        review.sight["stamp_ns"][-1] = -1
+        review.sight["actor_pixels"][-1, 0] = 1000
+        event, = review.events([])
+        self.assertIsNone(event["first_visible_s"])
+
+    def test_lift_step_does_not_count_as_earlier_bag_sighting(self):
+        m = samples()
+        m["robot"][250:500, 0] = 9.
+        sight = ledger(m).sight
+        sight["prop_pixels"][9, 0] = 30
+        sight["stamp_ns"][9] -= 1
+        sight["clear_pixels"][26, 0] = 25
+        event = dict(event_id="r", kind="third_party_pickup", prop_index=0, physical_onset_s=1., departure_s=2.)
+        report, = revisit([event], m, sight)
+        self.assertTrue(report["returned"])
+        self.assertIsNone(report["first_bag_visible_s"])
+        self.assertFalse(report["change_observable"])
+
+    def test_alarm_at_transition_is_not_assigned_to_previous_negative(self):
+        event = dict(event_id="g", ground_truth_category="hard_negative_benign",
+                     first_unoccluded_visible_s=.3, end_s=.5, end_exclusive=True)
+        reports = [dict(category="critical_medical", sim_time_s=t) for t in (.499999999, .5)]
+        result = alarms([event], reports, 2.)
+        self.assertEqual([v["coincident_negatives"] for v in result["false_alarms"]], [["g"], []])
