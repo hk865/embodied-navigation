@@ -1,9 +1,38 @@
 """冻结本次居民世界的输入。街区与医院沿用原来的出生配置和传感器标定。"""
 
 import os
+from pathlib import Path
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from ..launch import validate_scenario
+from ..rtx_audit import POST_VIO
+
+
+def claim_session(config):
+    """只准本次街区启动器独占本次私卷。复用旧舞台会令事件与骨架文件被重写。"""
+    scene = Path(config.scene).resolve()
+    folder = scene.parent
+    private = folder / "private"
+    meta = load_json(folder / "manifest.json")
+    output = config.output.resolve()
+    if (output != folder / "native/capture" or private.resolve() != private
+            or meta.get("status") != "starting" or meta.get("director") != "private/plan.json"
+            or not (private / "plan.json").is_file() or sha256_file(scene) != meta.get("scene_sha256")):
+        raise ValueError("在线舞台仅限原场次首次启动，须通过街区启动器生成新场次")
+    experiment = config.experiment
+    source = meta.get("pose_source")
+    topics = {"livo_post_vio": POST_VIO, "backend_corrected": "/dynanav/backend/corrected_odometry"}
+    if (not config.interactive_control or config.gt_diagnostic or source not in topics
+            or experiment.get("slam_pose_source") != source or experiment.get("odometry_topic") != topics[source]
+            or experiment.get("point_cloud_source") != "rtx_lidar" or experiment.get("rtx_camera_depth") is not True
+            or Path(experiment.get("interactive_mailbox", "")).resolve() != output / "interactive"):
+        raise ValueError("在线人群仅允许使用本场受限交互邮箱、冻结的实测位姿源、雷达和彩深")
+    # 旧版没有占用标记。前一进程尚未结束或异常中断时，也不得从原目录续写半场。
+    if (output / "result.json").exists() or any((private / name).exists() for name in
+                                               ("facts.json", "director.json", "frames.npz", "events.jsonl")):
+        raise FileExistsError("此场次已有采集或私有证据")
+    with (private / "session.lock").open("x", encoding="utf-8") as claim:
+        claim.write(meta["scene_sha256"] + "\n")
 
 
 def validate_layout(spec, layout, episode, count):

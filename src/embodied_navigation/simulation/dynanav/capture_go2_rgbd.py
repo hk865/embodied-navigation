@@ -214,6 +214,12 @@ def _restore_signal_handlers(handlers):
 
 def run_capture(config):
     """Orchestrate config -> session -> ROS -> physics/control loop -> receipts."""
+    scene_path = pathlib.Path(config.scene)
+    living = scene_path.name == "district.usda" and (scene_path.parent / "private/plan.json").is_file()
+    if living:
+        from embodied_navigation.simulation.street.living.launch import claim_session
+
+        claim_session(config)
     receipts = Receipts(
         config.output,
         config.experiment,
@@ -268,9 +274,7 @@ def run_capture(config):
         cancellation.check()
         session = {}
         crowd = None
-        if pathlib.Path(config.scene).name == "district.usda" and (
-            pathlib.Path(config.scene).parent / "private/plan.json"
-        ).is_file():
+        if living:
             from embodied_navigation.simulation.street.living.runtime import Crowd
 
             crowd = session["session_actor"] = Crowd(config.scene)

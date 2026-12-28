@@ -49,8 +49,8 @@ def main():
         parser.error("原生时长须在 8 至 1800 秒之间，速度须大于零且不超过 1 米每秒")
     until = vars(args).pop("observe_until")
     if until is not None:
-        if not 0 < until < args.seconds:
-            parser.error("驻足观察的结束时间须早于原生时长上限")
+        if not 0 < until < args.seconds - 5:
+            parser.error("驻足观察结束后须预留超过五秒停车时间，请另留估计与通信余量")
         from embodied_navigation.agent.adapters.street import stop_after_observation
 
         args.request_stop = partial(stop_after_observation, until_s=until, backend_pose=args.backend_pose)
