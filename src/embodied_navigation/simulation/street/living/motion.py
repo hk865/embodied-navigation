@@ -1,0 +1,227 @@
+"""在线动作图。仅加载重定向片段，不读角色未来路线或事先烘焙的世界时间轴。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from embodied_navigation.common.runtime_io import load_json, sha256_file
+from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
+
+
+@dataclass(frozen=True)
+class Drive:
+    position: tuple
+    yaw: float
+    speed: float = 0.
+    distance: float = 0.
+    action: str = "move"
+    elapsed: float = 0.
+    duration: float = 0.
+    look: float = 0.
+    pitch: float = 0.
+    overlay: str = ""
+    turn_rate: float = 0.
+
+
+@dataclass
+class Frame:
+    t: np.ndarray
+    q: np.ndarray
+    matrices: np.ndarray
+    hulls: np.ndarray
+    palms: np.ndarray
+    gaze: np.ndarray
+
+
+# 循环段裁在真实脚峰之间。非循环段第三列是源角色朝向，单位为度。
+GAITS = {"walk": (0, 80), "slow": (32, 121), "brisk": (51, 126), "run": (56, 102), "carry": (37, 105)}
+CLIPS = {
+    "idle": (0, 131, -87), "wave": (0, 95, -90), "watch": (0, 560, -90), "look": (0, 120, -90),
+    "tired": (0, 345, -90), "lift": (270, 510, -161), "grip": (42, 120, 1),
+    "bend": (13, 77, -123), "chair": (96, 339, 90), "kneel": (113, 423, 90),
+    "fall": (55, 245, -90), "left": (76, 110, -90), "right": (74, 108, -90),
+    "back": (96, 129, -96), "turn_left": (276, 320, 108), "turn_right": (195, 240, -163),
+    "phone": (50, 83, -43),
+}
+
+
+def _track(source, tag):
+    name = {"chair": "sit", "turn_left": "turn", "turn_right": "turn"}.get(tag, tag)
+    gait = tag in GAITS
+    start, end = GAITS[tag] if gait else CLIPS[tag][:2]
+    t = source["t_" + name][start:end + 1].copy()
+    q = source["q_" + name][start:end + 1].copy()
+    xy = t[:, 0, :2]
+    delta = xy[-1] - xy[0]
+    distance = float(np.linalg.norm(delta))
+    angle = -heading(delta) if gait else np.deg2rad(-CLIPS[tag][2])
+    if tag.startswith("turn_"):
+        # 行进方向由外部转向给出。保留脚步、身体扭转和摇摆，去掉片段固有的第二次转向。
+        angle = -(np.unwrap(2 * np.arctan2(q[:, 0, 2], q[:, 0, 3])) - np.pi / 2)
+    q[:, 0] = spin(q[:, 0], angle)
+    xy -= xy[0].copy()
+    if gait:
+        xy -= np.linspace([0., 0.], delta, len(t))
+    if tag in ("fall", "left", "right", "back", "kneel"):
+        # 失衡与侧闪的根轨迹由场景内的局部避碰器落实。
+        xy[:] = 0.
+    xy[:] = rotate_xy(xy, angle)
+    if tag == "chair":
+        # 座位锚点位于坐骨中心，起立时的双足在该点前方。
+        xy -= xy[90].copy()
+    if gait:
+        # 动捕裁出的相邻周期仍有小幅相位差。只校正末端，不压平整步。
+        w = np.linspace(0., 1., 5, dtype=np.float32)[:, None, None]
+        t[-5:] += w * (t[:1] - t[-1:])
+        q[-5:] = blend(q[-5:], np.broadcast_to(q[0], q[-5:].shape), w)
+    return t.astype(np.float32), q.astype(np.float32), distance
+
+
+class MotionBank:
+    def __init__(self, directory: Path, models):
+        receipt = load_json(directory / "manifest.json")
+        if receipt["status"] != "verified" or receipt["kit_exit"] != 0:
+            raise ValueError("动作表未完成核验")
+        self.models = list(dict.fromkeys(models))
+        self.errors = {}
+        translations, rotations = [], []
+        self.ranges = {}
+        self.surfaces = {}
+        self.geometry = {}
+        for i, name in enumerate(self.models):
+            path = directory / "private" / (name + ".npz")
+            if sha256_file(path) != receipt["models"][name]:
+                raise ValueError("角色动作表已变化")
+            with np.load(path, allow_pickle=False) as source:
+                if i == 0:
+                    self.rig = Rig(source)
+                self.errors[name] = self.rig.validate(source)
+                self.surfaces[name] = {p: source["surface_" + p] for p in self.rig.parts}
+                self.geometry[name] = {p: (source["vertices_" + p], source["faces_" + p])
+                                       for p in self.rig.parts}
+                part_t, part_q, start = [], [], 0
+                for tag in (*GAITS, *CLIPS):
+                    t, q, stride = _track(source, tag)
+                    part_t.append(t)
+                    part_q.append(q)
+                    self.ranges[name, tag] = (start, len(t) - 1, stride)
+                    start += len(t)
+                translations.append(np.concatenate(part_t))
+                rotations.append(np.concatenate(part_q))
+        self.t = np.stack(translations)
+        self.q = np.stack(rotations)
+
+    def sample(self, model_indices, frames):
+        i = np.floor(frames).astype(int)
+        j = np.minimum(i + 1, self.t.shape[1] - 1)
+        w = (frames - i).astype(np.float32)[:, None, None]
+        t0 = self.t[model_indices, i]
+        return t0 + w * (self.t[model_indices, j] - t0), blend(
+            self.q[model_indices, i], self.q[model_indices, j], w)
+
+
+def _hold(t, total, first, last, end):
+    """留出下蹲和起身的原始时长，按状态机本轮等待时长缩放中间段。"""
+    a, b = first / 30, max(first / 30 + 0.05, total - (end - last) / 30)
+    return float(np.interp(t, (0, a, b, b + (end - last) / 30), (0, first, last, end)))
+
+
+def choose_clip(d):
+    if d.action != "move":
+        return d.action
+    if d.speed < 0.085:
+        if abs(d.turn_rate) > 0.52:
+            return "turn_left" if d.turn_rate > 0 else "turn_right"
+        return "idle"
+    if d.speed < 0.85:
+        return "slow"
+    if d.speed < 1.29:
+        return "walk"
+    return "brisk" if d.speed < 1.84 else "run"
+
+
+def key_frame(tag, d, offset, length, stride, phase):
+    t = d.elapsed
+    if tag in GAITS:
+        return offset + (d.distance / stride + phase) % 1 * length
+    if tag in ("bend", "kneel", "chair"):
+        held = {"bend": (26, 35), "kneel": (39, 246), "chair": (41, 196)}[tag]
+        frame = _hold(t, d.duration, *held, length)
+    elif tag == "grip":
+        frame = length * min(1., t / d.duration)
+    elif tag == "fall":
+        frame = _hold(t, d.duration, 44, 72, length)
+    elif tag in ("left", "right", "back"):
+        frame = length * min(1., t / max(d.duration, .5))
+    elif tag in ("idle", "lift", "tired", "phone", "watch", "look"):
+        frame = length - abs((t * 30 + phase * length) % (2 * length) - length)
+    elif tag.startswith("turn_"):
+        frame = (t * 30) % length
+    else:
+        frame = t * 30 % length
+    return offset + min(length, max(0., frame))
+
+
+class MotionGraph:
+    """多人共享动作表。切换时冻结上次已混合的局部姿态，允许反射层在过渡中打断。"""
+
+    def __init__(self, bank, models, phases, transition_s=0.22):
+        self.bank = bank
+        self.models = models
+        self.ids = np.array([bank.models.index(name) for name in models])
+        self.phases = phases
+        self.tags = [""] * len(models)
+        self.start = np.zeros(len(models))
+        self.duration = transition_s
+        self.previous = None
+        self.rig = bank.rig
+
+    def evaluate(self, seconds, drives):
+        frames, keys = [], []
+        for i, (model, d) in enumerate(zip(self.models, drives)):
+            tag = choose_clip(d)
+            if tag == "carry" and d.speed < .085:
+                tag = "lift"
+            reverse = tag == "place"
+            if reverse:
+                tag = "grip"
+            info = self.bank.ranges[model, tag]
+            frame = key_frame(tag, d, *info, self.phases[i])
+            frames.append(2 * info[0] + info[1] - frame if reverse else frame)
+            keys.append((tag, reverse, d.overlay))
+        t, q = self.bank.sample(self.ids, np.array(frames))
+        for i, d in enumerate(drives):
+            if d.overlay:
+                tag = d.overlay
+                a, n, stride = self.bank.ranges[self.models[i], tag]
+                f = key_frame(tag, d, a, n, stride, self.phases[i])
+                arm = self.rig.arms["L"] if tag == "phone" else self.rig.arms["L"] + self.rig.arms["R"]
+                q[i, arm] = self.bank.q[self.ids[i], int(f), arm]
+                t[i, arm] = self.bank.t[self.ids[i], int(f), arm]
+        if self.previous is None:
+            self.origins = t.copy(), q.copy()
+        else:
+            for i, (key, old) in enumerate(zip(keys, self.tags)):
+                if key != old:
+                    self.start[i] = seconds
+                    self.origins[0][i] = self.previous[0][i]
+                    self.origins[1][i] = self.previous[1][i]
+            x = np.minimum(1., (seconds - self.start) / self.duration).astype(np.float32)[:, None, None]
+            w = x * x * (3. - 2. * x)
+            t = self.origins[0] * (1 - w) + t * w
+            q = blend(self.origins[1], q, w)
+        self.tags = keys
+        self.previous = t.copy(), q.copy()
+        yaw = np.array([d.yaw for d in drives])
+        base = np.asarray([d.position for d in drives])
+        t[:, 0, :2] = rotate_xy(t[:, 0, :2], yaw)
+        t[:, 0] += base
+        q[:, 0] = spin(q[:, 0], yaw)
+        self.rig.direct_gaze(t, q, np.array([d.look for d in drives]), np.array([d.pitch for d in drives]))
+        world = self.rig.world(t, q)
+        hands = world[:, self.rig.hands, :3, 3]
+        gaze = world[:, self.rig.head, :3, 2]
+        return Frame(t, q, world, transform_array(world[:, self.rig.part_ids]), hands, gaze)
