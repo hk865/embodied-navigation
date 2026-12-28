@@ -1,5 +1,6 @@
 """启动原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import math
@@ -261,7 +262,10 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             path, meta["imu_profile"] = freeze_imu(folder, imu_profile)
             launch.extend(["--livo-config", str(path)])
             atomic_write_json(manifest, meta, ensure_ascii=False)
-        request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+        from .living.telemetry import memory_samples
+
+        with memory_samples(private) if living else nullcontext():
+            request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
         if imu_profile is not None:
             effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
             if effective != meta["imu_profile"]["frozen_sha256"]:

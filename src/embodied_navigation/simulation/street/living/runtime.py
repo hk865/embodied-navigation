@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -19,6 +20,7 @@ from .kinematics import blend
 from .motion import Drive, MotionBank, MotionGraph
 from .perception import Robot, Visibility
 from .retreat import confined_space
+from .sync import SyncAudit, milliseconds
 from .world import LivingWorld
 
 
@@ -98,6 +100,7 @@ class Crowd:
         self.folder = Path(scene).parent
         self.private = self.folder / "private"
         self.plan = load_json(self.private / "plan.json")
+        atomic_write_json(self.private / "renderer.json", dict(process_id=os.getpid()))
         config = self.folder / "config"
         for k, digest in self.plan["inputs"].items():
             if sha256_file(config / k) != digest:
@@ -113,8 +116,9 @@ class Crowd:
         self.steps = []
         self.frames = []
         self.loop_cost = []
-        self.max_error = 0.
-        self.max_rotation_error = 0.
+        self.send_cost = []
+        self.read_cost = []
+        self.clips = []
         self.started = False
 
     def populate(self, stage):
@@ -152,6 +156,7 @@ class Crowd:
                                         sparse=prop["kind"] in ("box", "bottle"))
             prop["surface_samples"] = len(surfaces[str(i)])
         np.savez(self.private / "prop_surfaces.npz", **surfaces)
+        self.audit = SyncAudit(self.people_count, len(self.rig.parts), props)
         director = dict(actors=[p.appearance(self.motion["models"]) for p in people], parts=self.rig.parts,
                         props=props, body_paths=self.cast.paths, signs=self.facts["signs"],
                         geometry_sha256=sha256_file(self.private / "facts.json"), fk_max_errors=bank.errors)
@@ -172,6 +177,7 @@ class Crowd:
         self.commands = np.repeat(self.target[None], self.stride, axis=0)
         self.index = 0
         self.exposure = self.frame, self.drive
+        self.exposed_clips = [key[0] for key in self.graph.tags]
         self.start_wall = time.perf_counter()
         self.started = True
 
@@ -203,6 +209,7 @@ class Crowd:
             self.frame = self.graph.evaluate(self.now + end / 200., sub)
             if end == exposure:
                 self.exposure = self.frame, sub
+                self.exposed_clips = [key[0] for key in self.graph.tags]
             targets = self.cast.transforms(self.frame, sub, self.now + end / 200.)
             queue.append(interpolate(self.target, targets, end - last))
             last = end
@@ -218,22 +225,21 @@ class Crowd:
         roots = self.exposure[0].t[:, 0]
         with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
             commit_skins(self.cast.skins, self.frame, time_code=sample, displacement=roots)
-        pos, _, base = self.cast.skins[0]
-        resolved = np.array(pos.Get(sample), copy=True)
-        if (not np.allclose(resolved[0] + np.asarray(base.Get(sample)), roots[0], rtol=0., atol=1e-5)
-                or not np.allclose(resolved[1:], self.frame.t[0, 1:], rtol=0., atol=1e-5)):
-            raise RuntimeError("合成舞台上的关节属性与决策帧不符")
+        self.audit.resolve(self.cast.skins, self.frame, roots, sample)
         self.loop_cost.append(time.perf_counter() - start)
 
     def before(self, i):
         if round(self.now * 200) % self.stride == self.lead:
             self._plan()
             self.index = 0
+        start = time.perf_counter()
         self.pending = self.commands[self.index]
         self.index += 1
         self.cast.send(self.pending)
+        self.send_cost.append(time.perf_counter() - start)
 
     def after(self, i, measurement):
+        start = time.perf_counter()
         self.now = float(measurement.actual_time)
         pos, quat = measurement.pos, measurement.quat
         values = self.cast.measured()
@@ -243,10 +249,7 @@ class Crowd:
         n = self.cast.nhulls
         bodies = values[:n].reshape(self.people_count, -1, 7)
         props = values[n:]
-        error = np.linalg.norm(self.pending[:n, :3] - values[:n, :3], axis=1)
-        dot = np.abs(np.sum(self.pending[:n, 3:] * values[:n, 3:], axis=1))
-        self.max_error = max(self.max_error, float(np.max(error)))
-        self.max_rotation_error = max(self.max_rotation_error, float(1. - np.min(dot)))
+        self.audit.compare(self.pending, values, self.cast.box_index if self.cast.released else None)
         robot_pose = np.array([*pos, *quat[1:], quat[0]], np.float32)
         self.steps.append((self.now, bodies, props, robot_pose))
         completed = round(self.now * 200)
@@ -256,26 +259,40 @@ class Crowd:
             labels = [p.label for p in self.world.people]
             links = self.links.get_link_transforms()[0].copy()
             frame, drives = self.exposure
+            self.clips.append(self.exposed_clips)
             self.frames.append((*self.steps[-1], [d.position for d in drives], labels,
                                 frame.t, frame.q.astype(np.float32), links))
+        self.read_cost.append(time.perf_counter() - start)
 
-    def close(self):
+    def freeze(self):
+        """停止物理计时和事件追加。让传感器先排空，避免大场次堆叠数组阻塞末次曝光。"""
         self.started = False
-        wall = time.perf_counter() - self.start_wall
+        self.wall = time.perf_counter() - self.start_wall
         self._flush()
         self.contact_file.close()
         self.event_file.close()
+
+    def close(self):
+        start = time.perf_counter()
         fields = ("times", "bodies", "props", "robot")
         np.savez(self.private / "motion_samples.npz", **dict(zip(fields, zip(*self.steps))))
         keys = fields + ("root", "labels", "joints_t", "joints_q", "links")
-        np.savez(self.private / "frames.npz", **dict(zip(keys, zip(*self.frames))), link_paths=self.link_paths)
+        np.savez(self.private / "frames.npz", **dict(zip(keys, zip(*self.frames))), link_paths=self.link_paths,
+                 clips=self.clips)
+        sync = self.audit.result()
+        atomic_write_json(self.private / "sync.json", sync, ensure_ascii=False, indent=2, allow_nan=False)
+        wall = self.wall
+        costs = dict(plan=milliseconds(self.loop_cost), before_without_plan=milliseconds(self.send_cost),
+                     after=milliseconds(self.read_cost))
         sense = self.world.senses
         result = dict(start_s=self.start_s, end_s=self.now, wall_s=wall, physical_steps=len(self.steps),
                       decision_steps=len(self.loop_cost), frames=len(self.frames), population=self.people_count,
-                      decision_hz=self.spec["decision_hz"], skin_queue_steps=self.lead, max_target_error_m=self.max_error,
-                      max_quat_one_minus_abs_dot=self.max_rotation_error, physics_hz=200,
-                      motion_ms_p50_p95=(np.percentile(self.loop_cost, [50, 95])*1e3).tolist(),
-                      rtf=(self.now-self.start_s)/wall, sensor_fps_wall=len(self.frames)/wall,
+                      decision_hz=self.spec["decision_hz"], skin_queue_steps=self.lead, physics_hz=200,
+                      process_id=os.getpid(), costs_ms=costs, close_io_s=time.perf_counter() - start,
+                      max_target_error_m=sync["max_target_error_m"],
+                      max_quat_one_minus_abs_dot=sync["max_quat_one_minus_abs_dot"],
+                      motion_ms_p50_p95=[costs["plan"]["p50"], costs["plan"]["p95"]],
+                      rtf=(self.now-self.start_s)/wall, skin_frames_per_wall_s=len(self.frames)/wall,
                       in_cone=sense.cone_ticks.tolist(), occluded=sense.blocks.tolist(),
                       acquisitions=sense.acquisitions.tolist(), near=sense.near_ticks.tolist(),
                       local_footing=sense.footing_ticks.tolist(),

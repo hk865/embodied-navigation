@@ -762,7 +762,7 @@ def run_capture(config):
                 break
 
         if crowd is not None:
-            crowd.close()
+            crowd.freeze()
         if rtx_lidar is not None:
             # Flush completed native RGB/scan queues at the final frozen pose.
             # Rendering does not advance physics, clock, IMU or truth timestamps.
@@ -793,6 +793,8 @@ def run_capture(config):
                 "current_body_stamp_substituted": False,
             }
             rgbd_annotators.rtx_listener = None
+        if crowd is not None:
+            crowd.close()
         if rtx_lidar is not None and ros.published.get("rtx_lidar", 0) == 0:
             raise RuntimeError("RTX source emitted no verified complete scans; RGB-D fallback is disabled")
         if (rtx_lidar is not None and ros.published.get("rgb", 0) == 0
