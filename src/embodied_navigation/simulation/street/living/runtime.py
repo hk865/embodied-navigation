@@ -45,7 +45,7 @@ def interpolate(a, b, steps):
     return np.ascontiguousarray(np.concatenate([xyz, quat], axis=-1), np.float32)
 
 
-def _surface(stage, path):
+def _surface(stage, path, *, sparse=False):
     from pxr import Usd, UsdGeom
 
     cache = UsdGeom.XformCache()
@@ -55,8 +55,22 @@ def _surface(stage, path):
     for mesh in Usd.PrimRange(root):
         if mesh.IsA(UsdGeom.Mesh) and UsdGeom.Imageable(mesh).ComputeVisibility() != "invisible":
             local = np.array(cache.GetLocalToWorldTransform(mesh) * inverse)
-            xyz = np.asarray(UsdGeom.Mesh(mesh).GetPointsAttr().Get())
-            points.append(xyz @ local[:3, :3] + local[3, :3])
+            obj = UsdGeom.Mesh(mesh)
+            xyz = np.asarray(obj.GetPointsAttr().Get()) @ local[:3, :3] + local[3, :3]
+            points.append(xyz)
+            if sparse:
+                # 原医用箱正面内部只有少量顶点。按米制真实三角面每平方厘米补一个点，
+                # 不向轮廓外填充，不更改深度容差，也不跨相机帧合并证据。
+                from embodied_navigation.localization_mapping.semantic_mapping.offline_recon_eval import (
+                    sample_mesh_surface_uniform,
+                )
+
+                if set(obj.GetFaceVertexCountsAttr().Get()) != {3}:
+                    raise ValueError("稀疏道具需要原始三角面")
+                indices = np.asarray(obj.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)
+                a, b, c = np.moveaxis(xyz[indices], 1, 0)
+                area = .5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum()
+                points.append(sample_mesh_surface_uniform(xyz, indices, int(np.ceil(area / .01**2))))
     return np.vstack(points).astype(np.float32)
 
 
@@ -116,7 +130,8 @@ class Crowd:
         surfaces = {}
         for i, prop in enumerate(props):
             prop["size_xyz_m"] = self.cast.extents[i]
-            surfaces[str(i)] = _surface(stage, self.cast.paths[self.cast.nhulls+i])
+            surfaces[str(i)] = _surface(stage, self.cast.paths[self.cast.nhulls+i], sparse=prop["kind"] == "box")
+            prop["surface_samples"] = len(surfaces[str(i)])
         np.savez(self.private / "prop_surfaces.npz", **surfaces)
         director = dict(actors=[p.appearance(self.motion["models"]) for p in people], parts=self.rig.parts,
                         props=props, body_paths=self.cast.paths, signs=self.facts["signs"],
