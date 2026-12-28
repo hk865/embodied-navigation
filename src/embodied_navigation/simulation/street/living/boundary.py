@@ -18,7 +18,7 @@ from embodied_navigation.project import data_root
 from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_CONFIG_ID, COMPLETE_SCAN_SENSOR_ID
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
 from ..launch import check_volume, git
-from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, RGB, SCAN, source_rows
+from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, RGB, SCAN, source_rows
 
 
 TOPICS = {
@@ -30,6 +30,8 @@ TOPICS = {
 FIELDS = (("x", 0, 7), ("y", 4, 7), ("z", 8, 7), ("intensity", 12, 7), ("t", 16, 6),
           ("reflectivity", 20, 4), ("ring", 22, 2), ("ambient", 24, 4), ("range", 28, 6))
 PUBLIC = ("interactive", "interactive_frames", "interactive_ring")
+POSE_SOURCES = {"livo_post_vio": ("dynanav_lio_map", POST_VIO),
+                "backend_corrected": ("map", "/dynanav/backend/corrected_odometry")}
 MAIL = {"observation.json", "request.json", "receipts.jsonl", "operator-state.json", "heartbeat.json",
         "planner_provenance.jsonl",
         "planner_worker_parameters.json", "pause_request.json", "pause_status.json", "planner_yaw_query.json",
@@ -140,7 +142,7 @@ def keywords(director):
     return tuple(sorted(tokens))
 
 
-def check_public(value, forbidden):
+def check_public(value, forbidden, pose_source="livo_post_vio"):
     if isinstance(value, dict):
         for key, child in value.items():
             name = key.lower()
@@ -151,25 +153,25 @@ def check_public(value, forbidden):
                 raise ValueError("图像索引或规划器宣布包含特权状态")
             if name == "no_gt_pose_used" and child is not True:
                 raise ValueError("原生邮箱使用了真值位姿")
-            if name == "pose_source" and child != "livo_post_vio":
+            if name == "pose_source" and (child != pose_source or pose_source not in POSE_SOURCES):
                 raise ValueError("运动邮箱位姿来自未授权来源")
-            check_public(child, forbidden)
+            check_public(child, forbidden, pose_source)
     elif isinstance(value, list):
         for item in value:
-            check_public(item, forbidden)
+            check_public(item, forbidden, pose_source)
     elif isinstance(value, str):
         text = value.lower().replace("\\", "/")
         if any(token in text for token in forbidden) or text in {"simulation_truth", "world_gt", "oracle"}:
             raise ValueError("公开记录含私有场景、角色或事件标识")
 
 
-def _map(file, forbidden):
+def _map(file, forbidden, pose_source="livo_post_vio"):
     with np.load(file, allow_pickle=False) as log:
         if set(log.files) != MEASURED:
             raise ValueError("规划器地图存在未授权数组")
         origin = json.loads(str(log["provenance_json"]))
-        check_public(origin, forbidden)
-        if (origin.get("pose_source") != "livo_post_vio" or origin.get("cloud_topic") != LIO_CLOUD
+        check_public(origin, forbidden, pose_source)
+        if (origin.get("pose_source") != pose_source or origin.get("cloud_topic") != LIO_CLOUD
                 or origin.get("pose_topic") != LIO_ODOMETRY):
             raise ValueError("规划器地图不是原生测量来源")
         for k, columns, stamps in (("points_xyz_m", 3, "point_source_stamp_ns"),
@@ -220,14 +222,14 @@ def _frames(directory, photos, forbidden):
     return len(verified)
 
 
-def _scan_evidence(path, name, forbidden):
+def _scan_evidence(path, name, forbidden, pose_source="livo_post_vio"):
     """按原生规划器的序号和固定文件名核查诊断。禁止放行整个目录或任意日志。"""
     if re.fullmatch(r"scan_voxel_[0-9]+/(summary|first_[0-7]|last_rejection)\.json", name):
-        check_public(load_json(path), forbidden)
+        check_public(load_json(path), forbidden, pose_source)
     elif re.fullmatch(r"scan_parameters_[0-9]+\.yaml", name):
         import yaml
         config = yaml.safe_load(path.read_text(encoding="utf-8"))
-        check_public(config, forbidden)
+        check_public(config, forbidden, pose_source)
         params = config["/**"]["ros__parameters"]
         seq = int(path.stem.rsplit("_", 1)[1])
         if (params["fsm.reference_epoch"] != seq or params["grid_map.frame_id"] != "dynanav_lio_map"
@@ -242,9 +244,11 @@ def _scan_evidence(path, name, forbidden):
         raise ValueError("未知的交互文件，需先核对契约 " + name)
 
 
-def inspect_mail(capture, photos, director):
+def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
     """只读当前封存场次的公开目录。没有生成的通道必须在结果中单列。"""
     forbidden = keywords(director)
+    if pose_source not in POSE_SOURCES:
+        raise ValueError("未登记的估计位姿来源")
     mail, absent, images = {}, [], {}
     for channel in PUBLIC:
         directory = capture / channel
@@ -266,19 +270,20 @@ def inspect_mail(capture, photos, director):
                 continue
             name = str(path.relative_to(directory))
             if name == "planner_measured_map.npz":
-                _map(path, forbidden)
+                _map(path, forbidden, pose_source)
             elif name == ".operator-state.lock" and path.stat().st_size == 0:
                 continue
             elif name in MAIL or re.fullmatch(r"waypoint-inbox/[0-9]+\.json", name):
                 for row in (source_rows(path) if path.suffix == ".jsonl" else [load_json(path)]):
-                    check_public(row, forbidden)
+                    check_public(row, forbidden, pose_source)
                     if name == "observation.json":
                         pose = row.get("pose", {})
-                        if (row.get("no_gt_pose_used") is not True or row.get("pose_source") != "livo_post_vio"
-                                or pose.get("source") != "livo_post_vio"):
-                            raise ValueError("原生观测缺少后视觉来源或隔离声明")
+                        if (row.get("no_gt_pose_used") is not True or row.get("pose_source") != pose_source
+                                or pose.get("source") != pose_source or pose.get("map_frame") != POSE_SOURCES[pose_source][0]
+                                or pose.get("sensor_frame") != "go2_imu"):
+                            raise ValueError("原生观测与冻结估计来源、坐标系或隔离声明不符")
             else:
-                _scan_evidence(path, name, forbidden)
+                _scan_evidence(path, name, forbidden, pose_source)
         if channel != "interactive":
             images[channel] = _frames(directory, photos, forbidden)
     if "interactive/observation.json" not in mail or "interactive_frames" in absent:
@@ -300,8 +305,10 @@ def audit_boundary(run: Path):
     if meta["status"] != "recorded" or meta.get("director") != "private/plan.json":
         raise ValueError("仅核对已封存的在线居民场次")
     experiment = load_json(capture / "experiment.json")
-    if (experiment.get("slam_pose_source") != "livo_post_vio"
-            or experiment.get("navigation_pose_source") != "measured_livo_post_vio"
+    pose_source = meta.get("pose_source", "livo_post_vio")
+    if (pose_source not in POSE_SOURCES or experiment.get("slam_pose_source") != pose_source
+            or experiment.get("odometry_topic") != POSE_SOURCES[pose_source][1]
+            or experiment.get("navigation_pose_source") != "measured_" + pose_source
             or experiment.get("record_simulation_truth") or experiment.get("point_cloud_source") != "rtx_lidar"
             or experiment.get("rtx_camera_depth") is not True):
         raise ValueError("本场次不是隔离真值的原生传感器运行")
@@ -326,7 +333,8 @@ def audit_boundary(run: Path):
     atomic_write_json(path, receipt, ensure_ascii=False)
     try:
         wire, photos = _wire(run, load_json(run / "audit.json"))
-        evidence = inspect_mail(capture, photos, load_json(private / "director.json"))
+        evidence = inspect_mail(capture, photos, load_json(private / "director.json"), pose_source)
+        receipt["pose_source"] = pose_source
         receipt.update(status="verified", **wire, **evidence)
     except Exception as error:
         receipt.update(status="failed", error=str(error))

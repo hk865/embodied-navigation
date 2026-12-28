@@ -136,6 +136,34 @@ class StreetPortTests(unittest.TestCase):
                 self.native.read_observation()
             self.pose[key] = saved
 
+    def test_corrected_source_requires_explicit_consistent_frame(self):
+        corrected = StreetGo2(self.mail.parent, backend_pose=True)
+        self.addCleanup(corrected.close)
+        with self.assertRaises(ValueError):
+            corrected.read_observation()
+        self.pose["source"] = "backend_corrected"
+        self.write_observation()
+        with self.assertRaises(ValueError):
+            corrected.read_observation()
+        self.pose["map_frame"] = "map"
+        self.write_observation()
+        with self.assertRaises(ValueError):
+            self.native.read_observation()
+        self.assertEqual(corrected.read_observation(), dict(pose=self.pose, action_epoch=3))
+        self.assertEqual(corrected.submit_goto([1., 2., 3.])["pose_source"], "backend_corrected")
+
+    def test_noise_profile_excludes_sensor_and_topic_changes(self):
+        from embodied_navigation.simulation.street.native import freeze_imu
+
+        folder = self.mail.parent
+        (folder / "config").mkdir()
+        profile = folder / "overrides.json"
+        for value in ({"imu_topic": "/labels"}, {"gyr_cov": -1.}, {"gyr_cov": True},
+                      {"ba_bg_est_en": 1}, {"imu_en": False}, {"extrinsic_T": [1., 2., 3.]}):
+            profile.write_text(json.dumps(value))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                freeze_imu(folder, profile)
+
     def test_relative_turn_uses_native_yaw_and_epoch(self):
         left = self.native.submit_turn("TURN_LEFT", step_rad=0.3)
         right = self.native.submit_turn("TURN_RIGHT", step_rad=0.25, preempt=True)

@@ -123,6 +123,22 @@ class MailTests(TestCase):
                 with self.assertRaises(ValueError):
                     boundary._map(self.map_path, self.forbidden)
 
+    def test_corrected_control_does_not_change_lio_measurement_contract(self):
+        corrected = "backend_corrected"
+        origin = dict(self.origin, pose_source=corrected)
+        np.savez(self.map_path, **dict(self.map, provenance_json=json.dumps(origin)))
+        boundary._map(self.map_path, self.forbidden, corrected)
+        with self.assertRaises(ValueError):
+            boundary._map(self.map_path, self.forbidden)
+        origin["pose_topic"] = "/dynanav/backend/corrected_odometry"
+        np.savez(self.map_path, **dict(self.map, provenance_json=json.dumps(origin)))
+        with self.assertRaises(ValueError):
+            boundary._map(self.map_path, self.forbidden, corrected)
+        with self.assertRaises(ValueError):
+            boundary.check_public({"pose_source": "simulation_truth"}, self.forbidden, "simulation_truth")
+        with self.assertRaises(ValueError):
+            boundary.inspect_mail(self.capture, {}, self.director, "simulation_truth")
+
     def test_inconsistent_observation_source(self):
         observation = dict(no_gt_pose_used=True, pose_source="livo_post_vio", pose=dict(source="other"))
         (self.mail / "observation.json").write_text(json.dumps(observation))

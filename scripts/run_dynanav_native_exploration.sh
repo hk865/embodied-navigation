@@ -6,7 +6,7 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--operator-resolution-m METERS] [--shutdown-grace-s SECONDS]
 
 Defaults:
   --shutdown-grace-s SECONDS
@@ -44,6 +44,7 @@ LIVO_CONFIG="configs/simulation/dynanav/fastlivo_livo.yaml"
 BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json"
 EXTRA_CAPTURE_ARGS=()
 EXTRA_PLANNER_ARGS=()
+OPERATOR_GRID_ARGS=()
 HAS_LOCAL_MAP_RADIUS=false
 SHUTDOWN_GRACE_S=""
 while (($#)); do
@@ -54,6 +55,11 @@ while (($#)); do
         --until-stopped) UNTIL_STOPPED=true; shift ;;
         --truth-pose) TRUTH_POSE=true; shift ;;
         --backend-pose) BACKEND_POSE=true; shift ;;
+        --operator-resolution-m)
+            (($# >= 2)) || { echo "缺少人审地图栅格分辨率"; exit 2; }
+            # 仅影响人审导出的分辨率。沿用原有地图容量限制，不改变规划器或运动控制。
+            python3 -c 'import sys; sys.exit(not .02 <= float(sys.argv[1]) <= .5)' "$2" || exit 2
+            OPERATOR_GRID_ARGS=(--resolution "$2"); shift 2 ;;
         --with-slam-observer) WITH_SLAM_OBSERVER=true; shift ;;
         --scan-prefix)
             (($# >= 2)) || { echo "Missing value for --scan-prefix"; exit 2; }
@@ -66,32 +72,18 @@ while (($#)); do
                 ISAAC_ROOT="$CALLER_PWD/$2"
             fi
             shift 2 ;;
-        --experiment-config)
-            (($# >= 2)) || { echo "Missing value for --experiment-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                EXPERIMENT_CONFIG=$2
-            else
-                EXPERIMENT_CONFIG="$CALLER_PWD/$2"
-            fi
-            [[ -f "$EXPERIMENT_CONFIG" ]] || { echo "Experiment config not found: $EXPERIMENT_CONFIG"; exit 2; }
-            EXTRA_CAPTURE_ARGS+=(--experiment "$EXPERIMENT_CONFIG"); shift 2 ;;
-        --livo-config)
-            (($# >= 2)) || { echo "Missing value for --livo-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                LIVO_CONFIG=$2
-            else
-                LIVO_CONFIG="$CALLER_PWD/$2"
-            fi
-            [[ -f "$LIVO_CONFIG" ]] || { echo "LIVO config not found: $LIVO_CONFIG"; exit 2; }
-            shift 2 ;;
-        --backend-config)
-            (($# >= 2)) || { echo "Missing value for --backend-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                BACKEND_CONFIG=$2
-            else
-                BACKEND_CONFIG="$CALLER_PWD/$2"
-            fi
-            [[ -f "$BACKEND_CONFIG" ]] || { echo "Backend config not found: $BACKEND_CONFIG"; exit 2; }
+        --experiment-config|--livo-config|--backend-config)
+            (($# >= 2)) || { echo "缺少 $1 的配置文件"; exit 2; }
+            config_path=$2
+            [[ $config_path = /* ]] || config_path="$CALLER_PWD/$config_path"
+            [[ -f "$config_path" ]] || { echo "$1 配置文件不存在 $config_path"; exit 2; }
+            case "$1" in
+                --experiment-config)
+                    EXPERIMENT_CONFIG=$config_path
+                    EXTRA_CAPTURE_ARGS+=(--experiment "$EXPERIMENT_CONFIG") ;;
+                --livo-config) LIVO_CONFIG=$config_path ;;
+                --backend-config) BACKEND_CONFIG=$config_path ;;
+            esac
             shift 2 ;;
         --pct-max-grid-cells|--local-map-window-s|--local-map-radius-m|--local-recovery-window-s)
             (($# >= 2)) || { echo "Missing value for $1"; exit 2; }
@@ -622,7 +614,7 @@ if [[ "$NAVIGATION_BACKEND" == pct_scan ]]; then
     PLANNER=$!; PIDS+=("$PLANNER")
 fi
 python3 scripts/explore_waypoint_client.py map --run-dir "$RUN/capture" \
-    "${MAP_SOURCE_ARGS[@]}" \
+    "${MAP_SOURCE_ARGS[@]}" "${OPERATOR_GRID_ARGS[@]}" \
     --imu-mount 0.020153064280748367 0 -0.005108955316245556 \
     --extrinsic-translation 0.020153064280748367 0 -0.005108955316245556 \
     --extrinsic-quaternion 0 0 0 1 --sensor-frame go2_imu --base-frame go2_base \

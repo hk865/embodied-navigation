@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -158,9 +159,30 @@ def add_cast(root, folder, street, take, seconds, *, kit=None):
                        motion_verified=None, street=str(street.relative_to(root)), geometry=geometry)
 
 
+def freeze_imu(folder, profile):
+    """仅允许差分调整估计器噪声和偏置，不允许改传感器、时钟、外参和订阅来源。"""
+    options = load_json(profile)
+    if not isinstance(options, dict) or not options or options.keys() - {"gyr_cov", "ba_bg_est_en"}:
+        raise ValueError("仅支持陀螺噪声和偏置估计参数")
+    cov = options.get("gyr_cov", 1.)
+    if type(cov) not in (int, float) or not math.isfinite(cov) or cov <= 0:
+        raise ValueError("陀螺方差须为有限正数")
+    if type(options.get("ba_bg_est_en", False)) is not bool:
+        raise ValueError("偏置估计开关须为布尔值")
+    import yaml
+
+    base = project_root() / "configs/simulation/dynanav/fastlivo_livo.yaml"
+    config = yaml.safe_load(base.read_text())
+    config["/**"]["ros__parameters"]["imu"].update(options)
+    path = folder / "config/estimator.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path, dict(changes=options, original_sha256=sha256_file(base), frozen_sha256=sha256_file(path))
+
+
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
-            living=None, bank=None, population=None, seed=None):
+            living=None, bank=None, population=None, seed=None, backend_pose=False,
+            operator_resolution_m=None, imu_profile=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -182,13 +204,15 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     native = folder / "native"
     meta = freeze(folder)
     manifest = folder / "manifest.json"
+    source = "backend_corrected" if backend_pose else "livo_post_vio"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
                 stage=kind, observation_only=request_stop is not None,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
                 ros_domain_id=domain, clock="传感器消息头为仿真时间，录包索引为接收墙钟",
-                frames="估计位姿使用 livo_post_vio，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
+                pose_source=source, operator_resolution_m=operator_resolution_m,
+                frames=f"估计位姿使用 {source}，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
@@ -227,7 +251,19 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                   "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]
         if isaac_root:
             launch.extend(["--isaac-root", str(isaac_root.resolve())])
+        if backend_pose:
+            launch.append("--backend-pose")
+        if operator_resolution_m is not None:
+            launch.extend(["--operator-resolution-m", str(operator_resolution_m)])
+        if imu_profile is not None:
+            path, meta["imu_profile"] = freeze_imu(folder, imu_profile)
+            launch.extend(["--livo-config", str(path)])
+            atomic_write_json(manifest, meta, ensure_ascii=False)
         request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+        if imu_profile is not None:
+            effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
+            if effective != meta["imu_profile"]["frozen_sha256"]:
+                raise ValueError("实际前端配置与本次冻结配置不一致")
         review = review_native_motion(native)
         atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
         meta.update(motion_review="private/motion.json", go2_physics=True, status="auditing",

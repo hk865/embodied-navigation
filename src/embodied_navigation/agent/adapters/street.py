@@ -35,8 +35,9 @@ class StreetView:
 class StreetGo2:
     """仅绑定原生在线邮箱。预占、取消、停机都走原有序列号和动作代次。"""
 
-    def __init__(self, capture: Path):
-        self._native = DynaNavAdapter(capture, pose_source="livo_post_vio")
+    def __init__(self, capture: Path, *, backend_pose: bool = False):
+        self._source, self._frame = ("backend_corrected", "map") if backend_pose else ("livo_post_vio", "dynanav_lio_map")
+        self._native = DynaNavAdapter(capture, pose_source=self._source)
         self._sensors: SensorPerceptionPort = self._native
         self._motion: LocomotionActuatorPort = self._native
 
@@ -45,18 +46,18 @@ class StreetGo2:
         if not obs or not obs.get("pose"):
             return None
         pose = obs["pose"]
-        if pose.get("source") != "livo_post_vio" or obs.get("pose_source", "livo_post_vio") != "livo_post_vio":
-            raise ValueError("只接收当前原生后视觉更新位姿")
+        if pose.get("source") != self._source or obs.get("pose_source", self._source) != self._source:
+            raise ValueError("只接收本场次指定的估计位姿")
         if pose.get("position_xyz_m") is None or pose.get("yaw_rad") is None:
             return None
-        if pose.get("map_frame") != "dynanav_lio_map" or pose.get("sensor_frame") != "go2_imu":
+        if pose.get("map_frame") != self._frame or pose.get("sensor_frame") != "go2_imu":
             raise ValueError("当前观测坐标系与原生惯导不符")
         position = np.asarray(pose["position_xyz_m"], dtype=float)
         yaw = float(pose["yaw_rad"])
         if position.shape != (3,) or not np.isfinite(position).all() or not np.isfinite(yaw):
             raise ValueError("原生位姿必须给出有限三维坐标及航向")
         return dict(pose=dict(position_xyz_m=position.tolist(), yaw_rad=yaw, fresh=pose.get("fresh") is True,
-                              source="livo_post_vio", map_frame="dynanav_lio_map", sensor_frame="go2_imu",
+                              source=self._source, map_frame=self._frame, sensor_frame="go2_imu",
                               stamp_ns=int(pose["stamp_ns"])), action_epoch=self._native.action_epoch)
 
     def submit_goto(self, goal_xyz: Sequence[float], *, preempt=False):
@@ -81,9 +82,9 @@ class StreetGo2:
         self._native.close()
 
 
-def stop_after_observation(capture: Path, *, until_s: float):
+def stop_after_observation(capture: Path, *, until_s: float, backend_pose: bool = False):
     """驻足采集只按新鲜估计的传感器时间申请终止。提交后由外层停止轮询并独立核对回执。"""
-    port = StreetGo2(capture)
+    port = StreetGo2(capture, backend_pose=backend_pose)
     try:
         obs = port.read_observation()
         if not obs or not obs["pose"]["fresh"] or obs["pose"]["stamp_ns"] < round(until_s * 1e9):

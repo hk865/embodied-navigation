@@ -23,8 +23,11 @@ def main():
     parser.add_argument("--isaac-root", type=Path, help="指定 Isaac 安装目录，覆盖原生启动器默认值")
     parser.add_argument("--domain", type=int, required=True, help="独占的 ROS 2 域")
     parser.add_argument("--seconds", type=int, help="仿真秒数上限，默认采用关卡时长")
-    parser.add_argument("--observe-until", type=float, help="驻足观察到指定的后视觉估计秒数，再经受限端口请求停车")
+    parser.add_argument("--observe-until", type=float, help="驻足观察到指定的估计位姿时戳，再经受限端口请求停车")
     parser.add_argument("--speed", type=float, default=0.5, help="请求的速度上限，单位米每秒")
+    parser.add_argument("--backend-pose", action="store_true", help="控制使用经在线后端修正的估计，点云仍严格配对原始雷惯")
+    parser.add_argument("--operator-resolution-m", type=float, help="仅更改人审栅格的米制分辨率")
+    parser.add_argument("--imu-profile", type=Path, help="冻结前端陀螺噪声和零偏估计参数的差量配置")
     parser.add_argument("--scan-prefix", type=Path, required=True, help="与本检出匹配的 SCAN 安装目录")
     parser.add_argument("--lio-prefix", type=Path, required=True, help="含扫描消息和原生前端的构建前缀")
     args = parser.parse_args()
@@ -34,6 +37,8 @@ def main():
         parser.error("动作库、人口、种子仅用于在线人群")
     if args.population is not None and not 12 <= args.population <= 100:
         parser.error("同场人数须在 12 至 100 之间")
+    if args.operator_resolution_m is not None and not .02 <= args.operator_resolution_m <= .5:
+        parser.error("人审分辨率须在 0.02 到 0.5 米之间")
     if args.seed is not None and not 0 <= args.seed < 2**32:
         parser.error("需使用无符号三十二位种子")
     if args.seconds is None:
@@ -48,7 +53,7 @@ def main():
             parser.error("驻足观察的结束时间须早于原生时长上限")
         from embodied_navigation.agent.adapters.street import stop_after_observation
 
-        args.request_stop = partial(stop_after_observation, until_s=until)
+        args.request_stop = partial(stop_after_observation, until_s=until, backend_pose=args.backend_pose)
     return 0 if run_go2(**vars(args)) else 1
 
 
