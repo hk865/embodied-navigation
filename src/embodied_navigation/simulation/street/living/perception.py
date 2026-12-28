@@ -146,6 +146,19 @@ class Visibility:
         return not intersects(a, b, self.static[:, 0], self.static[:, 1]).any()
 
 
+@dataclass(frozen=True)
+class NeighborPose:
+    """可用于局部避让的最近一次观测，不含对方日程、身份标签或尚未执行的动作。"""
+
+    index: int
+    xy: np.ndarray
+    velocity: np.ndarray
+    yaw: float
+    group: str
+    label: str
+    anchored: bool
+
+
 @dataclass
 class Percept:
     dog: Robot | None = None
@@ -157,6 +170,18 @@ class Percept:
     startled: bool = False
     dog_distance: float = math.inf
     leg_obstacle: np.ndarray | None = None
+    nearby: dict[int, NeighborPose] | None = None
+    familiar: set[int] | None = None
+    glance: float | None = None
+
+    @property
+    def companions(self):
+        """近身只知道有障碍。同行者必须先认出，手工感知则沿用给定的可见名单。"""
+        return self.neighbors if self.familiar is None else self.familiar
+
+    def local_people(self, people):
+        """手工给定的近身观测按同一名单取值，仿真与重演均传入本人的不可变快照。"""
+        return self.nearby if self.nearby is not None else {j: people[j] for j in self.neighbors}
 
 
 def _visible_targets(eyes, zones, hips, targets, images, clear, adjacent, trace):
@@ -169,7 +194,6 @@ def _visible_targets(eyes, zones, hips, targets, images, clear, adjacent, trace)
     np.fill_diagonal(near, False)
     active = zones != 0
     active[:, first:] &= distance <= 4.5
-    active[:, first:] |= near
     active &= sources[None, :] != np.arange(len(eyes))[:, None]
     # 近身挤压允许遮住眼睛，不允许隔墙。已确认的近身对象不再发视觉射线。
     a, b = np.nonzero(near)
@@ -190,7 +214,10 @@ def _visible_targets(eyes, zones, hips, targets, images, clear, adjacent, trace)
 class Sense:
     """每人的反应计时从首次连续看见开始。失去视线后不延续目标真值。"""
 
-    def __init__(self, spec, n):
+    def __init__(self, spec, n, watchers=(), groups=()):
+        self.recognition = {p.index: {q.index: -math.inf for q in party if q is not p}
+                            for party in groups for p in party}
+        self.watchers = watchers
         self.spec = spec
         self.n = n
         self.seen_since = np.full(n, np.inf)
@@ -270,4 +297,43 @@ class Sense:
             self.stimulus_since[i] = started
             reading.neighbors = np.flatnonzero(visible[i, offset:]).tolist()
             frames.append(reading)
+        self._watch_bags(frames, people, eyes, hips, zones[:, offset:], clear)
+        self._recognize(now, frames, eyes, hips, zones[:, offset:], clear)
         return frames
+
+    def _watch_bags(self, frames, people, eyes, hips, zones, clear):
+        # 近身触感不能认出看管人。初见只记录与包同框的近旁行人，之后仍要眼睛通视才知道其去向。
+        for i in self.watchers:
+            if people[i].departed:
+                continue
+            person = people[i].watched_person
+            bags = [s.xyz[:2] for s in frames[i].visible if s.kind == "bag"]
+            candidates = [person] if person is not None else np.flatnonzero(zones[i])
+            for j in candidates:
+                if j == i or not zones[i, j]:
+                    continue
+                if person is None and not any(math.dist(hips[j, :2], xy) < 1.2 for xy in bags):
+                    continue
+                if clear(i, int(j), eyes[i], hips[j]):
+                    frames[i].visible.append(Visual("attendant", int(j), hips[j]))
+
+    def _recognize(self, now, frames, eyes, hips, zones, clear):
+        # 同伴交谈时转头不必立即失认。但仅从人群背后擦身经过，不能识别一个从未见过的同行者。
+        for i, memory in self.recognition.items():
+            reading = frames[i]
+            reading.familiar = set()
+            for j in memory:
+                if j not in reading.neighbors or not clear(i, j, eyes[i], hips[j]):
+                    continue
+                if zones[i, j]:
+                    memory[j] = now
+                if now - memory[j] < 3.:
+                    reading.familiar.add(j)
+            # 转头只基于已感到的近身方位。同行记忆衰减时再看一眼，对方离开后不再跟踪。
+            glance = [j for j in reading.familiar if now - memory[j] >= 1.5]
+            if not reading.familiar:
+                glance = [j for j in reading.neighbors if not zones[i, j]]
+            if glance:
+                person = min(glance, key=lambda j: math.dist(hips[j, :2], hips[i, :2]))
+                delta = hips[person, :2] - hips[i, :2]
+                reading.glance = math.atan2(delta[1], delta[0])

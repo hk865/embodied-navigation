@@ -294,7 +294,7 @@ class Schedule:
 
     def chat(self, p, now, seen):
         group = self.groups[p.group]
-        person = next((q for q in group if q.index in seen.neighbors), None)
+        person = next((q for q in group if q.index in seen.companions), None)
         return Intent("chat", pose="wave" if int(now / 2.8) % len(group) == group.index(p) else "look",
                       face=face(p.xy, person.xy) if person else None)
 
@@ -494,7 +494,7 @@ class Schedule:
 
     def next(self, p, now, seen):
         if p.group:
-            visible = ((peer.index, peer.xy) for peer in self.groups[p.group] if peer.index in seen.neighbors)
+            visible = ((peer.index, peer.xy) for peer in self.groups[p.group] if peer.index in seen.companions)
             self.companions[p.index].observe(p, now, visible)
         if p.phase_name == "new":
             self.initial(p, now)
@@ -503,7 +503,7 @@ class Schedule:
         if p.group and p.phase_name in ("going", "regroup", "await_party"):
             # 候补时只共享约定地点，不传同伴坐标。途中改道要实际感知到领队。
             leader = self.groups[p.group][0]
-            if p.phase_name == "await_party" or leader.index in seen.neighbors:
+            if p.phase_name == "await_party" or leader.index in seen.companions:
                 shared = leader.next_point
                 if shared and shared != p.next_point and shared not in self.unattended and shared not in self.opposite:
                     self.reserve(p, shared)
@@ -551,7 +551,7 @@ class Schedule:
                 pace = p.speed
                 if p.group:
                     for peer in self.groups[p.group]:
-                        if peer.index in seen.neighbors and math.dist(p.xy, peer.xy) > 1.45:
+                        if peer.index in seen.companions and math.dist(p.xy, peer.xy) > 1.45:
                             if math.dist(p.xy, goal) < math.dist(peer.xy, goal):
                                 pace *= .66
                     step = self.companions[p.index].look_back(p, now, goal, seen, self.net)
@@ -563,6 +563,11 @@ class Schedule:
                 first = self.slots[q.name][0] == p.index
                 goal = self._goal(p, q)
                 if math.dist(p.xy, goal) > .24:
+                    # 只处理在当前排队位上确实受阻的人。队首刚离开时新目标前移，旧等待不计作卡住。
+                    if p.blocked > 6. and p.target is not None and math.dist(goal, p.target) <= .36:
+                        self.release(p)
+                        self.choose(p, now)
+                        continue
                     p.due = now + 2.1
                     return Intent("queue_advance", goal, .72)
                 if not first or now < p.due:
@@ -585,7 +590,7 @@ class Schedule:
             if now < p.due:
                 if state == "regroup":
                     peers = [peer for peer in self.groups[p.group] if peer is not p]
-                    close = [peer for peer in peers if peer.index in seen.neighbors and math.dist(p.xy, peer.xy) < 2.1]
+                    close = [peer for peer in peers if peer.index in seen.companions and math.dist(p.xy, peer.xy) < 2.1]
                     if q.kind == "chat" and close and (len(close) == len(peers) or p.due - now <= 5.):
                         p.start("chat", now, 5.)
                         self.announce("chat", p, "friends")
@@ -596,7 +601,7 @@ class Schedule:
                     self.choose(p, now)
                     continue
                 if state == "chat":
-                    if not any(peer.index in seen.neighbors for peer in self.groups[p.group]):
+                    if not any(peer.index in seen.companions for peer in self.groups[p.group]):
                         return Intent("regroup", pose="look")
                     return self.chat(p, now, seen)
                 if state == "browse":

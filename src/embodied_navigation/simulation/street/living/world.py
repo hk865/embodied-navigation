@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -13,7 +14,7 @@ from .activities import Activities, fall_velocity
 from .citizens import Intent, NpcArchetype, spawn
 from .bottle import PersonalBottle
 from .motion import Drive, RETRIEVE_S
-from .perception import Sense, StimulusBus
+from .perception import NeighborPose, Sense, StimulusBus
 from .reaction import encounter, face, reflex, witness
 from .schedule import Schedule
 from .steering import WALK_ACCELERATION, Network, left, normalize, observed_clearances, steer, sweep_fraction
@@ -38,9 +39,10 @@ class LivingWorld:
         self.net = Network(layout, obstacles)
         self.people = spawn(spec, layout, motion, population, seed, self.net)
         self.bus = StimulusBus()
-        self.senses = Sense(spec, len(self.people))
         self.log = []
         self.schedule = Schedule(self.net, self.people, self.announce, self.dt)
+        watchers = [p.index for p in self.people if p.assignment == "watch_bag"]
+        self.senses = Sense(spec, len(self.people), watchers, self.schedule.groups.values())
         self.activities = Activities(self.schedule, spec["episodes"][episode],
                                      self.announce, self.bus, spec)
         self.intents = [Intent("new") for _ in self.people]
@@ -94,7 +96,7 @@ class LivingWorld:
             if p.phase_name != "fallen":
                 reflex(p, seen, now, self.net, self.announce, planted=True)
         else:
-            nearby = observed_clearances(self.people, seen)
+            nearby = observed_clearances(seen.local_people(self.people), seen)
             intent = reflex(p, seen, now, self.net, self.announce, nearby=nearby)
             if not intent:
                 intent = witness(p, seen, now, self.net, self.announce)
@@ -162,7 +164,7 @@ class LivingWorld:
             return fall_velocity(p, self.time, self.dt)
         if intent.goal is None:
             # 主动停看或被社交事件抢占时没有尝试迈步，这段时间不应计入路线受阻。
-            if p.phase_name == "going" and p.target is not None:
+            if p.phase_name in ("going", "in_line") and p.target is not None:
                 p.last_progress += self.dt
             return np.zeros(2)
         target = self._waypoint(p, intent.goal)
@@ -172,7 +174,7 @@ class LivingWorld:
         if any(q.state == "removed" and q.holder == p.index for q in self.items.values()):
             speed = 1.82
         objects = [s.xyz[:2] for s in seen.visible if s.kind == "box_down"]
-        v = steer(p, self.people, seen, target, speed, self.net, self.dt, objects, evasive=intent.layer == "reflex")
+        v = steer(p, seen.local_people(self.people), seen, target, speed, self.net, self.dt, objects, evasive=intent.layer == "reflex")
         obstacle = seen.dog.xyz[:2] if seen.dog is not None else seen.leg_obstacle
         if obstacle is not None:
             v = limit_footstep(v, obstacle - p.xy, self.dt)
@@ -195,6 +197,8 @@ class LivingWorld:
             focus = p.last_focus
         elif focus is None and seen.dog is not None and p.traits.curiosity > .42:
             focus = face(p.xy, seen.dog.xyz)
+        elif focus is None and intent.label in ("going", "regroup", "chat"):
+            focus = seen.glance
         # 超出颈部转角时将声源和视线合成一个转身目标，每个决策步只积分一次。
         if (focus is not None and speed < .05 and intent.layer != "reflex"
                 and (searching or goal_yaw is None) and abs(wrap_angle(focus - p.yaw)) > 1.02
@@ -265,10 +269,17 @@ class LivingWorld:
         self.activities.advance(robot)
         self.activities.broadcast(now, heads, hips, lifted_bags)
         seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear, adjacent, trace=trace)
+        # 所有角色只依据同一感知时刻避让。选意图会改变坐姿、对准位置和停步状态，不能提前看到这些变化。
+        poses = [NeighborPose(p.index, p.xy.copy(), p.velocity.copy(), p.yaw, "",
+                              "seated" if p.label == "seated" else "", d.pose not in ("move", "left", "right", "back"))
+                 for p, d in zip(self.people, self.intents)]
+        for person, view in zip(self.people, seen):
+            view.nearby = {j: poses[j] for j in view.neighbors}
+            if person.group:
+                for j in view.companions:
+                    view.nearby[j] = replace(poses[j], group=person.group)
         self.observed = seen
         self.intents = [self._choose(p, s) for p, s in zip(self.people, seen)]
-        for p, d in zip(self.people, self.intents):
-            p.anchored = d.goal is None
         velocities = [self._policy(p, d, s) for p, d, s in zip(self.people, self.intents, seen)]
         # 以下是接触约束，不改变任何意图。倒地根和步行根一起扫掠，不能先移到落点再判断相交。
         for p, d in zip(self.people, self.intents):

@@ -187,18 +187,20 @@ class Activities:
                 self.bus.images.append(Visual("gather", p.index, hips[p.index]))
         for k, (name, item) in enumerate(self.items.items()):
             if item.state == "bench":
-                self.bus.images.append(Visual("bag", -2-k, item.xyz, item.owner))
-                self.bus.images.append(Visual("attendant", item.owner, hips[item.owner]))
+                self.bus.images.append(Visual("bag", -2-k, item.xyz))
             elif lifted_bags and name in lifted_bags:
                 # 取回与第三人取走共用物体编号。以包心做射线，提包者自己的身体也可能遮住它。
                 self.bus.images.append(Visual("taking_bag", -2-k, lifted_bags[name], onset=item.since))
             elif item.state == "ground":
-                self.bus.images.append(Visual("box_down", -2-k, item.xyz, item.owner, item.since))
+                self.bus.images.append(Visual("box_down", -2-k, item.xyz, onset=item.since))
 
     def _handling(self, p, now, q, item, take, seen):
         forward = bearing(q.yaw)
         reach, side = self.reach.get(p.model, (.52, .01))
-        goal = item.xyz[:2] + reach * forward + side * bearing(q.yaw + math.pi / 2)
+        # 动作只朝本人最后见到的包。真实包位只能在手指合拢时用于验证接触。
+        intruder = p.assignment == "watch_bag"
+        position = p.bag_seen if intruder else item.xyz
+        goal = position[:2] + reach * forward + side * bearing(q.yaw + math.pi / 2)
         heading = q.yaw + math.pi
         action = "pickup" if take else "place"
         if p.phase_name != action:
@@ -206,8 +208,14 @@ class Activities:
             if approach:
                 return approach
             p.start(action, now, 2.6)
-        intruder = p.index != item.owner
         if now - p.phase_since + 1e-8 >= 1.3:
+            if (intruder and item.holder != p.index
+                    and (item.state != "bench" or math.dist(position, item.xyz) > .001 or math.dist(p.xy, goal) > .001)):
+                # 原位已空，或在锁脚后物品被移走。停止本次拿取，不能隔空转交。
+                p.watched_person = p.watched_bag = None
+                p.left_item, p.first_unattended = False, math.inf
+                p.start("new", now)
+                return Intent("abort_pickup", pose="look", face=heading)
             if take and item.state == "bench":
                 item.holder, item.since = p.index, now
                 item.state = "removed" if intruder else "held"
@@ -256,22 +264,36 @@ class Activities:
             p.start("to_pick", now)
         return self._handling(p, now, q, item, True, seen)
 
+    def _visible_bag(self, p, seen, q):
+        """只看自己关注的长椅，已确认的包不能被另一只同类包替换。"""
+        bags = [s for s in seen.visible if s.kind == "bag"]
+        if p.watched_bag is not None:
+            return next((s for s in bags if s.source == p.watched_bag), None)
+        benches = [b for b in self.net.points.values() if b.kind == "bench"]
+        nearby = [s for s in bags if min(benches, key=lambda b: math.dist(b.xy, s.xyz[:2])) is q]
+        return min(nearby, key=lambda s: math.dist(s.xyz[:2], q.xy), default=None)
+
     def _observe_bag(self, p, seen, q, now):
         item = self.items[q.name]
-        bag = next((s for s in seen.visible if s.kind == "bag" and s.subject == item.owner), None)
+        bag = self._visible_bag(p, seen, q)
         owner = None
         if bag:
-            p.bag_seen, p.last_bag = bag.xyz[:2].copy(), now
-        # 手臂、长椅或路人可能单独遮住包。认出返回的主人时，只核对本人最后见到的包位。
-        if bag or p.saw_owner:
-            owner = next((s for s in seen.visible if s.kind == "attendant" and s.source == item.owner), None)
-        if owner and math.dist(owner.xyz[:2], p.bag_seen) < 2.6:
-            p.saw_owner, p.left_item, p.first_unattended = True, False, math.inf
+            p.bag_seen, p.last_bag = bag.xyz.copy(), now
+        if p.saw_owner:
+            owner = next((s for s in seen.visible if s.kind == "attendant" and s.source == p.watched_person), None)
+        elif bag:
+            # 多人挤在一起时不能猜测看管关系。先要求包和旁人同时可见，随后才能追认离场。
+            nearby = [s for s in seen.visible if s.kind == "attendant" and math.dist(s.xyz[:2], bag.xyz[:2]) < 1.2]
+            if len(nearby) == 1:
+                owner = nearby[0]
+                p.watched_person, p.watched_bag = owner.source, bag.source
+        if owner and math.dist(owner.xyz[:2], p.bag_seen[:2]) < 2.6:
+            p.left_item, p.first_unattended = False, math.inf
         elif bag and p.saw_owner and (owner or p.left_item):
             p.left_item = True
             p.first_unattended = min(p.first_unattended, now)
         if p.phase_name in ("toward_bag", "pickup"):
-            if item.state == "bench" and not p.left_item:
+            if not p.left_item and item.holder != p.index:
                 p.start("new", now)
                 return Intent("abort_pickup", pose="look", face=q.yaw + math.pi)
             if p.phase_name == "pickup" or (now - p.last_bag < 3. and p.left_item):
@@ -284,7 +306,7 @@ class Activities:
                               focus=toward + 1.09 * math.sin((now - p.phase_since) * 2.65))
             if bag and p.left_item:
                 p.start("toward_bag", now)
-                self.announce("approach_unattended", p, "sight", item.owner)
+                self.announce("approach_unattended", p, "sight", p.watched_person)
             elif now - p.due > 1.8:
                 p.start("new", now)
         elif bag and now - p.first_unattended > 1.75 and "removal" in self.incidents:

@@ -112,7 +112,8 @@ class Citizen:
     last_bag: float = -math.inf
     first_unattended: float = math.inf
     bag_seen: np.ndarray | None = None
-    saw_owner: bool = False
+    watched_person: int | None = None
+    watched_bag: int | None = None
     search_until: float = -math.inf
     inspection_m: float = 1.5
     committed_s: float = 0.
@@ -137,6 +138,11 @@ class Citizen:
     bottle_yaw: float = 0.
     bottle_held: bool | None = None
     bottle_reach: tuple[float, float] = (.34, .13)
+
+    @property
+    def saw_owner(self):
+        """本人曾见到包旁的看管者，未必就是物品的所有者。"""
+        return self.watched_person is not None
 
     @property
     def phone_active(self):
