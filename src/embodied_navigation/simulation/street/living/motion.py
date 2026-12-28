@@ -107,6 +107,16 @@ class MotionBank:
                 part_t, part_q, start = [], [], 0
                 for tag in (*GAITS, *CLIPS):
                     t, q, stride = _track(source, tag)
+                    if tag == "idle":
+                        idle_t, idle_q = t, q
+                    if tag == "look":
+                        # 张望片段只给头颈有效运动，其他关节为展开的绑定姿态。
+                        # 保留待机的躯干、双臂和双足，将张望的局部旋转叠到头颈子树。
+                        ids = np.arange(len(t)) % len(idle_t)
+                        rest_t, rest_q = idle_t[ids], idle_q[ids]
+                        neck = [i for i, path_ in enumerate(self.rig.joints) if "/NeckTwist01" in path_]
+                        rest_q[:, neck] = q[:, neck]
+                        t, q = rest_t, rest_q
                     part_t.append(t)
                     part_q.append(q)
                     self.ranges[name, tag] = (start, len(t) - 1, stride)

@@ -18,6 +18,7 @@ class Schedule:
         self.dt = dt
         self.unattended = set()
         self.slots = defaultdict(list)
+        self.in_transit = defaultdict(list)
         self.groups = defaultdict(list)
         self.opposite = {}
         for a, b in network.spec["crossings"]:
@@ -31,7 +32,11 @@ class Schedule:
 
     def release(self, p):
         if p.reservation:
-            self.slots[p.reservation].remove(p.index)
+            group = self.in_transit[p.reservation]
+            if p.index in group:
+                group.remove(p.index)
+            else:
+                self.slots[p.reservation].remove(p.index)
             p.reservation = ""
 
     def reserve(self, p, key):
@@ -45,8 +50,10 @@ class Schedule:
 
     def choose(self, p, now):
         group = self.groups[p.group] if p.group else [p]
-        if p is not group[0] and group[0].reservation:
-            key = group[0].reservation
+        lead = group[0].reservation
+        if (p is not group[0] and lead and group[0].phase_name != "crossing"
+                and len(self.slots[lead]) < self.net.points[lead].capacity):
+            key = lead
         else:
             best, key = -math.inf, ""
             for q in self.net.points.values():
@@ -106,7 +113,8 @@ class Schedule:
 
     def _goal(self, p, q):
         forward = bearing(q.yaw)
-        rank = self.slots[q.name].index(p.index)
+        crossing = self.in_transit[q.name]
+        rank = (crossing if p.index in crossing else self.slots[q.name]).index(p.index)
         if q.kind == "queue":
             return q.xy - .94 * rank * forward
         if q.kind == "bench":
@@ -129,6 +137,8 @@ class Schedule:
         elif q.kind == "chat" and p.group:
             p.start("chat", now, 5.)
             self.announce("chat", p, "friends")
+        elif p.group:
+            p.start("regroup", now, 4.8)
         elif q.kind in ("display", "photo", "rest", "loading", "shop"):
             p.start("browse", now, p.rng.uniform(3., 6.5))
             self.announce("browse", p, q.kind)
@@ -181,9 +191,14 @@ class Schedule:
                 if not first or now < p.due:
                     return Intent("queue_wait", pose="look", face=q.yaw)
             if state == "check_traffic":
-                if now < p.due or not self.green(now) or seen.ttc < 3.:
+                destination = self.opposite[q.name]
+                if (now < p.due or not self.green(now) or seen.ttc < 3.
+                        or len(self.in_transit[destination]) >= q.capacity):
                     return Intent(state, pose="look", face=q.yaw, focus=q.yaw + .95 * math.sin(2.4 * now))
-                self.reserve(p, self.opposite[q.name])
+                # 穿行者释放本侧等待位，进入过街通道，避免两岸满员互相等空位。
+                self.release(p)
+                self.in_transit[destination].append(p.index)
+                p.next_point = p.reservation = destination
                 p.start("crossing", now)
                 self.announce("crossing", p, "signal")
                 continue
@@ -193,6 +208,13 @@ class Schedule:
                     return result
                 p.energy = 1.
             if now < p.due:
+                if state == "regroup":
+                    peers = [peer for peer in self.groups[p.group] if peer is not p]
+                    if not all(peer.index in seen.neighbors and math.dist(p.xy, peer.xy) < 2.1 for peer in peers):
+                        return Intent("regroup", pose="look", face=q.yaw)
+                    self.release(p)
+                    self.choose(p, now)
+                    continue
                 if state == "chat":
                     return self.chat(p, now, seen)
                 if state == "browse":
