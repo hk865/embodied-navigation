@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--speed", type=float, default=0.5, help="请求的速度上限，单位米每秒")
     parser.add_argument("--backend-pose", action="store_true", help="控制使用经在线后端修正的估计，点云仍严格配对原始雷惯")
     parser.add_argument("--operator-resolution-m", type=float, help="仅更改人审栅格的米制分辨率")
+    parser.add_argument("--lio-threads", type=int, help="仅限制在线与同包复播前端的 OpenMP 和 OpenCV 计算线程")
     parser.add_argument("--imu-profile", type=Path, help="冻结前端陀螺噪声和零偏估计参数的差量配置")
     parser.add_argument("--scan-prefix", type=Path, required=True, help="与本检出匹配的 SCAN 安装目录")
     parser.add_argument("--lio-prefix", type=Path, required=True, help="含扫描消息和原生前端的构建前缀")
@@ -39,6 +40,8 @@ def main():
         parser.error("同场人数须在 12 至 100 之间")
     if args.operator_resolution_m is not None and not .02 <= args.operator_resolution_m <= .5:
         parser.error("人审分辨率须在 0.02 到 0.5 米之间")
+    if args.lio_threads is not None and args.lio_threads <= 0:
+        parser.error("前端线程数须为正整数")
     if args.seed is not None and not 0 <= args.seed < 2**32:
         parser.error("需使用无符号三十二位种子")
     if args.seconds is None:

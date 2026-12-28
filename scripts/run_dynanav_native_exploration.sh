@@ -6,7 +6,7 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--operator-resolution-m METERS] [--shutdown-grace-s SECONDS]
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--operator-resolution-m METERS] [--lio-threads COUNT] [--shutdown-grace-s SECONDS]
 
 Defaults:
   --shutdown-grace-s SECONDS
@@ -45,6 +45,7 @@ BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json
 EXTRA_CAPTURE_ARGS=()
 EXTRA_PLANNER_ARGS=()
 OPERATOR_GRID_ARGS=()
+LIO_RESOURCES=()
 HAS_LOCAL_MAP_RADIUS=false
 SHUTDOWN_GRACE_S=""
 while (($#)); do
@@ -55,6 +56,9 @@ while (($#)); do
         --until-stopped) UNTIL_STOPPED=true; shift ;;
         --truth-pose) TRUTH_POSE=true; shift ;;
         --backend-pose) BACKEND_POSE=true; shift ;;
+        --lio-threads)
+            [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { echo "前端线程数须为正整数"; exit 2; }
+            LIO_RESOURCES=(env OMP_THREAD_LIMIT="$2" OMP_NUM_THREADS="$2" OPENCV_FOR_THREADS_NUM="$2"); shift 2 ;;
         --operator-resolution-m)
             (($# >= 2)) || { echo "缺少人审地图栅格分辨率"; exit 2; }
             # 仅影响人审导出的分辨率。沿用原有地图容量限制，不改变规划器或运动控制。
@@ -505,7 +509,7 @@ if $RUN_SLAM; then
     # the SLAM backend node consumes (and deletes) below.
     printf '/**:\n  ros__parameters:\n    common:\n      same_pair_vio_handoff: true\n      complete_scan_watermark: true\n    backend.snapshot_directory: "%s"\n' \
         "$RUN/observer/native_keyframes" > "$RUN/handoff_parameters.yaml"
-    bash scripts/run_dynanav_lio.sh --binary-prefix "$BUILD" --mode livo \
+    "${LIO_RESOURCES[@]}" bash scripts/run_dynanav_lio.sh --binary-prefix "$BUILD" --mode livo \
         --config-dir "$RUN/configuration" \
         --capture-result "$CAL" --observer-namespace /dynanav/rtx_livo \
         --output-dir "$RUN/observer" --lidar-topic /dynanav/lidar_rtx \

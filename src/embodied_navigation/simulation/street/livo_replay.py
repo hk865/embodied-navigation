@@ -40,18 +40,24 @@ def _live(*children):
         raise RuntimeError("录包或前端提前退出，请检查进程日志")
 
 
-def _playback_environments(folder, domain, prefix):
+def _playback_environments(folder, domain, prefix, lio_threads=None):
     # 本机发现模式会隐式加回默认共享内存传输。显式用冻结的本机回环配置，不改变系统或原生在线配置。
     local = dict(ROS_AUTOMATIC_DISCOVERY_RANGE="SYSTEM_DEFAULT", ROS_LOG_DIR=str(folder / "ros_logs"),
                  FASTRTPS_DEFAULT_PROFILES_FILE=str(folder / "config/replay_local.xml"))
     clock = dict(os.environ, ROS_DOMAIN_ID=str(domain), RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                  FASTDDS_BUILTIN_TRANSPORTS="UDPv4", **local)
     env = dict(recorder_environment(domain, prefix), **local)
+    if lio_threads is not None:
+        if type(lio_threads) is not int or lio_threads < 1:
+            raise ValueError("原始前端线程上限无效")
+        # 资源上限与源采集一致。不得改动播放器、记录进程、机器人策略或估计器参数。
+        for name in ("OMP_THREAD_LIMIT", "OMP_NUM_THREADS", "OPENCV_FOR_THREADS_NUM"):
+            clock[name] = str(lio_threads)
     return clock, env
 
 
 def _play(source, folder, domain, prefix, meta):
-    clock, env = _playback_environments(folder, domain, prefix)
+    clock, env = _playback_environments(folder, domain, prefix, meta["lio_threads"])
     # 播放器遇到未注册的自定义消息只警告并跳过。提前核对包路径，避免缺扫描时图像队列溢出。
     package = subprocess.check_output(["ros2", "pkg", "prefix", "dynanav_sensor_msgs"], env=env, text=True)
     if Path(package.strip()).resolve() != (prefix / "install/ros").resolve():
@@ -136,7 +142,8 @@ def replay(source: Path, domain: int, prefix: Path):
     meta = freeze(folder)
     meta.update(source_bag=source.name + "/sensors", source_commit=ref["commit"], files=files,
                 calibration="config/camera.json", ground_truth=None, ros_domain_id=domain, sensors=INPUTS,
-                estimates="estimates/", clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
+                estimates="estimates/", lio_threads=ref.get("lio_threads"),
+                clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
                 frames="原生 LIO 同戳云和位姿，后视觉位姿与状态只作独立核查")
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:

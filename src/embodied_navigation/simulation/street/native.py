@@ -182,7 +182,7 @@ def freeze_imu(folder, profile):
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
             living=None, bank=None, population=None, seed=None, backend_pose=False,
-            operator_resolution_m=None, imu_profile=None):
+            operator_resolution_m=None, imu_profile=None, lio_threads=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -211,7 +211,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
                 ros_domain_id=domain, clock="传感器消息头为仿真时间，录包索引为接收墙钟",
-                pose_source=source, operator_resolution_m=operator_resolution_m,
+                pose_source=source, operator_resolution_m=operator_resolution_m, lio_threads=lio_threads,
                 frames=f"估计位姿使用 {source}，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
                 report="experiments/street-game-simulation/DELIVERY.md")
     atomic_write_json(manifest, meta, ensure_ascii=False)
@@ -255,6 +255,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             launch.append("--backend-pose")
         if operator_resolution_m is not None:
             launch.extend(["--operator-resolution-m", str(operator_resolution_m)])
+        if lio_threads is not None:
+            launch.extend(["--lio-threads", str(lio_threads)])
         if imu_profile is not None:
             path, meta["imu_profile"] = freeze_imu(folder, imu_profile)
             launch.extend(["--livo-config", str(path)])

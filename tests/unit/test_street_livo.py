@@ -85,6 +85,20 @@ class LivoReplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _freeze_input(root, config)
 
+    def test_replay_matches_frozen_compute_budget_without_limiting_recorder(self):
+        names = ("OMP_THREAD_LIMIT", "OMP_NUM_THREADS", "OPENCV_FOR_THREADS_NUM")
+        with TemporaryDirectory() as temp, patch.dict("os.environ", dict.fromkeys(names, "4")):
+            root = Path(temp)
+            original, _ = _playback_environments(root, 93, root)
+            estimator, tools = _playback_environments(root, 93, root, 1)
+            for name in names:
+                self.assertEqual(original[name], "4")
+                self.assertEqual(tools[name], "4")
+                self.assertEqual(estimator[name], "1")
+            for invalid in (0, False, "1"):
+                with self.assertRaises(ValueError):
+                    _playback_environments(root, 93, root, invalid)
+
     def test_playback_keeps_message_package_and_limits_discovery(self):
         with TemporaryDirectory() as temp, patch.dict("os.environ", {"AMENT_PREFIX_PATH": "prior"}):
             root = Path(temp)
