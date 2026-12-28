@@ -344,6 +344,7 @@ class PublisherGuard:
 
     def __init__(self):
         self.sources = {}
+        self._gids = {}
 
     def check(self, node):
         # 历史端点只用于识别重启。任何一路此刻不可见时，暂缓提交待绘制的同戳帧。
@@ -356,7 +357,14 @@ class PublisherGuard:
             if len(sources) != 1:
                 raise RuntimeError("同一测量话题存在多个发布者")
             endpoint = sources[0]
-            source = endpoint.node_namespace, endpoint.node_name, bytes(endpoint.endpoint_gid)
+            # Jazzy 可先报告 GID，稍后才解析 ROS 名称。首次发现即绑定 GID，名称未就绪时不渲染。
+            gid = bytes(endpoint.endpoint_gid)
+            if self._gids.setdefault(topic, gid) != gid:
+                raise RuntimeError("测量发布者在本轮期间发生改变")
+            if endpoint.node_name == "_NODE_NAME_UNKNOWN_" or endpoint.node_namespace == "_NODE_NAMESPACE_UNKNOWN_":
+                ready = False
+                continue
+            source = endpoint.node_namespace, endpoint.node_name, gid
             if self.sources.setdefault(topic, source) != source:
                 raise RuntimeError("测量发布者在本轮期间发生改变")
         if LIO_CLOUD in self.sources and LIO_ODOMETRY in self.sources:
