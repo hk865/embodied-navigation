@@ -161,7 +161,9 @@ def verify_exposures(frames, stamps, views, raw, expected):
     """负值只表示未曝光的物理步。已有曝光不能错序、去重、容忍近邻或按人工时差配对。"""
     valid = stamps >= 0
     times = [f["stamp_ns"] for f in frames]
-    if (len(frames) != expected or times != stamps[valid].tolist() or len(times) != len(set(times))
+    if (stamps.ndim != 1 or stamps.dtype.kind != "i" or any(type(t) is not int for t in times)
+            or any(a >= b for a, b in zip(times, times[1:])) or len(frames) != expected
+            or times != stamps[valid].tolist()
             or set(times) != views.keys() or [(f["stamp_ns"], f["rgb_sha256"]) for f in frames] != raw):
         raise ValueError("原图、深度、识字流或相机曝光的逐帧时戳和内容未能完整对齐")
     return valid
@@ -232,7 +234,7 @@ def compare(frames, observations, signs, pixels, views, camera, out, minimum):
         other = Counter(observations[h["index"]]["boxes"][i]["text"] for h in hits for i in h["other_boxes"])
         entries.append(dict(sign=j, text=sign["text"], number=str(sign["number"]),
                             supported_full=int(np.count_nonzero(pixels[:, j] >= minimum)),
-                            peak_pixels_full=int(pixels[:, j].max()), peak_pixels_sampled=max(sampled_pixels[j]),
+                            peak_pixels_full=int(pixels[:, j].max()), peak_pixels_sampled=max(sampled_pixels[j], default=None),
                             eligible=len(hits), strict=_stats(hits, "strict"), folded=_stats(hits, "folded"),
                             no_box=sum(not h["boxes"] for h in hits),
                             merged=sum(bool(h["merged_boxes"]) for h in hits), other_text=dict(other)))
@@ -246,6 +248,7 @@ def compare(frames, observations, signs, pixels, views, camera, out, minimum):
 
 def audit_signs(run: Path, interval_s=.5, score=None):
     from ..launch import check_volume, git
+    from .reading_qa import append_reading_evidence
     from ..rtx_audit import RGB, source_rows
 
     root, repo = data_root(), project_root()
@@ -274,7 +277,8 @@ def audit_signs(run: Path, interval_s=.5, score=None):
     out.mkdir(mode=0o700)
     print(out, flush=True)
     receipt = out / "manifest.json"
-    scripts = [repo / "scripts/audit_living_signs.py", Path(__file__).resolve()]
+    scripts = [repo / "scripts/audit_living_signs.py", Path(__file__).resolve(),
+               Path(__file__).with_name("reading_qa.py").resolve()]
     command = ["python3", "-B", "scripts/audit_living_signs.py", str(run), "--score", str(score)]
     command.extend(["--all"] if interval_s is None else ["--interval-s", str(interval_s)])
     record = dict(status="incomplete", branch=git("branch", "--show-current"), commit=git("rev-parse", "HEAD"),
@@ -304,7 +308,9 @@ def audit_signs(run: Path, interval_s=.5, score=None):
                    ("ocr.jsonl", "frames.jsonl", "summary.json", "matches.jsonl", "reader.log")}
         if any(outputs[name] != digest for name, digest in payloads.items()):
             raise ValueError("判卷期间封存的原始识别记录发生变化")
-        record.update(status="reviewed", config=config, inputs=inputs, result="summary.json", outputs=outputs)
+        record.update(config=config, inputs=inputs, result="summary.json", outputs=outputs)
+        append_reading_evidence(run, score, out, record, summary)
+        record.update(status="reviewed", qa_supplement="qa_signs.json")
     except BaseException:
         record["error"] = traceback.format_exc()
         raise
