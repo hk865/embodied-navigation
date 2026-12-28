@@ -73,6 +73,14 @@ def _handset(stage, path):
     return device, np.array([.074, .011, .154])
 
 
+def create_prop(stage, path, assets, kind):
+    """在线场景与独立复播共用相同的握持物尺寸和模型中心。"""
+    if kind == "phone":
+        return _handset(stage, path)
+    name, scale = {"bag": ("SM_MedicalBag_01a.usd", .334), "box": ("SM_MedicalBox_01g.usd", .58)}[kind]
+    return create_parcel(stage, path, assets / "indoor/Isaac/Environments/Hospital/Props" / name, scale)
+
+
 def _pose(ops, value):
     from pxr import Gf
 
@@ -108,12 +116,10 @@ class Embodiment:
         self.nhulls = len(self.paths)
         self.box_body = None
         self.box_index = None
-        prop_root = assets / "indoor/Isaac/Environments/Hospital/Props"
         ops = []
         for key, item in world.items.items():
             path = self.root + f"/P{len(ops):02d}"
-            name, scale = ("SM_MedicalBag_01a.usd", .334) if item.kind == "bag" else ("SM_MedicalBox_01g.usd", .58)
-            prop, size = create_parcel(stage, path, prop_root / name, scale)
+            prop, size = create_prop(stage, path, assets, item.kind)
             for mesh in Usd.PrimRange(prop.GetPrim()):
                 if mesh.IsA(UsdGeom.Mesh) and mesh.HasAPI(UsdPhysics.CollisionAPI):
                     UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr("convexHull")
@@ -129,7 +135,7 @@ class Embodiment:
         for p in world.people:
             if p.role == NpcArchetype.PHONE or p.assignment == "photo":
                 path = self.root + f"/T{p.index:03d}"
-                prop, size = _handset(stage, path)
+                prop, size = create_prop(stage, path, assets, "phone")
                 self.paths.append(path)
                 self.devices.append(p.index)
                 self.extents.append(size.tolist())
@@ -156,9 +162,12 @@ class Embodiment:
         return np.vstack([frame.hulls.reshape(-1, 7), np.asarray(objects, np.float32)])
 
     def attach(self):
+        import isaacsim.core.experimental.utils.stage as stage_utils
         import omni.physics.tensors as tensors
 
-        self.sim = tensors.create_simulation_view("numpy")
+        stage_id = stage_utils.get_stage_id(stage_utils.get_current_stage(backend="usd"))
+        self.sim = tensors.create_simulation_view("numpy", stage_id=stage_id)
+        self.sim.set_subspace_roots("/")
         self.view = self.sim.create_rigid_body_view(self.root + "/*")
         names = list(self.view.prim_paths)
         if set(names) != set(self.paths) or len(names) != len(self.paths):
