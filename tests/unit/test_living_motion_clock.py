@@ -65,3 +65,27 @@ class MixedClockTests(unittest.TestCase):
         graph.evaluate(3.99, [waving])
         frame = graph.evaluate(4.01, [replace(waving, elapsed=4.01)])
         self.assertAlmostEqual(frame.palms[0, 1, 2], .0025, places=5)
+
+    def test_help_changes_only_the_remaining_prone_interval(self):
+        graph = self.graph(["fall", "idle"], 2)
+        # 两人同一时刻倒地，第一人在第 4.2 秒受到检查。
+        standing = Drive((0., 0., 0.), 0., action="idle")
+        initial = replace(standing, action="fall", elapsed=4.2, duration=24.)
+        dutiful = replace(initial, duration=12.2)
+        last = graph.evaluate(4.2, [initial, initial])
+        first = graph.evaluate(4.205, [replace(dutiful, elapsed=4.205), replace(initial, elapsed=4.205)])
+        shift = first.palms[:, 1, 2] - last.palms[:, 1, 2]
+        self.assertGreater(shift[0], shift[1])
+        self.assertGreater(shift[1], 0.)
+        self.assertLess(shift[0], .001)
+        # 测试片长 120 帧，最后 48 帧仍以每秒 30 帧播放。
+        rise = graph.evaluate(10.6, [replace(dutiful, elapsed=10.6), replace(initial, elapsed=10.6)])
+        self.assertAlmostEqual(rise.palms[0, 1, 2], .6, places=5)
+        self.assertLess(rise.palms[1, 1, 2], .6)
+        done = graph.evaluate(12.2, [replace(dutiful, elapsed=12.2), replace(initial, elapsed=12.2)])
+        self.assertAlmostEqual(done.palms[0, 1, 2], 1., places=5)
+        graph.evaluate(12.5, [standing, standing])
+        reset = graph.evaluate(12.8, [replace(initial, elapsed=.2)]*2)
+        again = graph.evaluate(13.1, [replace(initial, elapsed=.5)]*2)
+        self.assertGreater(reset.palms[0, 1, 2], again.palms[0, 1, 2])
+        self.assertAlmostEqual(again.palms[0, 1, 2], .125, places=5)

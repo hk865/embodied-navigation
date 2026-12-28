@@ -179,9 +179,14 @@ class MotionBank:
             self.q[model_indices, i], self.q[model_indices, j], w)
 
 
-def _hold(t, total, first, last, end):
+def _hold(t, total, first, last, end, previous=None):
     """留出下蹲和起身的原始时长，按状态机本轮等待时长缩放中间段。"""
     a, b = first / 30, max(first / 30 + 0.05, total - (end - last) / 30)
+    if previous is not None:
+        then, frame = previous
+        if first <= frame < last and then <= t < b:
+            # 施救会缩短倒地期限。只改变剩下的微动速度，保留刚刚实采的躯干和四肢姿态。
+            return frame + (last - frame) * ((t - then) / (b - then))
     return float(np.interp(t, (0, a, b, b + (end - last) / 30), (0, first, last, end)))
 
 
@@ -216,7 +221,7 @@ def transfer_phase(old, new, distance, phase, old_range, new_range):
     return (cycle + LEFT_PEAK[new] / m - distance / next_stride) % 1.
 
 
-def key_frame(tag, d, offset, length, stride, phase):
+def key_frame(tag, d, offset, length, stride, phase, *, previous=None):
     t = d.elapsed
     if tag in GAITS:
         return offset + (d.distance / stride + phase) % 1 * length
@@ -228,7 +233,7 @@ def key_frame(tag, d, offset, length, stride, phase):
     elif tag == "retrieve":
         frame = np.interp(t, (0., RETRIEVE_S, d.duration), (0, RETRIEVE_FRAME, length))
     elif tag == "fall":
-        frame = _hold(t, d.duration, 44, 72, length)
+        frame = _hold(t, d.duration, 44, 72, length, previous)
     elif tag in ("left", "right", "back"):
         frame = length * min(1., t / max(d.duration, .5))
     elif tag in ("idle", "lift", "tired", "phone", "portrait", "lean", "watch", "look"):
@@ -251,6 +256,7 @@ class MotionGraph:
         self.phases = phases
         self.gait_phase = list(phases)
         self.crossfade = {}
+        self.fall_frames = {}
         self.planted = {}
         self.retreats = {}
         self.tags = [(None, False, "")] * len(models)
@@ -302,7 +308,14 @@ class MotionGraph:
                         residual = shift, spin_delta
                     self.crossfade[i] = old, previous, self.gait_phase[i], residual
                     self.gait_phase[i] = transfer_phase(old, tag, d.distance, self.gait_phase[i], previous, info)
-            frame = key_frame(tag, d, *info, self.gait_phase[i] if tag in GAITS else self.phases[i])
+            phase = self.gait_phase[i] if tag in GAITS else self.phases[i]
+            if tag == "fall":
+                frame = key_frame(tag, d, *info, phase, previous=self.fall_frames.get(i))
+                self.fall_frames[i] = d.elapsed, frame - info[0]
+            else:
+                frame = key_frame(tag, d, *info, phase)
+                if old == "fall":
+                    self.fall_frames.pop(i)
             frames.append(2 * info[0] + info[1] - frame if reverse else frame)
             keys.append((tag, reverse, d.overlay))
             if d.overlay:
