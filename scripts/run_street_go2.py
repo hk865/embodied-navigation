@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--lio-threads", type=int, help="给前端的并行运行库设置线程限制，实际效果依赖构建")
     parser.add_argument("--lio-cpu", type=int, help="仅将前端绑定到指定逻辑核，复播沿用并核实该约束")
     parser.add_argument("--imu-profile", type=Path, help="冻结前端陀螺噪声和零偏估计参数的差量配置")
+    parser.add_argument("--visual-levels", type=int, choices=range(1, 5),
+                        help="显式冻结视觉图块金字塔层数，省略时保持原始配置")
     parser.add_argument("--scan-prefix", type=Path, required=True, help="与本检出匹配的 SCAN 安装目录")
     parser.add_argument("--lio-prefix", type=Path, required=True, help="含扫描消息和原生前端的构建前缀")
     args = parser.parse_args()

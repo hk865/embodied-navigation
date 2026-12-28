@@ -321,6 +321,8 @@ def _collect(run, meta):
                    pose_source=meta["pose_source"], imu_profile=meta.get("imu_profile"),
                    operator_resolution_m=meta.get("operator_resolution_m"), observation_only=meta.get("observation_only"),
                    decision_hz=episode["decision_hz"], skin_queue_steps=episode["skin_queue_steps"])
+    if "estimator_profile" in meta:
+        profile["estimator_profile"] = meta["estimator_profile"]
     result = dict(run=run.name, source_commit=meta["commit"], source_clean=not meta["changes"],
                   capture_sealed=sealed,
                   population=episode["population"], travel_m=episode["travel_m"], profile=profile,

@@ -203,10 +203,11 @@ def add_cast(root, folder, street, take, seconds, *, kit=None):
                        motion_verified=None, street=str(street.relative_to(root)), geometry=geometry)
 
 
-def freeze_imu(folder, profile):
-    """仅允许差分调整估计器噪声和偏置，不允许改传感器、时钟、外参和订阅来源。"""
-    options = load_json(profile)
-    if not isinstance(options, dict) or not options or options.keys() - {"gyr_cov", "ba_bg_est_en"}:
+def freeze_imu(folder, profile, *, visual_levels=None):
+    """惯导差量与视觉层数分开准入，共用同一份冻结配置，不开放话题和外参覆盖。"""
+    options = {} if profile is None else load_json(profile)
+    if (not isinstance(options, dict) or (not options and profile is not None)
+            or options.keys() - {"gyr_cov", "ba_bg_est_en"}):
         raise ValueError("仅支持陀螺噪声和偏置估计参数")
     cov = options.get("gyr_cov", 1.)
     if type(cov) not in (int, float) or not math.isfinite(cov) or cov <= 0:
@@ -217,16 +218,27 @@ def freeze_imu(folder, profile):
 
     base = project_root() / "configs/simulation/dynanav/fastlivo_livo.yaml"
     config = yaml.safe_load(base.read_text())
-    config["/**"]["ros__parameters"]["imu"].update(options)
+    params = config["/**"]["ros__parameters"]
+    params["imu"].update(options)
+    record = dict(changes=options, original_sha256=sha256_file(base))
+    if visual_levels is not None:
+        # 沿用前端原参数拼写。限制在基线层数以内，避免最粗一级的采样范围超过标定图幅。
+        key = "patch_pyrimid_level"
+        if type(visual_levels) is not int or not 1 <= visual_levels <= params["vio"][key]:
+            raise ValueError("视觉层数须为正整数且不超过基线")
+        params["vio"][key] = visual_levels
+        record["visual_changes"] = {key: visual_levels}
     path = folder / "config/estimator.yaml"
     path.write_text(yaml.safe_dump(config))
-    return path, dict(changes=options, original_sha256=sha256_file(base), frozen_sha256=sha256_file(path))
+    record["frozen_sha256"] = sha256_file(path)
+    return path, record
 
 
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
             living=None, bank=None, population=None, seed=None, backend_pose=False,
-            operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None, lio_cpu=None):
+            operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None, lio_cpu=None,
+            visual_levels=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     require_cpu(lio_cpu)
@@ -310,8 +322,10 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             launch.extend(["--lio-threads", str(lio_threads)])
         if lio_cpu is not None:
             launch.extend(["--lio-cpu", str(lio_cpu)])
-        if imu_profile is not None:
-            path, meta["imu_profile"] = freeze_imu(folder, imu_profile)
+        overlay = imu_profile is not None or visual_levels is not None
+        if overlay:
+            path, frozen = freeze_imu(folder, imu_profile, visual_levels=visual_levels)
+            meta["imu_profile" if imu_profile is not None else "estimator_profile"] = frozen
             launch.extend(["--livo-config", str(path)])
             atomic_write_json(manifest, meta, ensure_ascii=False)
         from .living.telemetry import memory_samples
@@ -322,9 +336,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                                     depth=depth, lio_cpu=lio_cpu)
                 if lio_cpu is not None:
                     meta["mapper_affinity_sha256"] = sha256_file(native / "observer/affinity.json")
-        if imu_profile is not None:
+        if overlay:
             effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
-            if effective != meta["imu_profile"]["frozen_sha256"]:
+            if effective != frozen["frozen_sha256"]:
                 raise ValueError("实际前端配置与本次冻结配置不一致")
         review = review_native_motion(native)
         atomic_write_json(private / "motion.json", review, ensure_ascii=False, indent=2)
