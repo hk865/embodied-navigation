@@ -12,6 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json
+from embodied_navigation.visualization.street_bev import near_field_view
 from embodied_navigation.perception.street_observer import (
     ExactTriples, Frame, FrameStore, LIO_CLOUD, LIO_ODOMETRY, NS, ObservationOptions,
     ObservationPump, PublisherGuard, RGB, TOPICS, coverage_counts, read_latest,
@@ -45,6 +46,17 @@ def input_frame(stamp, *, floor=True):
 
 
 class PairingTests(TestCase):
+    def test_zoom_preserves_measured_cells_even_under_center_and_ticks(self):
+        grid = np.full((192, 192), -1, dtype=np.int8)
+        grid[96, 96] = grid[96, 86] = grid[76, 96] = grid[63, 66] = 1
+        grid[95, 95] = 0
+        before = grid.copy()
+        image = near_field_view(grid, .1)
+        self.assertEqual(image.shape, (384, 384, 3))
+        self.assertEqual(int(np.all(image == [255, 171, 76], axis=-1).sum()), 3*36)
+        self.assertEqual(int(np.all(image == [111, 200, 183], axis=-1).sum()), 36)
+        np.testing.assert_array_equal(grid, before)
+
     def test_exact_intersection_discards_gaps_without_retiming(self):
         sync = ExactTriples()
 
