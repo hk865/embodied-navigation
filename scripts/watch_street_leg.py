@@ -16,7 +16,7 @@ def main():
     p.add_argument("--wall-s", type=float, default=180., help="单段策略运行的墙钟上限")
     result = watch_leg(**vars(p.parse_args()))
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if result["status"] in ("completed", "cancelled", "superseded", "preempted") else 1
+    return 0 if result["status"] in ("completed", "cancelled", "preempted") else 1
 
 
 if __name__ == "__main__":

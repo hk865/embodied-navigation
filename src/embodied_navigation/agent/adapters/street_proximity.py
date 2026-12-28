@@ -137,7 +137,9 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
     source = load_json(summary)
     if source.get("status") != "observing":
         raise ValueError("本轮只读观测器未在运行")
-    started = source["started_monotonic_ns"]
+    started = source.get("started_monotonic_ns")
+    if type(started) is not int or started <= 0:
+        raise ValueError("观测器启动时戳无效")
     policy = ProximityPolicy()
     go2 = StreetGo2(run / "native/capture", backend_pose=backend_pose)
     began = last_view = time.monotonic()
@@ -149,6 +151,15 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
             log.flush()
             return fields
 
+        def cancel(**evidence):
+            result = go2.cancel_leg(seq)
+            if result["status"] == "superseded":
+                # 后续序号可能已被拒绝。不能重发并清掉新请求，也不能把写入冲突当作完成。
+                after, _ = go2.leg_status(seq)
+                result = dict(status=after if after in ("completed", "cancelled", "preempted") else "unconfirmed",
+                              status_after_conflict=after)
+            return record(**result, **evidence, samples=sample_count)
+
         try:
             record(seq=seq, started_monotonic_ns=started, wall_s=wall_s, backend_pose=backend_pose)
             while True:
@@ -156,12 +167,13 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
                 elapsed = time.monotonic() - began
                 if elapsed >= wall_s:
                     return record(status="expired", samples=sample_count)
-                if leg is None:
+                if leg is None and state != "holding":
                     if state != "inactive" or elapsed > 1.:
                         return record(status=state, samples=sample_count)
                     time.sleep(.035)
                     continue
-                view = read_latest(folder, started_monotonic_ns=started)
+                # 暂停时航点仍可恢复。只等新配对，不使用暂停前的运动请求外推。
+                view = read_latest(folder, started_monotonic_ns=started) if leg is not None else None
                 # 三路观测内部严格同戳，较新的导航回执仅用于监测时效与读取当前命令。
                 if (view and abs(leg["stamp_ns"] - view["stamp_ns"]) <= .30 * NS
                         and (policy.stamp is None or view["stamp_ns"] > policy.stamp)):
@@ -170,12 +182,10 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
                     decision = policy.evaluate(view, leg["requested"])
                     record(**leg, measured_ns=policy.stamp, decision=decision)
                     if decision:
-                        return record(**go2.cancel_leg(seq), decision=decision, samples=sample_count,
-                                      measured_ns=policy.stamp, requested=leg["requested"])
+                        return cancel(decision=decision, measured_ns=policy.stamp, requested=leg["requested"])
                 if time.monotonic() - last_view > 2.:
                     # 同步观测丢失时放弃本段并交还操作者，不授权替代目标。
-                    return record(**go2.cancel_leg(seq), decision=dict(reason="lost_view"),
-                                  samples=sample_count, last_measured_ns=policy.stamp)
+                    return cancel(decision=dict(reason="lost_view"), last_measured_ns=policy.stamp)
                 time.sleep(.035)
         finally:
             go2.close()

@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 import unittest
+from unittest.mock import Mock, patch as replace_input
 
 import numpy as np
 
+from embodied_navigation.agent.adapters import street_proximity
 from embodied_navigation.agent.adapters.street import StreetGo2
 from embodied_navigation.agent.adapters.street_proximity import Arc, ProximityPolicy
 from embodied_navigation.planning.exploration import waypoint_mailbox as mail
@@ -144,3 +146,144 @@ class Transaction(unittest.TestCase):
         self.assertEqual(result["status"], "unconfirmed")
         self.assertFalse(result["closed"])
         self.assertFalse(result["accepted"])
+
+    def hold(self):
+        now = time.perf_counter()
+        self.native.tick(1., None, None, None, None, None, False, now, now,
+                         frame_id="dynanav_lio_map", child_frame_id="go2_imu", pose_source=self.source)
+
+    def test_hold_is_not_a_completed_leg(self):
+        self.hold()
+        self.assertEqual(self.port.leg_status(1), ("holding", None))
+        self.assertIsNone(self.port.read_observation())
+        self.tick()
+        self.assertEqual(self.port.leg_status(1)[0], "tracking")
+
+    def test_hold_can_cancel_only_the_still_exclusive_leg(self):
+        self.hold()
+        result = self.port.cancel_leg(1, timeout_s=.001)
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertIsNone(result["stamp_ns"])
+        request = json.loads(self.native.request_path.read_text())
+        self.assertEqual((request["action"], request["seq"], request["pose_source"]), ("cancel", 2, self.source))
+        self.tick()
+        self.assertEqual(self.port.leg_status(1), ("cancelled", None))
+
+    def test_rejected_next_sequence_does_not_replace_current_leg(self):
+        mail.submit(self.folder, action="goto", goal=(3., 0., 0.), pose_source=self.source,
+                    extra=dict(action_epoch=1, preempt=True))
+        self.tick()
+        mail.submit(self.folder, action="goto", goal=(2., 1., 0.), pose_source=self.source,
+                    extra=dict(action_epoch=0))
+        self.tick()
+        self.assertEqual(self.port.cancel_leg(2)["status"], "superseded")
+        self.assertEqual(self.port.leg_status(2)[0], "tracking")
+        self.assertEqual(mail.next_sequence(self.folder), 4)
+
+    def test_non_goto_and_other_epoch_cannot_complete_accepted_leg(self):
+        fields = dict(run_id="capture", protocol_version=1, seq=1, action_epoch=0)
+        rows = [dict(fields, event=k) for k in ("yaw_complete", "cancel_accepted", "stop_accepted")]
+        rows.extend([dict(fields, event="waypoint_reached", action_epoch=1),
+                     dict(fields, event="waypoint_reached", action_epoch=False),
+                     dict(fields, event="waypoint_reached", run_id=None),
+                     dict(fields, event="waypoint_reached", protocol_version=True),
+                     dict(fields, event="waypoint_reached", run_id="other"),
+                     dict(fields, event="action_cancelled", action="yaw", cancelled_by_seq=2),
+                     dict(fields, event="action_preempted", action="goto", preempted_action_epoch=1,
+                          preempted_by_seq=2),
+                     dict(fields, event="cancel_accepted", seq=2)])
+        with self.native.receipts_path.open("a", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(row)+"\n")
+        self.assertEqual(self.port.leg_status(1)[0], "tracking")
+        self.assertEqual(self.port.leg_status(2), ("unconfirmed", None))
+        with self.native.receipts_path.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(dict(fields, event="waypoint_reached"))+"\n")
+        self.assertEqual(self.port.leg_status(1), ("completed", None))
+
+    def test_native_preemption_keeps_old_epoch_distinct(self):
+        mail.submit(self.folder, action="goto", goal=(3., 0., 0.), pose_source=self.source,
+                    extra=dict(action_epoch=1, preempt=True))
+        self.tick()
+        self.assertEqual(self.port.leg_status(1), ("preempted", None))
+        self.assertEqual(self.port.leg_status(2)[0], "tracking")
+
+    def test_missing_receipts_do_not_reuse_cached_acceptance(self):
+        self.assertEqual(self.port.leg_status(1)[0], "tracking")
+        self.native.receipts_path.unlink()
+        self.assertEqual(self.port.cancel_leg(1, timeout_s=.01), dict(status="unconfirmed"))
+        self.assertEqual(self.submit()["seq"], 2)
+
+    def test_cancel_only_counts_acknowledgement_after_submission(self):
+        row = dict(run_id="capture", protocol_version=1, event="cancel_accepted", seq=2, action_epoch=0)
+        with self.native.receipts_path.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(row)+"\n")
+        result = self.port.cancel_leg(1, timeout_s=.02)
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertFalse(result["accepted"])
+        self.assertFalse(result["closed"])
+
+    def test_redirect_or_invalid_wait_never_posts_a_cancel(self):
+        for key in (".operator-state.lock", "waypoint-inbox", "request.json", "operator-state.json",
+                    "receipts.jsonl", "observation.json"):
+            with self.subTest(key=key), replace_input.object(Path, "is_symlink", lambda p: p == self.folder / key):
+                with self.assertRaises(ValueError):
+                    self.port.cancel_leg(1, timeout_s=.01)
+        for timeout in (0., float("nan"), True):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                self.port.cancel_leg(1, timeout_s=timeout)
+        self.assertEqual(self.submit()["seq"], 2)
+
+
+class SingleLegMonitor(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = Mock()
+        self.port.cancel_leg.return_value = dict(status="cancelled")
+        self.tracking = ("tracking", dict(seq=1, stamp_ns=1_000_000_000, requested=(.5, 0., 0.)))
+        self.holding = ("holding", None)
+        self.clock = 0.
+
+    def watch(self, states, views):
+        folder = self.root / "measured/egoview"
+        timer = Mock()
+        timer.monotonic_ns.return_value = 1
+        timer.monotonic.side_effect = lambda: self.clock
+        timer.sleep.side_effect = lambda _: setattr(self, "clock", self.clock+.7)
+        self.port.leg_status.side_effect = states
+        meta = dict(status="observing", started_monotonic_ns=1)
+        with (replace_input.object(street_proximity, "time", timer),
+              replace_input.object(street_proximity, "observation_folder", return_value=folder),
+              replace_input.object(street_proximity, "load_json", return_value=meta),
+              replace_input.object(street_proximity, "StreetGo2", return_value=self.port),
+              replace_input.object(street_proximity, "read_latest", side_effect=views)):
+            folder.parent.mkdir(exist_ok=True)
+            result = street_proximity.watch_leg(self.root, 1)
+        self.port.close.assert_called_once()
+        self.port.cancel_leg.assert_called_once_with(1)
+        return result
+
+    def test_brief_late_hold_recovers_without_reusing_previous_motion(self):
+        states = [self.tracking, self.tracking, self.holding, self.tracking]
+        result = self.watch(states, [patch(1., side=0), patch(1.1, side=0), patch(1.2, 4)])
+        self.assertEqual(result["decision"]["reason"], "swept_return")
+        self.assertEqual(result["samples"], 3)
+
+    def test_sustained_hold_uses_observation_timeout(self):
+        result = self.watch([self.holding]*4, [])
+        self.assertEqual(result["decision"], dict(reason="lost_view"))
+        self.assertEqual(result["samples"], 0)
+        self.assertGreater(self.clock, 2.)
+
+    def test_conflict_without_confirmed_handoff_is_not_success(self):
+        self.port.cancel_leg.return_value = dict(status="superseded")
+        result = self.watch([self.tracking, self.tracking], [patch(1., 4)])
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertEqual(result["status_after_conflict"], "tracking")
+
+    def test_confirmed_preemption_never_requests_a_second_cancel(self):
+        self.port.cancel_leg.return_value = dict(status="superseded")
+        result = self.watch([self.tracking, ("preempted", None)], [patch(1., 4)])
+        self.assertEqual(result["status"], "preempted")
