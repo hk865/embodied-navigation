@@ -12,6 +12,7 @@ from .perception import intersects
 
 SLOT_SPACING_M = .87
 RESPONSE_S = .55
+WALK_ACCELERATION = 2.3
 EVASIVE_ACCELERATION = 4.6
 
 
@@ -414,7 +415,7 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
             preferred -= left(normalize(delta, .085))
         constraints.append(half_plane(delta, v, vel, radius, 1.6, dt, share))
     desired = solve_velocity(preferred, speed, constraints)
-    acceleration = EVASIVE_ACCELERATION if evasive else 2.3
+    acceleration = EVASIVE_ACCELERATION if evasive else WALK_ACCELERATION
     velocity = v + clamp_speed(desired - v, acceleration * dt)
     # 近足制动会把朝向机器狗的整步缩到零。在接触前先保留切向速度以便侧绕。
     obstacle = near_foot(seen)
