@@ -92,6 +92,10 @@ class Citizen:
     startled_clear: bool = True
     flinch: str = "back"
     encounter: str = ""
+    inspect_at: np.ndarray | None = None
+    inspect_yaw: float = 0.
+    yield_until: float = -math.inf
+    yield_after: float = -math.inf
     witness: str = ""
     witness_key: tuple = ()
     spent_incidents: set = field(default_factory=set)

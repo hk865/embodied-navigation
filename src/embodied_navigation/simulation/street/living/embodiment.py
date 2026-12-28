@@ -151,7 +151,7 @@ class Embodiment:
             self.paths.append(path)
             ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
         for p in world.people:
-            if p.role == NpcArchetype.PHONE or p.assignment == "photo":
+            if p.role in (NpcArchetype.PHONE, NpcArchetype.CURIOUS) or p.assignment == "photo":
                 path = self.root + f"/T{p.index:03d}"
                 prop, size = create_prop(stage, path, assets, "phone")
                 self.paths.append(path)

@@ -4,13 +4,49 @@ import unittest
 
 import numpy as np
 
+from embodied_navigation.simulation.street.living.citizens import Intent
 from embodied_navigation.simulation.street.living.perception import Percept, Sense, StimulusBus, Visual
-from embodied_navigation.simulation.street.living.reaction import witness
+from embodied_navigation.simulation.street.living.reaction import encounter, witness
 from embodied_navigation.simulation.street.living.world import limit_footstep
 from living_fixtures import dog, world
 
 
 class AttentionTests(unittest.TestCase):
+    def test_one_body_turn_per_step_even_when_head_tracks_sound(self):
+        scene = world()
+        p = scene.people[8]
+        p.yaw = 0.
+        for i, aim in enumerate([None, 2., -2.]):
+            before = p.yaw
+            scene.time = i * scene.dt
+            scene._integrate(p, Intent("pause", face=aim), np.zeros(2), Percept(bearing=3.))
+            self.assertAlmostEqual(p.yaw - before, 2.37 * scene.dt)
+            self.assertAlmostEqual(p.heading_rate, 2.37)
+            self.assertLessEqual(abs(p.look), .96)
+
+    def test_temporary_blindness_does_not_track_future_dog_or_restart_crouch(self):
+        scene = world()
+        p = scene.people[2]
+        pose = dog(p.xy - [p.inspection_m, 0])
+        obs = Percept(dog=pose, dog_distance=p.inspection_m, channel="central")
+        first = encounter(p, obs, 3., scene.net, scene.announce)
+        p.label = first.label
+        self.assertEqual(first.label, "inspect")
+        pose.xyz[1] += .49
+        held = encounter(p, Percept(), 3.5, scene.net, scene.announce)
+        self.assertEqual((held.label, held.face), (first.label, first.face))
+        self.assertEqual(encounter(p, obs, 3.6, scene.net, scene.announce).label, "inspect")
+        self.assertIsNone(encounter(p, Percept(), 4.5, scene.net, scene.announce))
+
+    def test_yield_does_not_toggle_at_the_bubble_edge(self):
+        scene = world()
+        p = scene.people[8]
+        for i in range(10):
+            dist = max(2., p.traits.bubble + 1.) + (-1)**(i+1) * .01
+            obs = Percept(dog=dog(p.xy + [dist, 0.]), channel="central", dog_distance=dist)
+            self.assertEqual(encounter(p, obs, .1 * i, scene.net, scene.announce).label, "yield")
+        self.assertEqual(sum(e["kind"] == "yield" for e in scene.log), 1)
+
     def test_fall_waits_for_free_swept_path(self):
         env = world(layout="ward")
         a, p, passer = env.activities, env.people[6], env.people[15]

@@ -128,11 +128,21 @@ def witness(p, seen, now, network, announce):
 
 
 def encounter(p, seen, now, network, announce):
+    # 让行承诺持续到侧步落定。恰好踩在警戒半径上的人不应每帧重新起步。
+    if p.encounter == "yield":
+        if now < p.yield_until and math.dist(p.xy, p.step_aside) > .18:
+            heading = face(p.xy, seen.dog.xyz) if seen.dog else None
+            return Intent("yield", p.step_aside, 1.26, focus=heading, layer="social")
+        p.encounter = ""
+        p.yield_after = now + 2.4
     if seen.dog is None:
         if p.encounter == "inspect" and now >= p.interest_until:
             p.encounter, p.cooldown = "", now + 35.
-        if p.encounter == "yield" and now - p.saw_dog < .75:
-            return Intent("yield", p.step_aside, 1.3, layer="social")
+        elif p.encounter == "inspect" and now - p.saw_dog < .7:
+            # 低头拍摄会短时丢失目标。只保留刚才看到的位置，不能更新不可见对象的朝向。
+            if p.label == "inspect":
+                return Intent("inspect", pose="bend", duration=3., face=p.inspect_yaw, overlay="phone", layer="social")
+            return Intent("block", p.inspect_at, .95, focus=p.inspect_yaw, layer="social")
         return None
     dog = seen.dog
     p.saw_dog = now
@@ -145,10 +155,13 @@ def encounter(p, seen, now, network, announce):
         if now >= p.interest_until:
             p.cooldown, p.encounter = now + 35., "yield"
             p.step_aside = _escape(p, dog, network, False)
+            p.yield_until = now + 1.8
             return Intent("yield", p.step_aside, 1.3, layer="social")
         ahead = dog.xyz[:2] + p.inspection_m * bearing(dog.yaw)
-        if math.dist(ahead, p.xy) < .32 or not network.free(ahead):
-            return Intent("inspect", pose="bend", duration=3., face=toward, layer="social")
+        p.inspect_at, p.inspect_yaw = ahead, toward
+        margin = .72 if p.label == "inspect" else .32
+        if math.dist(ahead, p.xy) < margin or not network.free(ahead):
+            return Intent("inspect", pose="bend", duration=3., face=toward, overlay="phone", layer="social")
         return Intent("block", ahead, 1.22, focus=toward, layer="social")
     if p.role == NpcArchetype.GUARD and seen.dog_distance < 5. and now >= p.cooldown:
         if p.label == "greet" and now - p.label_since >= 2.8:
@@ -157,10 +170,11 @@ def encounter(p, seen, now, network, announce):
             return Intent("greet", pose="wave", face=toward, layer="social")
     if seen.dog_distance < max(2., p.traits.bubble + 1.) or seen.ttc < 2.8:
         if p.traits.compliance >= .5:
-            if p.encounter != "yield" or p.step_aside is None:
-                p.step_aside = _escape(p, dog, network, False)
-                announce("yield", p, seen.channel)
-            p.encounter = "yield"
+            if now < p.yield_after and seen.ttc > 1.8:
+                return None
+            p.step_aside = _escape(p, dog, network, False)
+            announce("yield", p, seen.channel)
+            p.encounter, p.yield_until = "yield", now + 1.8
             return Intent("yield", p.step_aside, 1.26, focus=toward, layer="social")
         if p.encounter != "assert":
             announce("assert_right_of_way", p, seen.channel)

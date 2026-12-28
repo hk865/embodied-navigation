@@ -139,6 +139,19 @@ class LivingWorld:
         goal_yaw = intent.face
         if goal_yaw is None and speed > .085:
             goal_yaw = math.atan2(velocity[1], velocity[0])
+        focus = intent.focus
+        if seen.bearing is not None:
+            p.last_focus, p.search_until = seen.bearing, self.time + 1.2
+        searching = self.time < p.search_until and intent.layer != "reflex"
+        if searching:
+            focus = p.last_focus
+        elif focus is None and seen.dog is not None and p.traits.curiosity > .42:
+            focus = face(p.xy, seen.dog.xyz)
+        # 超出颈部转角时将声源和视线合成一个转身目标，每个决策步只积分一次。
+        if (focus is not None and speed < .05 and intent.layer != "reflex"
+                and (searching or goal_yaw is None) and abs(wrap_angle(focus - p.yaw)) > 1.02
+                and not self.activities.priority(p)):
+            goal_yaw = focus
         change = wrap_angle(goal_yaw - p.yaw) if goal_yaw is not None else 0.
         turn = 3.65 if intent.layer == "reflex" else 2.37
         p.heading_rate = min(turn, max(-turn, change / dt))
@@ -151,20 +164,6 @@ class LivingWorld:
         p.covered += step
         p.energy = max(0., min(1., p.energy - step * (.027 - .019 * p.traits.stamina)
                                + (.082 * dt if intent.label == "seated" else 0.)))
-        focus = intent.focus
-        if seen.bearing is not None:
-            p.last_focus, p.search_until = seen.bearing, self.time + 1.2
-        if self.time < p.search_until and intent.layer != "reflex":
-            focus = p.last_focus
-            if speed < .05 and not self.activities.priority(p) and abs(wrap_angle(focus - p.yaw)) > 1.02:
-                p.yaw = wrap_angle(p.yaw + math.copysign(turn * dt, wrap_angle(focus - p.yaw)))
-        elif focus is None and seen.dog is not None and p.traits.curiosity > .42:
-            focus = face(p.xy, seen.dog.xyz)
-        if focus is not None and goal_yaw is None and speed < .05:
-            # 声源来自背后时先转头，超出颈部活动范围再带动躯干。
-            body = wrap_angle(focus - p.yaw)
-            if abs(body) > 1.02 and not self.activities.priority(p):
-                p.yaw = wrap_angle(p.yaw + math.copysign(turn * dt, body))
         offset = wrap_angle(focus - p.yaw) if focus is not None else 0.
         target = min(.96, max(-.96, offset))
         p.look += max(-.31, min(.31, target - p.look))
