@@ -1,6 +1,7 @@
 """单段避险只读公开传感器，定向撤销不能吞掉后来到达的人工航点。"""
 
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -287,3 +288,41 @@ class SingleLegMonitor(unittest.TestCase):
         self.port.cancel_leg.return_value = dict(status="superseded")
         result = self.watch([self.tracking, ("preempted", None)], [patch(1., 4)])
         self.assertEqual(result["status"], "preempted")
+
+
+def blob(step, x, y):
+    """用分米指定二乘二占据块中心。"""
+    return patch(1.+step*.1, x-1, y-1)
+
+
+class TurnVelocity(unittest.TestCase):
+    def test_prior_frame_components_do_not_create_a_hit(self):
+        policy = ProximityPolicy()
+        for i, x in enumerate((26, 24, 22)):
+            self.assertIsNone(policy.evaluate(blob(i, x, -4), (0., 0., -.15)))
+
+    def test_prior_frame_components_do_not_hide_a_hit(self):
+        policy = ProximityPolicy()
+        for i in range(3):
+            hit = policy.evaluate(blob(i, -1-i, 14-i), (0., 0., -.15))
+            if i < 2:
+                self.assertIsNone(hit)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["reason"], "converging_returns")
+        np.testing.assert_allclose(hit["cell_xy_m"], [-.3, 1.2])
+
+    def test_opposite_turns_cancel_once_without_rotating_fresh_velocity(self):
+        # 相邻两个等长区间反向转过相同角度，首尾机身系重合。
+        # 中间位置相消后，合成速度必须等于两步净位移除以总时间。
+        policy = ProximityPolicy()
+        for i, turn in enumerate((0., .15, -.15, .15)):
+            result = policy.evaluate(blob(i, 16-i, 2), (0., 0., turn))
+            if not i:
+                continue
+            old_point = complex((17-i)*.1, .2)
+            expected = (complex((16-i)*.1, .2)-old_point*complex(math.cos(turn*.1), -math.sin(turn*.1)))/.1
+            for actual in (policy.associations[0][1], policy.recent[0]):
+                np.testing.assert_allclose(actual, [expected.real, expected.imag], atol=1e-12, rtol=0.)
+            if i >= 2:
+                self.assertEqual(result["reason"], "converging_returns")
+                self.assertAlmostEqual(result["relative_speed_mps"], 1., places=12)

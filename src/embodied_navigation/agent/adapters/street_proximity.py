@@ -73,13 +73,18 @@ def groups(points, indices):
     return np.array(centers).reshape(-1, 2)
 
 
+def _prior_basis(theta):
+    """将上一机身系的行向量转到当前机身系。点先减机身位移，速度只换轴。"""
+    c, s = math.cos(theta), math.sin(theta)
+    return np.array([[c, -s], [s, c]])
+
+
 def associate(previous, centers, arc, dt):
     """只采用互为近邻且时间相隔足够短的估计。相对速度包含实际步态与请求差，不能作为人的身份或真值速度。"""
     if not .075 < dt < .25 or not len(previous) or not len(centers):
         return {}
     x, y, theta = arc.offsets(dt)
-    c, s = math.cos(theta), math.sin(theta)
-    expected = (previous - (x, y)) @ np.array([[c, -s], [s, c]])
+    expected = (previous - (x, y)) @ _prior_basis(theta)
     residuals = centers[:, None] - expected
     distance = np.linalg.norm(residuals, axis=-1)
     back = np.argmin(distance, axis=0)
@@ -107,12 +112,18 @@ class ProximityPolicy:
         xy = points[local]
         arc = Arc(requested)
         centers = groups(xy, indices[local])
-        matches = associate(self.centers, centers, arc, (stamp-(self.stamp or stamp))/NS)
+        dt = (stamp-(self.stamp or stamp))/NS
+        matches = associate(self.centers, centers, arc, dt)
         moving, velocity = [], []
+        basis = _prior_basis(requested[2]*dt)
         for i, (j, v) in matches.items():
-            if j in self.recent and v @ self.recent[j] > .21 and np.linalg.norm(v-self.recent[j]) < 1.25:
+            if j not in self.recent:
+                continue
+            # v 已经在当前机身系。只旋转历史速度一次，保持关联存档和下一轮历史的原值。
+            prior = self.recent[j] @ basis
+            if v @ prior > .21 and np.linalg.norm(v-prior) < 1.25:
                 moving.append(centers[i])
-                velocity.append((v+self.recent[j])/2)
+                velocity.append((v+prior)/2)
         self.centers, self.stamp = centers, stamp
         self.recent = {i: v for i, (_, v) in matches.items()}
         self.associations = matches
