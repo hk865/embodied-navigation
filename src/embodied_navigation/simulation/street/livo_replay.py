@@ -1,6 +1,5 @@
 """通过原生只读观察器回放已核验的扫描包。仅发布完整扫描、惯性、图像和原始时钟。"""
 
-from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -11,28 +10,14 @@ import time
 import traceback
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
-from embodied_navigation.project import data_root, project_root
-from .launch import check_volume, freeze, interrupt
+from embodied_navigation.project import data_root
+from .launch import check_volume, freeze, interrupt, managed_child
 from .native import require_free_domain, recorder_environment
 from .livo_review import review
 from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS
 
 INPUTS = [CLOCK, IMU, RGB, SCAN]
 OUTPUTS = [LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS]
-
-
-@contextmanager
-def _child(command, log, env, sig):
-    """各原生工具各自管理子进程。只通知本次新启动的进程，并等待其清理收据。"""
-    with log.open("x") as stream:
-        process = subprocess.Popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                                   cwd=project_root(), start_new_session=True)
-        try:
-            yield process
-        finally:
-            if process.poll() is None:
-                process.send_signal(sig)
-            process.wait()
 
 
 def _live(*children):
@@ -73,7 +58,7 @@ def _play(source, folder, domain, prefix, meta):
     play = ["ros2", "bag", "play", str(source / "sensors"), "--disable-keyboard-controls",
             "--delay", "2", "--read-ahead-queue-size", "256", "--topics", *INPUTS]
     meta.update(commands=[frontend, record, play])
-    with _child(frontend, folder / "observer.log", clock, signal.SIGTERM) as mapper:
+    with managed_child(frontend, folder / "observer.log", clock, signal.SIGTERM) as mapper:
         deadline = time.monotonic() + 30
         while not (observer / "ready.json").is_file():
             _live(mapper)
@@ -85,8 +70,8 @@ def _play(source, folder, domain, prefix, meta):
                 or {launch["clock_input"], *launch["sensor_inputs"]} != set(INPUTS)):
             raise ValueError("原生前端订阅与只读回放不符")
         meta["same_runtime"] = {k: launch[k] == digest for k, digest in meta["original"].items()}
-        with _child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
-            with _child(play, folder / "player.log", env, signal.SIGINT) as reader:
+        with managed_child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
+            with managed_child(play, folder / "player.log", env, signal.SIGINT) as reader:
                 while reader.poll() is None:
                     _live(mapper, writer)
                     time.sleep(0.1)

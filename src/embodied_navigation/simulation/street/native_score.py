@@ -12,8 +12,8 @@ from embodied_navigation.localization_mapping.backend import evaluation
 from embodied_navigation.localization_mapping.backend.map_store import MapStore
 from embodied_navigation.project import data_root
 from .launch import check_volume, freeze
-from .livo_review import estimate_groups, verified_output
-from .rtx_audit import IMU, LIO_ODOMETRY, POST_VIO
+from .livo_review import check_pose, estimate_groups, pose_status, verified_output
+from .rtx_audit import IMU, LIO_ODOMETRY, POST_VIO, POST_STATUS
 
 
 def score_group(private, truth, stamp_ns, trajectories, mount):
@@ -59,19 +59,27 @@ def synced_truth(stream, imu):
     return truth
 
 
-def _replay_poses(replay, comparison):
+def _read_estimates(folder, *, online=False):
     from embodied_navigation.localization_mapping.backend.node import pose_matrix
 
-    verified_output(replay, "estimates", comparison)
-    ticks, lio, post = [], [], []
-    for stamp, group in estimate_groups(replay):
+    ticks, lio, post, updates = [], [], [], []
+    for stamp, group in estimate_groups(folder, online=online):
         ticks.append(stamp)
+        for name in (LIO_ODOMETRY, POST_VIO):
+            check_pose(group[name])
         lio.append(pose_matrix(group[LIO_ODOMETRY].pose.pose))
         post.append(pose_matrix(group[POST_VIO].pose.pose))
+        updates.append(pose_status(group[POST_STATUS])["visual_update_applied"])
+    return ticks, dict(lio=lio, post_vio=post), updates
+
+
+def _replay_poses(replay, comparison):
+    verified_output(replay, "estimates", comparison)
+    ticks, poses, updates = _read_estimates(replay)
     if (not ticks or len(ticks) != comparison["paired"] or ticks[0] != comparison["first_ns"]
             or ticks[-1] != comparison["last_ns"]):
         raise ValueError("复播估计与配对收据不一致")
-    return ticks, dict(lio=lio, post_vio=post)
+    return ticks, poses, updates
 
 
 def verified_replay_source(replay, runs):
@@ -148,22 +156,49 @@ def matched_score(private, truth, stamps, raw, final, ticks, poses, mount, *, na
     trajectories = dict(input_odom=raw, replay_post_vio=post, replay_lio=np.asarray(poses["lio"])[indices],
                         final_map=final)
     result = score_group(private, truth, stamps, trajectories, mount)
-    seconds = np.asarray(stamps, dtype=np.int64) / 1e9
-    conversion, _ = evaluation._build_imu_to_base_transform(mount)
-    online_base = evaluation.apply_right_transform(np.asarray(raw), conversion)
-    replay_base = evaluation.apply_right_transform(post, conversion)
-    difference, series = evaluation.compute_trajectory_metrics(replay_base, online_base, seconds)
-    np.savez_compressed(private / "pairwise.npz", stamp_ns=np.asarray(stamps, dtype=np.int64),
-                        replay_index=indices, **series)
+    difference = direct_difference(private, stamps, raw, post, mount, indices)
     metrics = result["metrics"]
     baseline = metrics["input_odom"]["ate_3d_m"]["rmse"]
     candidate = metrics["replay_post_vio"]["ate_3d_m"]["rmse"]
     result.update(comparable=True, matched=len(indices), replay_total=len(ticks),
                   replay_only=len(ticks)-len(indices), evidence=evidence,
-                  post_vio_minus_input_ate_rmse_m=candidate-baseline,
-                  pairwise_base=dict(translation_m=difference["ate_3d_m"], rotation_deg=difference["aoe_deg"]),
+                  post_vio_minus_input_ate_rmse_m=candidate-baseline, pairwise_base=difference,
                   definition="全体在线关键帧与复播逐纳秒同戳。后视觉与原生输入的差值为复播减在线，仅比较该组。"
                              "两轨直接位姿差不作二次拟合。复播其余采样仍在全量组单独计分。")
+    return result
+
+
+def direct_difference(private, stamps, raw, post, mount, indices, *, name="pairwise"):
+    """完全相同的安装变换与纳秒时刻。直接位姿差不拟合原点。"""
+    seconds = np.asarray(stamps, dtype=np.int64) / 1e9
+    conversion, _ = evaluation._build_imu_to_base_transform(mount)
+    online_base = evaluation.apply_right_transform(np.asarray(raw), conversion)
+    replay_base = evaluation.apply_right_transform(post, conversion)
+    difference, series = evaluation.compute_trajectory_metrics(replay_base, online_base, seconds)
+    np.savez_compressed(private / (name + ".npz"), stamp_ns=np.asarray(stamps, dtype=np.int64),
+                        replay_index=indices, **series)
+    return dict(translation_m=difference["ate_3d_m"], rotation_deg=difference["aoe_deg"])
+
+
+def dense_score(private, truth, original, repeated, mount):
+    """全频双阶段分别比对，拒绝跳帧。四条轨迹共享在线后视觉起点，更新掩码不同也明列。"""
+    stamps, online, first_updates = original
+    ticks, replay, second_updates = repeated
+    indices = matching_indices(stamps, ticks)
+    if len(indices) != len(ticks):
+        raise ValueError("在线观测缺少复播时刻，不能对交集评分")
+    trajectories = {source + "_" + stage: data[stage] for stage in ("post_vio", "lio")
+                    for source, data in (("online", online), ("replay", replay))}
+    result = score_group(private, truth, ticks, trajectories, mount)
+    changes = np.flatnonzero(np.asarray(first_updates) != np.asarray(second_updates))
+    result.update(matched=len(ticks), changed_updates_ns=np.asarray(ticks)[changes].tolist(),
+                  online_updates=sum(first_updates), replay_updates=sum(second_updates), stages={})
+    for stage in ("post_vio", "lio"):
+        direct = direct_difference(private, ticks, online[stage], replay[stage], mount, indices, name=stage+"_delta")
+        before, after = (result["metrics"][prefix + stage] for prefix in ("online_", "replay_"))
+        result["stages"][stage] = dict(pairwise_base=direct,
+                                      ate_delta_m=after["ate_3d_m"]["rmse"] - before["ate_3d_m"]["rmse"],
+                                      aoe_delta_deg=after["aoe_deg"]["rmse"] - before["aoe_deg"]["rmse"])
     return result
 
 
@@ -199,7 +234,8 @@ def score(replay: Path):
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         truth = synced_truth(stream, audit["stamps"][IMU])
-        ticks, poses = _replay_poses(replay, ref["comparison"])
+        repeated = _replay_poses(replay, ref["comparison"])
+        ticks, poses, _ = repeated
         result = dict(replay=score_group(private / "replay", truth, ticks, poses, mount))
         stamps, raw, final = [], [], []
         for kf, corrected, _ in MapStore.iter_keyframes_from_dir(native / "map"):
@@ -213,6 +249,14 @@ def score(replay: Path):
         result["matched"] = matched_score(private / "matched", truth, stamps, raw, final, ticks, poses, mount,
                                           native=native, replay=replay)
         meta["matched_comparable"] = result["matched"]["comparable"]
+        online = load_json(source / "manifest.json").get("online_estimates")
+        if online is not None:
+            if online["exit"] != 0:
+                raise ValueError("在线双阶段录包进程未成功退出")
+            verified_output(source / "private", "online", online)
+            meta["online_estimates"] = online
+            original = _read_estimates(source / "private", online=True)
+            result["dense"] = dense_score(private / "dense", truth, original, repeated, mount)
         atomic_write_json(private / "scores.json", result, allow_nan=False, indent=2)
         meta.update(status="scored", truth_steps=len(truth.stamps_s), paired=len(ticks), keyframes=len(stamps),
                     map_sha256=sha256_file(native / "map/map.json"),

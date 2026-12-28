@@ -32,6 +32,20 @@ def check_volume(directory, required=2 * 1024**3):
 
 
 @contextmanager
+def managed_child(command, log, env, sig):
+    """各原生工具各自管理子进程。只通知本次新启动的进程，并等待其清理收据。"""
+    with log.open("x") as stream:
+        process = subprocess.Popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                   cwd=project_root(), start_new_session=True)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.send_signal(sig)
+            process.wait()
+
+
+@contextmanager
 def dedicated_server(root, port, logfile):
     """只管理本进程新建的进程组，端口冲突时不连接已有仿真。"""
     for number in range(port, port + 3):

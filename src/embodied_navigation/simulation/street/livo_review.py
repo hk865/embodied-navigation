@@ -79,14 +79,25 @@ def verified_output(folder, name, comparison):
     return folder / name
 
 
-def estimate_groups(folder):
+def estimate_groups(folder, *, online=False):
     """同一读法核查复播输出与后续离线评分的位姿、点云和状态。"""
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import PointCloud2
     from std_msgs.msg import String
 
     names = {LIO_CLOUD: PointCloud2, LIO_ODOMETRY: Odometry, POST_VIO: Odometry, POST_STATUS: String}
-    return exact_groups(read_whitelist(folder / "estimates", names), names, _stamp)
+    if online:
+        del names[LIO_CLOUD]
+    return exact_groups(read_whitelist(folder / ("online" if online else "estimates"), names), names, _stamp)
+
+
+def check_pose(odom):
+    """在线和复播要求相同坐标系、有限平移和单位旋转。"""
+    pos, quat = odom.pose.pose.position, odom.pose.pose.orientation
+    vector = [pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w]
+    if (odom.header.frame_id != "dynanav_lio_map" or odom.child_frame_id != "go2_imu"
+            or not np.isfinite(vector).all() or abs(np.linalg.norm(vector[3:]) - 1) > 1e-5):
+        raise ValueError("里程计位姿或坐标系不符")
 
 
 def _make_views(source, folder, ticks, count):
@@ -111,12 +122,7 @@ def _make_views(source, folder, ticks, count):
             if group[LIO_CLOUD].header.frame_id != "dynanav_lio_map" or not group[LIO_CLOUD].data:
                 raise ValueError("估计云为空或坐标系错误")
             for name in (LIO_ODOMETRY, POST_VIO):
-                odom = group[name]
-                pos, quat = odom.pose.pose.position, odom.pose.pose.orientation
-                vector = [pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w]
-                if (odom.header.frame_id != "dynanav_lio_map" or odom.child_frame_id != "go2_imu"
-                        or not np.isfinite(vector).all() or abs(np.linalg.norm(vector[3:]) - 1) > 1e-5):
-                    raise ValueError("里程计位姿或坐标系不符")
+                check_pose(group[name])
             applied += pose_status(group[POST_STATUS])["visual_update_applied"]
             writer.write(RGB, rgb, stamp)
             for name in (LIO_CLOUD, LIO_ODOMETRY):

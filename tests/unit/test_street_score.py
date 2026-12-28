@@ -9,10 +9,34 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.localization_mapping.backend.evaluation import TruthTrajectory
-from embodied_navigation.simulation.street.native_score import verified_replay_source, score_group, synced_truth
+from embodied_navigation.simulation.street.native_score import dense_score, verified_replay_source, score_group, synced_truth
 
 
 class StreetScoreTests(unittest.TestCase):
+    def test_dense_trace_preserves_both_stages_updates_and_shared_reference(self):
+        seconds = np.arange(12, dtype=float)
+        truth = TruthTrajectory(seconds, np.zeros((12, 3)), Rotation.identity(12))
+        raw = np.tile(np.eye(4), (12, 1, 1))
+        ticks = (seconds * 10**9).astype("i8").tolist()
+        raw[:, 0, 3] += 4.
+        moved = raw.copy()
+        moved[:, 0, 3] += .1
+        a = (ticks, dict(post_vio=raw, lio=moved), [True]*12)
+        b = (ticks, dict(post_vio=moved, lio=raw), [True]*11+[False])
+        with TemporaryDirectory() as name:
+            out = Path(name)
+            result = dense_score(out/"dense", truth, a, b, [0., 0., 0.])
+            self.assertEqual(result["initial_reference"], "online_post_vio")
+            self.assertEqual(result["changed_updates_ns"], [ticks[-1]])
+            self.assertEqual(result["matched"], len(ticks))
+            self.assertAlmostEqual(result["stages"]["post_vio"]["ate_delta_m"], .1)
+            self.assertAlmostEqual(result["stages"]["lio"]["ate_delta_m"], -.1)
+            self.assertAlmostEqual(result["stages"]["post_vio"]["pairwise_base"]["translation_m"]["rmse"], .1)
+            self.assertEqual(result["stages"]["post_vio"]["aoe_delta_deg"], 0.)
+            for corrupted in (ticks[1:], ticks + [ticks[-1]+1], [1]+ticks[1:], [0]+ticks[:-1]):
+                with self.assertRaises(ValueError):
+                    dense_score(out/"other", truth, (corrupted, *a[1:]), b, [0., 0., 0.])
+
     def test_mount_and_shared_initial_alignment_preserve_late_error(self):
         t = np.arange(11, dtype=float)
         rotation = Rotation.from_euler("z", t / 3)

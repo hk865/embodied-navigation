@@ -13,9 +13,9 @@ import traceback
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
-from .launch import check_volume, freeze, interrupt
+from .launch import check_volume, freeze, interrupt, managed_child
 from .native_review import confirmed_observation, patrol_termination, review_native_motion
-from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH
+from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH, LIO_ODOMETRY, POST_VIO, POST_STATUS
 from .urbanverse import source_files
 
 
@@ -81,6 +81,15 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth)
     if native.returncode or recorder.returncode:
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
     return request
+
+
+def _record_estimates(folder, env):
+    """另用只读订阅者封存全精度双阶段里程计。独立于七路传感器和地图关键帧抽样。"""
+    private = folder / "private"
+    command = ["ros2", "bag", "record", "--node-name", "street_pose_recorder", "--disable-keyboard-controls",
+               "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
+               "-o", str(private / "online"), "--topics", LIO_ODOMETRY, POST_VIO, POST_STATUS]
+    return managed_child(command, private / "online.log", env, signal.SIGINT)
 
 
 def select_stage(root, urbanverse):
@@ -265,8 +274,13 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             atomic_write_json(manifest, meta, ensure_ascii=False)
         from .living.telemetry import memory_samples
 
-        with memory_samples(private) if living else nullcontext():
-            request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+        with _record_estimates(folder, record_env) if living else nullcontext() as observer:
+            with memory_samples(private) if living else nullcontext():
+                request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+        if living:
+            meta["online_estimates"] = dict(exit=observer.returncode,
+                                            files={"online/" + p.name: sha256_file(p)
+                                                   for p in (private / "online").glob("*.mcap")})
         if imu_profile is not None:
             effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
             if effective != meta["imu_profile"]["frozen_sha256"]:
