@@ -54,6 +54,17 @@ class FramePairingTests(unittest.TestCase):
 
 
 class ShotTests(unittest.TestCase):
+    def test_partial_view_is_not_hidden_or_upgraded_before_confirmation(self):
+        row = dict(kind="person_fall", ground_truth_category="critical_medical", index=2,
+                   physical_onset_s=4., first_target_visible_s=5., first_unoccluded_visible_s=9.,
+                   end_s=18., outcome="已起身站稳")
+        self.assertIn("尚无", _notes(row, [], 4., [])[2])
+        detail = _notes(row, [], 5., [])[2]
+        self.assertIn("局部可见 5.00", detail)
+        self.assertIn("证据不足", detail)
+        self.assertNotIn("9.00", detail)
+        self.assertIn("前视首见 9.00", _notes(row, [], 9., [])[2])
+
     def test_review_never_preannounces_resolution(self):
         row = dict(kind="person_fall", ground_truth_category="critical_medical", index=2,
                    physical_onset_s=4., first_unoccluded_visible_s=9., end_s=18., outcome="已起身站稳")

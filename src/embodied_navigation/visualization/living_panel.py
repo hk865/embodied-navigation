@@ -160,7 +160,13 @@ def _notes(row, labels, seconds, revisits):
         elif "kneel_check" in labels:
             title += "  /  旁人查看"
     seen = row.get("first_unoccluded_visible_s")
-    hint = f"前视首见 {seen:.2f} s" if seen is not None and seen <= seconds + 1e-8 else "前视尚无可见证据"
+    partial = row.get("first_target_visible_s")
+    if seen is not None and seen <= seconds + 1e-8:
+        hint = f"前视首见 {seen:.2f} s"
+    elif partial is not None and partial <= seconds + 1e-8:
+        hint = f"局部可见 {partial:.2f} s  ·  诊断证据不足"
+    else:
+        hint = "前视尚无可见证据"
     detail = f"人物 {row['index']:02d}     生效 {row['physical_onset_s']:.2f} s     {hint}"
     return tag, title, detail, accent
 
