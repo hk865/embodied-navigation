@@ -8,6 +8,7 @@ import numpy as np
 
 from ..storefront_sign import install_sign
 from .board import paint_menu
+from .guideposts import install_guides
 from .signal import install_signals
 from .steering import bearing
 
@@ -82,6 +83,7 @@ def assemble(stage, assets, private, layout, sign, city):
         facts["furniture"].append(dict(path=path, name=name, xyz_m=[x, y, height], angle=yaw))
     if city:
         install_signals(stage, assets, layout, facts)
+        install_guides(stage, private, layout, facts)
     return facts
 
 

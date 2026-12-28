@@ -80,7 +80,14 @@ def _compose(stage, run, out, plan, director, paths):
     assets = data_root() / "runtime_assets/street"
     layout = load_json(run / "config" / plan["layout"])
     sign = load_json(run / "config/storefront.json")["sign"]
-    assemble(stage, assets, out, layout, sign, plan["stage"] == "urbanverse")
+    facts = assemble(stage, assets, out, layout, sign, plan["stage"] == "urbanverse")
+    if "guideposts" in layout:
+        # 导向牌只在原场配置存在时复原。旧片不根据当前检出的街道新增路标。
+        original = load_json(run / "private/facts.json")["furniture"]
+        saved = {item["pole"]: item["sha256"] for item in original if item["name"] == "guidepost"}
+        painted = {item["pole"]: item["sha256"] for item in facts["furniture"] if item["name"] == "guidepost"}
+        if saved != painted or painted.keys() != layout["guideposts"].keys():
+            raise ValueError("旁观导向牌与原场不匹配")
     models = [p["model"] for p in director["actors"]]
     bank = MotionBank(data_root() / plan["bank"], models, geometry_only=True)
     attrs = author_skins(stage, assets, bank, models, [p.get("fabric") for p in director["actors"]])

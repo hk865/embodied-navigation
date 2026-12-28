@@ -47,6 +47,18 @@
       },
       "additionalProperties": false
     },
+    "guide_row": {
+      "description": "面向来人的实际指路牌文字和箭头方向。不得写入角色、事件、巡逻编号或私有计分点。",
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "prefixItems": [{"type":"string","pattern":"^[A-Za-z][A-Za-z ]{0,15}$"},{"enum":["left","right","ahead"]}]
+    },
+    "guidepost": {
+      "type":"object", "additionalProperties":false, "required":["face","rows"],
+      "properties":{
+        "face":{"enum":["east","west","north","south"]},
+        "rows":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/guide_row"},"uniqueItems":true}
+      }
+    },
     "district_layout": {
       "type": "object",
       "required": ["relocate","replicas","bounds","floor_m","road","points","nodes","objects","cast","route","gates","signal_s","crossings","departures"],
@@ -67,6 +79,7 @@
         "crossings": {"type":"array","items":{"type":"array","items":{"type":"string","minLength":1},"minItems":2,"maxItems":2},"minItems":0},
         "departures": {"type":"object","required":["owner","escape","browse","blind","recovery"],"propertyNames":{"enum":["owner","escape","browse","blind","recovery"]},"additionalProperties":{"type":"string","minLength":1}},
         "pedestrian_signals": {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true},
+        "guideposts": {"type":"object","minProperties":1,"additionalProperties":{"$ref":"#/$defs/guidepost"}},
         "signs": {"type":"array","items":{"type":"object","required":["name","number","xyz_m","size_m","normal_y","carrier","palette"],"properties":{"name":{"type":"string","minLength":1},"number":{"type":"string","minLength":1},"xyz_m":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"size_m":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"normal_y":{"enum":[-1,1]},"carrier":{"type":"string","minLength":1},"palette":{"enum":["harbor","cafe","market","deli","clinic","tea"]}},"additionalProperties":false},"minItems":1}
       },
       "additionalProperties": false

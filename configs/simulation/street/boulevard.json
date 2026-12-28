@@ -164,6 +164,14 @@
     ["1",22.7,2.9]
   ],
   "pedestrian_signals": ["zebra_n","west_s","zebra_s","east_n","west_n","east_s"],
+  "guideposts": {
+    "zebra_n":{"face":"west","rows":[["Park Gate","ahead"],["Pharmacy","right"]]},
+    "east_n":{"face":"west","rows":[["Park Gate","right"],["Tea","left"]]},
+    "east_s":{"face":"north","rows":[["Park Gate","ahead"],["Pharmacy","right"]]},
+    "zebra_s":{"face":"east","rows":[["Pharmacy","ahead"],["Market","right"]]},
+    "west_s":{"face":"east","rows":[["Clinic","right"],["Waterfront","ahead"]]},
+    "west_n":{"face":"south","rows":[["Cafe","ahead"],["Clinic","right"]]}
+  },
   "signs": [
     {"name":"PARK GATE","number":"39","xyz_m":[17.16956,-15.648,3.75],"size_m":[6,0.5],"normal_y":1,"carrier":"Facade0","palette":"harbor"},
     {"name":"CLINIC","number":"12","xyz_m":[-5.19066,0.57623,2.93],"size_m":[2.86,0.5],"normal_y":-1,"carrier":"Object_1_building","palette":"clinic"},
