@@ -18,6 +18,7 @@ from .embodiment import Embodiment, commit_skins
 from .kinematics import blend
 from .motion import Drive, MotionBank, MotionGraph
 from .perception import Robot, Visibility
+from .retreat import confined_space
 from .world import LivingWorld
 
 
@@ -54,8 +55,10 @@ def decide_drives(world, graph, now, robot, prior, frame, vis):
                          matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent)
     for i, (before, after) in enumerate(zip(prior, drive)):
         if before.action != after.action and after.action in ("left", "right", "back"):
+            neighbors = (prior[j].position[:2] for j in world.observed[i].neighbors)
+            confined = confined_space(world.net, before.position[:2], graph.retreat_reach(i), neighbors)
             graph.plan_foot(i, before, velocities[i], after, world.intents[i], world.observed[i],
-                            world.dt, world.cfg["reflex"]["speed_mps"])
+                            world.dt, world.cfg["reflex"]["speed_mps"], confined=confined)
     return drive
 
 

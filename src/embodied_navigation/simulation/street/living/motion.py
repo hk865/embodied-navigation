@@ -9,10 +9,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
-from .footing import plan_foot
+from .footing import can_adjust, plan_foot
 from .handset import HandsetGrip, viewing_angle
 from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
 from .laces import lace_clip
+from .retreat import GuardedRetreat
 
 
 @dataclass(frozen=True)
@@ -244,13 +245,22 @@ class MotionGraph:
         self.gait_phase = list(phases)
         self.crossfade = {}
         self.planted = {}
+        self.retreats = {}
         self.tags = [(None, False, "")] * len(models)
         self.start = np.zeros(len(models))
         self.duration = transition_s
         self.previous = None
         self.rig = bank.rig
 
-    def plan_foot(self, i, before, velocity, after, intent, seen, dt, approaching_mps):
+    def retreat_reach(self, i):
+        """用本人骨架从髋部到踝部的实际长度判断近障是否限制手脚外摆。"""
+        leg = [self.rig.names.index(f"L_{name}") for name in ("Calf", "Foot")]
+        return float(np.linalg.norm(self.previous[0][i, leg], axis=-1).sum())
+
+    def plan_foot(self, i, before, velocity, after, intent, seen, dt, approaching_mps, *, confined=False):
+        if confined and can_adjust(after, seen):
+            self.retreats[i] = after.action, GuardedRetreat(self.bank, self.models[i], before, self.previous[1][i])
+            return
         step = plan_foot(self.bank, self.models[i], before, velocity, after, intent, seen,
                          dt, self.duration, approaching_mps)
         if step is not None:
@@ -284,6 +294,11 @@ class MotionGraph:
                 overlays.append(i)
                 samples.append(key_frame(d.overlay, d, *self.bank.ranges[model, d.overlay], self.phases[i]))
         t, q = self.bank.sample(self.ids, np.array(frames))
+        for i, (action, retreat) in list(self.retreats.items()):
+            if drives[i].action != action or drives[i].overlay:
+                del self.retreats[i]
+            else:
+                retreat.apply(self.bank, t[i], q[i], drives[i])
         if overlays:
             # 手部特写也按相同的浮点帧插值，避免握持道具每隔几步跳动一次。
             ot, oq = self.bank.sample(self.ids[overlays], np.asarray(samples))

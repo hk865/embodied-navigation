@@ -89,10 +89,15 @@ class PlantedFoot:
         q[h], q[k], q[f] = (parent.inv()*a).as_quat()[0], (a.inv()*b).as_quat()[0], (b.inv()*ankle).as_quat()[0]
 
 
+def can_adjust(drive, seen):
+    """同一次受惊感知才允许改变动作，持物时必须保留原动作覆盖。"""
+    return (seen.startled and seen.dog is not None and seen.channel in ("central", "peripheral", "pressure")
+            and not drive.overlay)
+
+
 def plan_foot(bank, model, previous, velocity, drive, intent, seen, dt, blend_s, approaching_mps):
     """只在第一次受惊时规划。仅听见声音、脚边障碍和后续失联都不能产生新的目标。"""
-    if (not seen.startled or seen.dog is None or seen.channel not in ("central", "peripheral", "pressure")
-            or drive.overlay):
+    if not can_adjust(drive, seen):
         return None
     dog = seen.dog
     radial = normalize(np.asarray(previous.position[:2])-dog.xyz[:2])
