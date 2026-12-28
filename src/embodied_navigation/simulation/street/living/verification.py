@@ -15,12 +15,12 @@ from ..livo_integrity import input_evidence, online_receipt
 from ..livo_review import verified_output
 from ..native_score import verified_replay_source
 from ..rtx_audit import DEPTH, IMU, RGB, SCAN, mcap_inventory, source_rows
-from .evidence import TRUTH, SCORE_INPUTS, verify_reference
+from .evidence import TRUTH, SCORE_INPUTS, unique_fields, verify_reference
 from .boundary import mail_inventory, require_channels
 from .metrics import safety_criteria
 from .memory_diagnostics import memory_diagnostics
 from .observer_audit import observer_inventory
-from .qa import grade
+from .qa import alarms, grade
 from .scorecard import read_submission
 from .performance import read_capture
 from .verification_records import TABLES, verify_film, verify_coverage, verify_tables
@@ -136,6 +136,21 @@ def verify_submission(run, ledger, submitted, key, explicit=None):
     if actual != expected:
         raise ValueError("报警或答卷与原评分使用的字节不符")
     return payload
+
+
+def verify_alarms(score, reports, card, end_s):
+    """从原件和事件时窗重算命中、漏报、误报与时延，并核对逐事件首次报警时间。"""
+    events = list(source_rows(score / "events.jsonl", object_pairs_hook=unique_fields))
+    recorded = [e["first_reported_s"] for e in events]
+    for event in events:
+        event["first_reported_s"] = None
+    result = alarms(events, reports, end_s)
+    if (result != card["reports"] or result["visible_positives"] != card["visible_emergencies"]
+            or recorded != [e["first_reported_s"] for e in events]):
+        raise ValueError("报警原件与事件首报时刻、可见事件数或报警成绩不符")
+    if not result["submitted"]:
+        return None
+    return {k: result[k] for k in ("true_positive", "false_positive", "false_negative", "latency_s")}
 
 
 def verify_grade(score, answers, card):
@@ -284,13 +299,15 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *
             or any(det[k] != plan[k] for k in ("seed", "population", "episode", "bank"))):
         raise ValueError("事件、采样或复算结论与封存统计不符")
     verify_ports(run, public, meta["pose_source"], channels)
-    verify_submission(run, ledger, card["reports"]["submitted"], "reports", reports)
+    submitted = verify_submission(run, ledger, card["reports"]["submitted"], "reports", reports)
+    alert_results = verify_alarms(score, submitted, card, episode["end_s"])
     response = verify_submission(run, ledger, "qa_scoring" in card, "answers", answers)
     details = verify_grade(score, response, card)
     stamps = verify_film(run, score, video, film)
     readings, replay = _trajectory(run, localization, meta, digest, stamps)
     result = summarize(card, plan, episode, det, readings, meta)
     result.update(sensor_counts=channels, capture_sealed=counters["capture_sealed"], memory_items=details,
+                  alarm_scoring=alert_results,
                   video_frames=film["count"], boundary_verified=True)
     receipts = (video, boundary, determinism, localization, replay, score, run)
     records = {p.relative_to(runs).as_posix(): digest(p / "manifest.json") for p in receipts}

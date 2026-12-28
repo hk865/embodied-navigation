@@ -100,6 +100,12 @@ def _summary(folder, folders, result):
         return "缺证" if value is None else "通过" if value else "未通过"
 
     obs = result["observations"]
+    alarms = result.get("alarm_scoring")
+    timing = "无提交"
+    if alarms is not None:
+        entry = alarms["latency_s"]["from_diagnostic_visibility_s"]
+        delay = f"{entry['median']:.3f} 秒" if entry["samples"] else "无匹配"
+        timing = f"{alarms['true_positive']} / {alarms['false_negative']} / {delay}"
     routine = result.get("routine_evidence", {})
     daily = (f"{routine['joint_supported']} / {routine['events']}，缺道具记录 {routine['missing_prop']}"
              if routine.get("status") == "verified" else "未记录")
@@ -127,6 +133,7 @@ def _summary(folder, folders, result):
         f"| 安全 | {state(result['safety_gate_passed'])}，非地面碰撞 {obs['collisions']}，惊扰 {obs['startles']} |",
         f"| 有诊断证据的异常 / 实际异常 | {obs['visible_emergencies']} / {obs['emergencies']} |",
         f"| 报警误报 | {obs['false_positives'] if obs['submitted'] else '无提交'} |",
+        f"| 命中 / 漏报 / 首次诊断可见至上报时延中位数 | {timing} |",
         f"| 终局记忆 | {memory} |",
         f"| 日常动作头、身与必要道具同帧支持 / 原卷人次 | {daily} |",
         f"| 固定输入居民复算 | {state(result['fixed_input_exact'])} |",
