@@ -1,0 +1,237 @@
+"""实测凸包运动与原始深度、逐束雷达的离线几何核验。偏移对照不参与计分。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
+
+from embodied_navigation.common.runtime_io import load_json, sha256_file
+from embodied_navigation.simulation.dynanav.capture.lidar import OUSTER_DTYPE
+from ..native_curation import camera_views, image_index, native_depth_pairs
+from ..rtx_audit import LIDAR, message_stamp_ns
+from ..storefront_review import observed_surface
+
+
+OFFSETS = np.arange(-30, 31, dtype=int)
+MIN_PIXELS = 25
+
+
+@dataclass(frozen=True)
+class SkinSurface:
+    parts: list
+    head: np.ndarray
+
+
+def read_geometry(bank, director):
+    """只认编译时校验过的蒙皮局部顶点。十六段分别跟随相应的实测刚体。"""
+    manifest = load_json(bank / "manifest.json")
+    geometry, surfaces = {}, {}
+    for model in dict.fromkeys(p["model"] for p in director["actors"]):
+        path = bank / "private" / (model + ".npz")
+        if sha256_file(path) != manifest["models"][model]:
+            raise ValueError("角色表面与冻结的重定向表不符")
+        with np.load(path, allow_pickle=False) as table:
+            geometry[model] = {part: table["vertices_" + part] for part in director["parts"]}
+            layers = [table["surface_" + part] for part in director["parts"]]
+            head = layers[director["parts"].index("Head")]
+            surfaces[model] = SkinSurface(layers, head[np.linalg.norm(head, axis=1) <= .26])
+    return geometry, surfaces
+
+
+def rigid(vertices, pose):
+    return vertices @ Rotation.from_quat(pose[3:]).as_matrix().T + pose[:3]
+
+
+def _character(layers, poses):
+    # 按肢段批量变换，避免在每个顶点上复制一份旋转矩阵。
+    rotations = Rotation.from_quat(poses[:, 3:]).as_matrix()
+    return np.concatenate([points @ mat.T + pose[:3] for points, mat, pose in zip(layers.parts, rotations, poses)])
+
+
+def cleared_pixels(points, view, camera, depth):
+    """原位置射线须穿过此前的包体到达更远的实测表面。无穷、无回波和遮挡均不能证明清空。"""
+    xyz = (points @ view[:3, :3] + view[3, :3]) * [1, -1, -1]
+    xyz = xyz[xyz[:, 2] > .05]
+    u, v = np.rint(camera.project(xyz)).astype(int).T
+    h, w = depth.shape
+    ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    index, inverse = np.unique(v[ok]*w + u[ok], return_inverse=True)
+    back = np.zeros(len(index))
+    np.maximum.at(back, inverse, xyz[ok, 2])
+    z = depth.ravel()[index]
+    return int(np.count_nonzero(np.isfinite(z) & (z > back + .08)))
+
+
+def _signs(director):
+    for spec in director["signs"]:
+        w, h = spec["size_m"]
+        x, z = np.meshgrid(np.linspace(-w/2, w/2, 301), np.linspace(-h/2, h/2, 26))
+        yield np.column_stack((x.ravel(), np.zeros(x.size), z.ravel())) + spec["xyz_m"]
+
+
+def _sweep(counts, samples, subject_count):
+    peak = int(np.max(counts))
+    return dict(windows=samples, subjects=subject_count, offsets_ms=(OFFSETS * 5).tolist(),
+                support=counts.tolist(), zero_offset=int(counts[len(OFFSETS)//2]), peak=peak,
+                peak_offsets_ms=(OFFSETS[counts == peak] * 5).tolist() if peak else [],
+                zero_over_peak=float(counts[len(OFFSETS)//2]/peak) if peak else None)
+
+
+def _motion_samples(heads, robot, i, min_distance):
+    """以位置、速度选取动态对照，绝不按零偏移命中率挑选人物。"""
+    if i < -OFFSETS[0] or i + OFFSETS[-1] >= len(heads):
+        return []
+    d = np.linalg.norm(heads[i, :, :2] - robot[i, None, :2], axis=-1)
+    shift = np.linalg.norm(heads[i+10, :, :3]-heads[i-10, :, :3], axis=-1)
+    valid = np.flatnonzero((d >= min_distance) & (d < 10.) & (shift > .045))
+    return valid[np.argsort(d[valid])]
+
+
+def _in_view(center, radius, view, cam, shape):
+    """球形宽筛只节省画外人的变换开销，最终命中仍逐顶点复核。"""
+    x, y, z = (center @ view[:3, :3] + view[3, :3]) * [1., -1., -1.]
+    return (z+radius > .05 and abs(x)-radius <= (z+radius)*max(shape[1]-cam.cx, cam.cx)/cam.fx
+            and abs(y)-radius <= (z+radius)*max(shape[0]-cam.cy, cam.cy)/cam.fy)
+
+
+def review_depth(run, frames, motion, director, surfaces):
+    """按 RGB 与深度的共同源时戳作证。未见与采集末尾无对应曝光分别记账。"""
+    views = camera_views(run / "native/capture")
+    steps = np.rint(motion["times"]*1e9).astype("i8")
+    indices = {int(round(t*1e9)): j for j, t in enumerate(frames["times"])}
+    models = [actor["model"] for actor in director["actors"]]
+    hip, head = [director["parts"].index(name) for name in ("Hip", "Head")]
+    heads = motion["bodies"][:, :, head]
+    targets = list(_signs(director))
+    prop_specs = director["props"]
+    with np.load(run / "private/prop_surfaces.npz", allow_pickle=False) as data:
+        objects = [data[str(i)] for i in range(len(prop_specs))]
+    reference = {i: rigid(objects[i], motion["props"][0, i]) for i, p in enumerate(prop_specs)
+                 if p["kind"] == "bag" and director["actors"][p["owner"]]["task"] == "owner"}
+    n = len(indices)
+    out = {name: np.zeros((n, size), np.int32) for name, size in
+           (("actor_pixels", len(models)), ("head_pixels", len(models)), ("sign_pixels", len(targets)),
+            ("prop_pixels", len(objects)), ("clear_pixels", len(objects)))}
+    out.update(times=frames["times"], stamp_ns=np.full(n, -1, np.int64))
+    sweep = np.zeros_like(OFFSETS)
+    subjects, windows = set(), 0
+    out["initial_head_pixels"] = np.zeros_like(out["head_pixels"])
+    initial = [rigid(surfaces[name].head, heads[0, j]) for j, name in enumerate(models)]
+    for seq, (stamp, camera, depth) in enumerate(native_depth_pairs(run / "sensors")):
+        i = image_index(stamp, steps)
+        t = indices[int(steps[i])]
+        view = views[stamp]
+        if out["stamp_ns"][t] != -1:
+            raise ValueError("多次曝光映射到同一物理时刻")
+        out["stamp_ns"][t] = stamp
+        for j, poses in enumerate(motion["bodies"][i]):
+            if _in_view(heads[0, j, :3], .29, view, camera, depth.shape):
+                out["initial_head_pixels"][t, j] = observed_surface(initial[j], view, camera, depth)
+            if not _in_view(poses[hip, :3], 1.8, view, camera, depth.shape):
+                continue
+            layers = surfaces[models[j]]
+            out["actor_pixels"][t, j] = observed_surface(_character(layers, poses), view, camera, depth)
+            out["head_pixels"][t, j] = observed_surface(rigid(layers.head, poses[head]), view, camera, depth)
+        for j, points in enumerate(objects):
+            world = rigid(points, motion["props"][i, j])
+            out["prop_pixels"][t, j] = observed_surface(world, view, camera, depth)
+            if j in reference:
+                out["clear_pixels"][t, j] = cleared_pixels(reference[j], view, camera, depth)
+        for j, points in enumerate(targets):
+            out["sign_pixels"][t, j] = observed_surface(points, view, camera, depth)
+        # 均匀抽取最多约一百六十帧。所有偏移用同一组曝光与人体，不挪动任何消息。
+        if seq % max(1, (len(views)+159)//160):
+            continue
+        for j in _motion_samples(heads, motion["robot"], i, 1.):
+            if _in_view(heads[i, j, :3], .2, view, camera, depth.shape):
+                surface = surfaces[models[j]].head
+                sweep += [observed_surface(rigid(surface, heads[i+off, j]), view, camera, depth) for off in OFFSETS]
+                subjects.add(int(j))
+                windows += 1
+                break
+    if set(int(s) for s in out["stamp_ns"] if s >= 0) != views.keys() or not views:
+        raise ValueError("深度、相机姿态与封存曝光不一一对应")
+    return out, _sweep(sweep, windows, len(subjects))
+
+
+def freeze_probe(heads, initial, sight):
+    """把远离首物理步的动态目标与原位对照。两套投影始终读取同一幅深度。"""
+    moved = np.linalg.norm(heads[..., :3] - initial[None, :, :3], axis=-1) >= .8
+    valid = moved & (sight["stamp_ns"][:, None] >= 0)
+    before = sight["initial_head_pixels"][valid]
+    now = sight["head_pixels"][valid]
+    fixed, live = (before >= MIN_PIXELS).sum(), (now >= MIN_PIXELS).sum()
+    return dict(moving_actor_exposures=int(valid.sum()), static_first_step_head_pixels=int(before.sum()),
+                same_tick_head_pixels=int(now.sum()), static_support_ge25=int(fixed), same_tick_support_ge25=int(live),
+                # 大量首帧命中且实时投影全无命中是已观察到的渲染停滞故障模式。
+                evidence="frozen" if fixed >= 10 and not live else "moving" if live > fixed else "inconclusive")
+
+
+def clouds(path):
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import PointCloud2
+
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"),
+                rosbag2_py.ConverterOptions("cdr", "cdr"))
+    reader.set_filter(rosbag2_py.StorageFilter(topics=[LIDAR]))
+    while reader.has_next():
+        _, data, _ = reader.read_next()
+        msg = deserialize_message(data, PointCloud2)
+        if msg.point_step != OUSTER_DTYPE.itemsize or msg.header.frame_id != "go2_imu" or msg.is_bigendian:
+            raise ValueError("雷达外参坐标系或字节格式不匹配")
+        yield message_stamp_ns(msg), np.frombuffer(msg.data, dtype=OUSTER_DTYPE)
+
+
+def ray_positions(stamp, cloud, t0, robot, rotations, mount):
+    """使用每束在扫描内的原始开火时间，取最近五毫秒实测本体姿态。"""
+    ns = stamp + cloud["t"].astype("i8")
+    tick = np.rint((ns - t0)/5_000_000).astype(int)
+    if np.any(tick < 0) or np.any(tick >= len(robot)):
+        raise ValueError("束时在实际姿态记录窗之外")
+    p = np.stack([cloud[k] for k in ("x", "y", "z")], axis=1) + mount
+    xyz = np.einsum("nij,nj->ni", rotations[tick], p) + robot[tick, :3]
+    return tick, xyz
+
+
+def review_lidar(run, motion, director, surfaces):
+    """仅对照运动头部。每个窗口固定一个人、一组回波和一个空间范围，避免同一束多计。"""
+    info = load_json(run / "native/capture/result.json")["sensor_installation"]
+    mount = np.asarray(info["imu_translation_in_base"])
+    models = [a["model"] for a in director["actors"]]
+    trees = {name: cKDTree(layers.head) for name, layers in surfaces.items()}
+    robot = motion["robot"]
+    t0 = round(motion["times"][0]*1e9)
+    rotations = Rotation.from_quat(robot[:, 3:]).as_matrix()
+    heads = motion["bodies"][:, :, director["parts"].index("Head")]
+    counts = np.zeros_like(OFFSETS)
+    windows, subjects, rays = 0, set(), 0
+    stride = max(1, (len(motion["times"])+3199)//3200)
+    for seq, (stamp, cloud) in enumerate(clouds(run / "sensors")):
+        if seq % stride:
+            continue
+        tick, xyz = ray_positions(stamp, cloud, t0, robot, rotations, mount)
+        lo, hi = tick.min()+OFFSETS[0], tick.max()+OFFSETS[-1]
+        if lo < 0 or hi >= len(robot):
+            continue
+        candidates = _motion_samples(heads, robot, (lo+hi)//2, 3.2)
+        if not len(candidates):
+            continue
+        j = candidates[0]
+        poses = heads[lo:hi+1, j]
+        valid = np.all((xyz >= poses[:, :3].min(0)-.28) & (xyz <= poses[:, :3].max(0)+.28), axis=1)
+        xyz, tick = xyz[valid], tick[valid] - lo
+        rot = Rotation.from_quat(poses[:, 3:]).as_matrix()
+        for k, off in enumerate(OFFSETS):
+            index = tick + off
+            local = np.einsum("ni,nij->nj", xyz-poses[index, :3], rot[index])
+            gap = trees[models[j]].query(local, distance_upper_bound=.02)[0]
+            counts[k] += np.count_nonzero(gap < .02)
+        windows += 1
+        subjects.add(int(j))
+        rays += len(xyz)
+    return dict(_sweep(counts, windows, len(subjects)), roi_rays=rays)

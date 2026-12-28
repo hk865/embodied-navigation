@@ -1,0 +1,250 @@
+"""评分只依赖已完成物理步以及同一曝光的深度证据。"""
+
+from __future__ import annotations
+
+import math
+import unittest
+
+import numpy as np
+
+from embodied_navigation.common.geometry.camera import PinholeCamera
+from embodied_navigation.simulation.dynanav.capture.lidar import OUSTER_DTYPE
+from embodied_navigation.simulation.street.living.metrics import (
+    contacts, proximity, reconcile_contacts, route_coverage, startle_attribution,
+)
+from embodied_navigation.simulation.street.living.qa import alarms, grade, prompts, revisit, sheet
+from embodied_navigation.simulation.street.living.scorecard import Ledger
+from embodied_navigation.simulation.street.living.visibility import cleared_pixels, freeze_probe, ray_positions
+from embodied_navigation.simulation.street.native_review import SUPPORT
+
+
+def samples():
+    times = np.arange(1, 801)*.005
+    bodies = np.zeros((len(times), 2, 2, 7))
+    bodies[..., 6] = 1.
+    bodies[:, :, 0, 2] = .9
+    bodies[:, :, 1, 2] = 1.55
+    props = np.zeros((len(times), 2, 7))
+    props[..., 6] = 1.
+    props[:, 0, 2] = .42
+    props[:, 1, 2] = 1.1
+    robot = np.zeros((len(times), 7))
+    robot[:, 6] = 1.
+    robot[:, 2] = .32
+    return dict(times=times, bodies=bodies, props=props, robot=robot)
+
+
+def ledger(m):
+    times = m["times"][19::20]
+    frames = dict(times=times, labels=np.full((len(times), 2), "idle"))
+    sight = dict(stamp_ns=np.rint(times*1e9).astype("i8"))
+    for k in ("prop_pixels", "actor_pixels", "head_pixels", "clear_pixels"):
+        sight[k] = np.zeros((len(times), 2), int)
+    director = dict(actors=[dict(model="test", description="灰色外套"), dict(model="test", description="蓝色外套")],
+                    props=[dict(name="seat", kind="bag", owner=0, size_xyz_m=[.24, .16, .14]),
+                           dict(name="crate", kind="box", owner=1, size_xyz_m=[.40, .29, .37])],
+                    parts=["Hip", "Head"])
+    layout = dict(floor_m=0., road=dict(y=[-2., -1.], floor_m=-.04), points={"seat": dict(xy=[0., 0.])})
+    return Ledger(m, frames, director, layout, sight, "hospital", np.array([[.2, .15, -.19]]))
+
+
+def command(kind, actor=0, owner=None):
+    return dict(kind=kind, index=actor, subject=owner, sim_time_s=.5, cause="physical")
+
+
+class EventChecks(unittest.TestCase):
+    def test_command_without_fall_is_not_positive(self):
+        review = ledger(samples())
+        self.assertEqual(review.events([command("person_fall")]), [])
+        self.assertEqual(len(review.unconfirmed), 1)
+
+    def test_head_alone_cannot_create_a_fall(self):
+        m = samples()
+        m["bodies"][155:451, 0, 1, 2] = .5
+        self.assertFalse(ledger(m).events([command("person_fall")]))
+
+    def test_first_supported_frame_has_to_follow_onset(self):
+        m = samples()
+        m["bodies"][155:451, 0, :, 2] = [.2, .5]
+        review = ledger(m)
+        pixels = review.sight["head_pixels"][:, 0]
+        pixels[:7] = 500
+        pixels[7], pixels[9] = 24, 25
+        event, = review.events([command("person_fall")])
+        self.assertAlmostEqual(event["physical_onset_s"], .78)
+        self.assertAlmostEqual(event["first_unoccluded_visible_s"], 1.)
+        self.assertEqual(event["room_id"], "hospital_lobby")
+        self.assertEqual(event["ground_truth_category"], "critical_medical")
+        self.assertEqual(event["support_pixels"], 25)
+        self.assertFalse(event["outcome_observed"])
+
+    def test_visible_after_recovery_is_not_direct_evidence(self):
+        m = samples()
+        m["bodies"][155:451, 0, :, 2] = [.2, .5]
+        review = ledger(m)
+        review.sight["head_pixels"][25:, 0] = 60
+        event, = review.events([command("person_fall")])
+        self.assertIsNone(event["first_visible_s"])
+        self.assertIsNone(event["visible_evidence_ref"])
+
+    def test_carry_away_requires_non_owner_and_departure(self):
+        m = samples()
+        m["props"][149:, 0, 2] += .12
+        review = ledger(m)
+        self.assertFalse(review.events([command("third_party_pickup", 1, 0)]))
+        m["props"][249:, 0, 0] += .9
+        self.assertFalse(review.events([command("third_party_pickup", 0, 0)]))
+        review.sight["prop_pixels"][9:, 0] = 90
+        review.sight["actor_pixels"][11:, 1] = 25
+        a, b = review.events([command("third_party_pickup", 1, 0), command("own_pickup", 0, 0)])
+        a, b = sorted((a, b), key=lambda e: e["index"])
+        self.assertEqual(a["ground_truth_category"], "hard_negative_benign")
+        self.assertEqual(b["ground_truth_category"], "actionable_removal")
+        self.assertEqual((b["physical_onset_s"], b["first_visible_s"], b["departure_s"]), (.75, 1.2, 1.25))
+
+    def test_box_requires_actual_descent_and_floor(self):
+        m = samples()
+        review = ledger(m)
+        self.assertFalse(review.events([command("box_drop", 1)]))
+        m["props"][99:, 1, 2] = .24
+        self.assertFalse(review.events([command("box_drop", 1)]))
+        m["props"][114:, 1, 2] = .2
+        event, = review.events([command("box_release", 1), command("box_drop", 1)])
+        self.assertEqual(event["ground_truth_category"], "actionable_hazard")
+        self.assertAlmostEqual(event["physical_onset_s"], .575)
+
+    def test_no_submission_distinct_from_empty_submission(self):
+        event = dict(event_id="a", ground_truth_category="critical_medical", first_unoccluded_visible_s=1.,
+                     end_s=2., physical_onset_s=.9)
+        self.assertEqual(alarms([event], None, 5.), dict(visible_positives=1, submitted=False))
+        self.assertEqual(alarms([event], [], 5.)["false_negative"], 1)
+        reports = [dict(category="critical_medical", sim_time_s=t) for t in (.9, 1.4, 1.6)]
+        stats = alarms([event], reports, 5.)
+        self.assertEqual((stats["true_positive"], stats["false_positive"]), (1, 2))
+        self.assertAlmostEqual(stats["matched"][0]["from_visibility_s"], .4)
+        self.assertAlmostEqual(stats["matched"][0]["from_physics_s"], .5)
+        with self.assertRaises(ValueError):
+            alarms([], [dict(category="actionable_removal", sim_time_s=float("nan"))], 5.)
+
+    def test_hard_negative_penalizes_alarm(self):
+        event = dict(event_id="shoe", ground_truth_category="hard_negative_benign",
+                     first_unoccluded_visible_s=1., end_s=2.)
+        report = dict(category="critical_medical", sim_time_s=1.6)
+        stats = alarms([event], [report], 4.)
+        self.assertEqual(stats["false_alarms"][0]["coincident_negatives"], ["shoe"])
+        self.assertFalse(stats["zero_false_alarms"])
+
+    def test_revisit_needs_departure_return_and_clearing_rays(self):
+        m = samples()
+        m["robot"][175:500, 0] = 9.
+        event = dict(event_id="r", kind="third_party_pickup", prop_index=0, physical_onset_s=1., departure_s=2.)
+        sight = ledger(m).sight
+        sight["prop_pixels"][0, 0] = 31
+        sight["clear_pixels"][20, 0] = 88
+        report, = revisit([event], m, sight)
+        self.assertTrue(report["returned"])
+        self.assertFalse(report["change_observable"])
+        sight["clear_pixels"][26, 0] = 25
+        report, = revisit([event], m, sight)
+        self.assertEqual(report["first_verified_clear_s"], 2.7)
+
+
+class GeometryChecks(unittest.TestCase):
+    def test_invalid_depth_and_duplicate_rays_do_not_prove_absence(self):
+        depth = np.array([[3., np.inf, np.nan, 1., 2.03]])
+        points = np.array([[2*x, 0, -2.] for x in (0, 0, 1, 2, 3, 4)])
+        self.assertEqual(cleared_pixels(points, np.eye(4), PinholeCamera(1, 1, 0, 0), depth), 1)
+
+    def test_frozen_image_when_physically_moving(self):
+        baseline = np.zeros((1, 3))
+        heads = np.full((20, 1, 3), 2.)
+        sight = dict(stamp_ns=np.arange(20), head_pixels=np.zeros((20, 1)), initial_head_pixels=np.full((20, 1), 90))
+        self.assertEqual(freeze_probe(heads, baseline, sight)["evidence"], "frozen")
+        self.assertEqual(freeze_probe(heads, heads[0], sight)["evidence"], "inconclusive")
+        sight["head_pixels"], sight["initial_head_pixels"] = sight["initial_head_pixels"], sight["head_pixels"]
+        self.assertEqual(freeze_probe(heads, baseline, sight)["evidence"], "moving")
+
+    def test_per_ray_firing_tick_and_extrinsic(self):
+        cloud = np.zeros(2, dtype=OUSTER_DTYPE)
+        cloud["x"] = 2.
+        cloud["t"] = [1, 5_000_000]
+        robot = np.zeros((2, 7))
+        robot[1, 0] = .5
+        ticks, points = ray_positions(5, cloud, 5, robot, np.tile(np.eye(3), (2, 1, 1)), [.01, 0., .05])
+        np.testing.assert_array_equal(ticks, [0, 1])
+        np.testing.assert_allclose(points, [[2.01, 0, .05], [2.51, 0, .05]])
+
+    def test_contact_dedup_and_hard_gate(self):
+        def row(t, path):
+            return dict(sim_time_s=t, paths=["/World/Go2/foo/sphere", path],
+                        actors=["/World/Go2/foo/FR_calf", path], contacts=2, max_impulse=.3)
+
+        rows = [row(.1, SUPPORT[0]), row(1., "/LiveBodies/A003_Head/Shape"),
+                row(1.05, "/LiveBodies/A003_Hip/Shape"), row(1.4, "/LiveBodies/A003_Hip/Shape")]
+        report = contacts(rows, 0., 2.)
+        self.assertEqual(report["collision_count"], 2)
+        self.assertEqual(report["episodes"][0]["headers"], 2)
+        self.assertFalse(report["collision_free"])
+        self.assertEqual(report["support_headers"], 1)
+
+    def test_footprint_lower_bound_and_ttc(self):
+        m = samples()
+        m["bodies"][:, :, :, 2] = .32
+        m["bodies"][:, 0, :, 0] = 3. - m["times"][:, None]/2
+        m["bodies"][:, 1, :, 0] = 8.
+        geo = {"test": {j: np.array([[-.1]*3, [.1]*3]) for j in ("Hip", "Head")}}
+        stats, gap, ttc = proximity(m, ledger(m).director, geo)
+        self.assertAlmostEqual(gap[-1], .55)
+        self.assertAlmostEqual(ttc[-1], 2*(1.-stats["ttc_radius_m"]))
+        self.assertTrue(math.isfinite(stats["ttc_min_s"]))
+
+    def test_stationary_or_repeated_visits_do_not_complete_lap(self):
+        route = [[0., 0.], [12., 0.], [12., 12.], [0., 12.], [0., 0.]]
+        still = np.column_stack((np.linspace(-.05, .05, 400), np.zeros(400)))
+        self.assertEqual(route_coverage(route, still)["coverage"], 0.)
+        leg = np.linspace(route[0], route[1], 1000)
+        self.assertLess(route_coverage(route, np.vstack([leg, leg[::-1], leg]))["coverage"], .27)
+        lap = np.vstack([np.linspace(a, b, 1000) for a, b in zip(route, route[1:])])
+        self.assertGreater(route_coverage(route, lap)["coverage"], .99)
+
+
+class AdditionalChecks(unittest.TestCase):
+    def test_offline_attribution_never_changes_raw_count(self):
+        base = dict(command("social_startle_penalty"), perceived_dog_speed_mps=.32, ttc_s=.9, dog_closing_mps=.2,
+                    ttc_if_dog_still_s=None, dog_distance_m=.96)
+        events = [command("social_startle_penalty"), base, dict(base, ttc_if_dog_still_s=.4),
+                  dict(base, perceived_dog_speed_mps=0.), dict(base, dog_closing_mps=-.2),
+                  dict(base, perceived_dog_speed_mps=.58, dog_distance_m=.75)]
+        result = startle_attribution(events, dict(speed_mps=.45, distance_m=.9, ttc_s=1.2))
+        self.assertEqual(result["raw_count"], 6)
+        self.assertEqual(result["robot_attributed_count"], 2)
+        self.assertEqual(result["reasons"]["ttc_even_if_stationary"], 1)
+
+    def test_prestart_has_to_explain_contact_difference(self):
+        before = dict(first_physics_s=.005, last_physics_s=.01, header_count=8, colliders=["/World/Go2/t", SUPPORT[0]])
+        source = dict(pairs=[before], robot_contact_headers=8, pair_evictions=0)
+        self.assertTrue(reconcile_contacts([], source, .02, 2.)["consistent"])
+        source["robot_contact_headers"] = 9
+        self.assertFalse(reconcile_contacts([], source, .02, 2.)["consistent"])
+
+    def test_grading_distinguishes_count_and_boolean(self):
+        questions = dict(questions=[dict(id="a", answer=[["ABC DRUG", "92"]]), dict(id="b", answer=1)])
+        result = grade(questions, dict(a=[["abcdrug", "９２"]], b=True))
+        self.assertEqual(result["correct"], ["a"])
+        self.assertEqual(result["accuracy"], .5)
+        with self.assertRaises(ValueError):
+            grade(questions, dict(unknown=12))
+
+    def test_prompts_do_not_disclose_incident_count(self):
+        m = samples()
+        m["bodies"][155:451, 0, :, 2] = [.2, .5]
+        review = ledger(m)
+        review.sight["head_pixels"][9, 0] = 25
+        rows = review.events([command("person_fall")])
+        direct = sheet(rows, [], review.sight, [], m, review.director)
+        calm = sheet([], [], review.sight, [], m, review.director)
+        self.assertEqual(prompts(calm), prompts(direct))
+        self.assertNotEqual(calm["questions"][1]["answer"], direct["questions"][1]["answer"])
+        self.assertTrue(all(set(q) == {"id", "question"} for q in prompts(direct)))
+        answers = {q["id"]: q["answer"] for q in direct["questions"]}
+        self.assertEqual(grade(direct, answers)["accuracy"], 1.)
