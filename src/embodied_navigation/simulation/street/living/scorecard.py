@@ -357,14 +357,21 @@ class Ledger:
             if measured is None:
                 self.unconfirmed.append(dict(cmd, **detail))
                 continue
-            i, prop, depart, end, outcome, exclusive = measured
-            xyz = self.hip[i, actor] if prop is None else self.motion["props"][i, prop, :3]
+            i, primary, depart, end, outcome, exclusive = measured
+            xyz = self.hip[i, actor] if primary is None else self.motion["props"][i, primary, :3]
+            prop = primary
+            # 目击行为的主轨仍在目击者。活动总线把包或箱编码为负二减道具序号，
+            # 其顺序与录制时导演表首段相同。仅有人入镜，不能证明看见了人与物的互动。
+            if (kind.startswith("witness_") or kind == "inspect_object") and subject is not None and subject <= -2:
+                prop = -2-subject
+                if prop >= len(self.props) or self.props[prop]["kind"] not in ("bag", "box"):
+                    raise ValueError("角色目击的物体编号与导演道具表不符")
             label = category(kind)
             severity = "critical" if kind == "person_fall" else "warning" if kind in EMERGENCIES else "info"
             source = "private/motion_samples.npz#"
             actor_ref = source + f"bodies[:,{actor},{self.director['parts'].index('Hip')}]"
             prop_ref = source + f"props[:,{prop}]" if prop is not None else None
-            track_ref = prop_ref or actor_ref
+            track_ref = actor_ref if primary is None else prop_ref
             outcome_s = depart
             if kind == "person_fall" and exclusive:
                 outcome_s = end
@@ -374,8 +381,8 @@ class Ledger:
                     outcome_s, outcome = float(self.t[settled]), "箱体落地后静止"
             nearest = min(self.layout["points"], key=lambda k: np.linalg.norm(xyz[:2]-self.layout["points"][k]["xy"]))
             event = outdoor_event(self.ns, i, ident=f"{kind}_{seq:04d}", kind=kind, xyz=xyz, origin_ns=0,
-                                  anchor="hip_joint" if prop is None else "parcel_center",
-                                  evidence=track_ref.replace("[:", f"[{i}"), moving="dynamic_agent" if prop is None
+                                  anchor="hip_joint" if primary is None else "parcel_center",
+                                  evidence=track_ref.replace("[:", f"[{i}"), moving="dynamic_agent" if primary is None
                                   else "unknown", severity=severity)
             onset = event["sim_time_s"]
             event.update(command_s=cmd["sim_time_s"], index=actor, description=self.actors[actor]["description"],
