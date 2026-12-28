@@ -252,8 +252,11 @@ class LivingWorld:
             if intent.label == "inspect":
                 # 俯身动作原本在低头看地。下蹲期间抬头看向所拍对象，起身时解除补偿。
                 down -= .68 * np.clip(min(elapsed, intent.duration - elapsed) / .9, 0., 1.)
+            bench_step = action == "chair" or (action == "move" and (
+                intent.label == "align_bag" or (intent.label in ("approach_seat", "approach_bag")
+                                                and math.dist(p.xy, intent.goal) < 1.1)))
             result.append(Drive((*p.xy, self.net.height(p.xy)), p.yaw, math.hypot(*p.velocity), p.covered,
-                                action, elapsed, intent.duration, p.look, down, overlay, p.heading_rate, p.has_device))
+                                action, elapsed, intent.duration, p.look, down, overlay, p.heading_rate, p.has_device, bench_step))
         return result
 
     def decide(self, now, robot, heads, axes, hips, clear, adjacent=None, *, lifted_bags=None, trace=None):

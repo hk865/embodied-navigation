@@ -47,7 +47,7 @@ def _drive(a, b, fraction, remaining):
                  a.distance + (b.distance - a.distance) * fraction,
                  b.action, elapsed, duration,
                  a.look + (b.look - a.look) * fraction, a.pitch + (b.pitch - a.pitch) * fraction,
-                 b.overlay, b.turn_rate, b.device)
+                 b.overlay, b.turn_rate, b.device, b.bench_step)
 
 
 def interpolate(a, b, steps):

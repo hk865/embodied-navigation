@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
+from .bench_step import plant
 from .footing import can_adjust, plan_foot
 from .close_steps import contract, shoe_vertices
 from .handset import HandsetGrip, reading_pose, viewing_angle
@@ -32,6 +33,7 @@ class Drive:
     overlay: str = ""
     turn_rate: float = 0.
     device: bool = False
+    bench_step: bool = False
 
 
 @dataclass
@@ -269,6 +271,7 @@ class MotionGraph:
         self.duration = transition_s
         self.previous = None
         self.personal = None
+        self.foot_support = {}
         self.limb_offset = np.zeros((len(models), 4, 2))
         self.soles = None
         self.tick_s = 0.
@@ -374,6 +377,10 @@ class MotionGraph:
                     self.start[i] = seconds
                     self.origins[0][i] = self.previous[0][i]
                     self.origins[1][i] = self.previous[1][i]
+                    if drives[i].action not in ("move", "chair") and i in self.foot_support:
+                        # 拾物或受惊抢占时从刚刚落地的腿姿开始过渡，停止原来的足底约束。
+                        support = self.foot_support.pop(i)
+                        self.origins[1][i, support.links] = support.pose
             x = np.minimum(1., (seconds - self.start) / self.duration).astype(np.float32)[:, None, None]
             self.samples = t, q
             if self.crossfade:
@@ -416,10 +423,13 @@ class MotionGraph:
         q[:, 0] = spin(q[:, 0], yaw)
         self.rig.direct_gaze(t, q, np.array([d.look for d in drives]), np.array([d.pitch for d in drives]))
         world = self.rig.world(t, q)
-        if self.personal is not None and self.soles is None:
+        planting = bool(self.foot_support) or any(d.bench_step for d in drives)
+        if (self.personal is not None or planting) and self.soles is None:
             self.soles = shoe_vertices(self.bank, self.models)
         contract(self.rig, t, q, world, drives, self.personal, seconds-self.observation_s,
                  self.limb_offset, seconds-self.tick_s, self.soles)
+        if planting:
+            plant(self.foot_support, self.rig, t, q, world, drives, self.soles, seconds-self.tick_s, self.limb_offset)
         self.tick_s = seconds
         hands = world[:, :, :3, 3][:, self.rig.hands]
         gaze = world[:, self.rig.head, :3, 2]
