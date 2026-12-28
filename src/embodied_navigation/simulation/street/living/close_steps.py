@@ -44,7 +44,7 @@ def _reach(drives, world, links, snapshot, age, desired, urgent):
     origin, end = (world[own[:, None], joint, :2, 3] for joint in (links[:, 0], links[:, 2]))
     arm = np.asarray([drives[i].action in ORDINARY for i in own])
     leg = arm | np.asarray([drives[i].action == "carry" for i in own])
-    # 箱包的双手握持、招手呼救、反射侧闪、系带、摔倒等专用动作不重定向。
+    # 箱包的双手握持、反射侧闪、系带、摔倒等专用动作不重定向。
     # 单手持机时保持腕指相对姿态和机身朝向，和真人一样可以收肘。
     active = np.column_stack((arm, leg, arm, leg))
     reach = end - roots[:, None]
@@ -52,6 +52,22 @@ def _reach(drives, world, links, snapshot, age, desired, urgent):
     segment = np.sum((end - origin) * axes[:, None], axis=2)
     pull = np.minimum(.85 * segment, extent + [.15, .19, .15, .19] - .46 * distance)
     pull = np.where(active, np.clip(pull, 0., [.24, .21, .24, .21]), 0.)
+    # 掌心抬起或举机时，收回靠近所见邻人上身的一侧。腕低垂时不启动额外动作。
+    gesturing = np.asarray([drives[i].action in ("wave", "signal", "lean") for i in own])
+    if gesturing.any():
+        rows = np.flatnonzero(gesturing)
+        shoulder, elbow, hand = links[::2].T
+        p, k, w = (world[own[rows, None], joint, :3, 3] for joint in (shoulder, elbow, hand))
+        raised = w[..., 2] - p[..., 2]
+        height = np.clip((raised + .36) / .15, 0., 1.)
+        # 手肘接近伸直时提前卸掉水平修正，避免垂下手臂时屈伸平面翻转。
+        slack = np.linalg.norm(k - p, axis=2) + np.linalg.norm(w - k, axis=2) - np.linalg.norm(w - p, axis=2)
+        height *= np.clip(slack / .006, 0., 1.)
+        point = (xy[rows] + velocity[rows] * age)[:, None]
+        clearance = np.minimum(np.linalg.norm(w[..., :2] - point, axis=2),
+                               np.linalg.norm(k[..., :2] - point, axis=2))
+        support = np.clip((.36 - clearance) * 2.5, 0., .18)
+        pull[rows, ::2] = height * np.minimum(support, np.maximum(0., .8 * segment[rows, ::2]))
     pull *= np.clip((1.14 - distance) / .18, 0., 1.)
     toes = reach[:, 1::2]
     side = np.abs(toes[:, :, 0] * axes[:, 1:] - toes[:, :, 1] * axes[:, :1])
