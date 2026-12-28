@@ -156,9 +156,12 @@ class ObservationTests(TestCase):
             self.assertEqual(int(old["stamp_ns"]), 2 * NS)
         with np.load(self.folder / "latest.npz", allow_pickle=False) as now:
             self.assertEqual(set(now.files), {"front_bev_rgb", "stamp_ns", "resolution_m", "local_occupancy",
+                                               "rgb_stamp_ns", "lio_cloud_stamp_ns", "lio_odometry_stamp_ns",
                                                "started_monotonic_ns", "first_arrival_monotonic_ns",
                                                "valid_until_monotonic_ns", "coverage_counts"})
             self.assertEqual(int(now["stamp_ns"]), 3 * NS)
+            for source in ("rgb_stamp_ns", "lio_cloud_stamp_ns", "lio_odometry_stamp_ns"):
+                self.assertEqual(int(now[source]), 3 * NS)
             self.assertEqual(now["front_bev_rgb"].shape, (384, 768, 3))
             with Image.open(self.folder / "latest.png") as png:
                 np.testing.assert_array_equal(np.asarray(png), now["front_bev_rgb"])
@@ -225,6 +228,7 @@ class ObservationTests(TestCase):
         self.assertEqual((summary["matched"], summary["rendered"], summary["superseded"]), (7, 1, 6))
         self.assertEqual(summary["last_stamp_ns"], 7 * NS)
         self.assertTrue(summary["stale"])
+        self.assertEqual(summary["ttl_ns"], 5 * NS)
         self.assertEqual(summary["archive_retained"], 1)
         self.assertGreater(summary["coverage"]["front"]["obstacle"], 0)
 

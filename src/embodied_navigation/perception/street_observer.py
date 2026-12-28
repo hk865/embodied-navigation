@@ -183,6 +183,7 @@ class FrameStore:
             return None
         # 只投递双联图与测量统计，不透传原图、点云、里程计或任意消息字段。
         stamp = view["stamp_ns"]
+        rgb_ns, cloud_ns, odometry_ns = (message_stamp_ns(msg) for msg in frame.messages)
         cells, picture = view["local_occupancy"], view["front_bev_rgb"]
         counts = coverage_counts(cells)
         expires = frame.first_arrival_ns + round(self.options.stale_s * NS)
@@ -190,6 +191,7 @@ class FrameStore:
         bundle = self.folder / "latest.npz"
         with _atomic_binary(bundle) as out:
             np.savez(out, front_bev_rgb=picture, local_occupancy=cells, stamp_ns=stamp,
+                     rgb_stamp_ns=rgb_ns, lio_cloud_stamp_ns=cloud_ns, lio_odometry_stamp_ns=odometry_ns,
                      started_monotonic_ns=self.started, first_arrival_monotonic_ns=frame.first_arrival_ns,
                      resolution_m=view["resolution_m"], coverage_counts=counts, valid_until_monotonic_ns=expires)
         with _atomic_binary(self.folder / "latest.png") as out:
@@ -222,7 +224,8 @@ def read_latest(output, *, started_monotonic_ns=None):
     with np.load(payload, allow_pickle=False) as item:
         stamp, deadline = int(item["stamp_ns"]), int(item["valid_until_monotonic_ns"])
         arrival = int(item["first_arrival_monotonic_ns"])
-        if (int(item["started_monotonic_ns"]) != started or arrival != status["first_arrival_monotonic_ns"]
+        if (any(int(item[k]) != stamp for k in ("rgb_stamp_ns", "lio_cloud_stamp_ns", "lio_odometry_stamp_ns"))
+                or int(item["started_monotonic_ns"]) != started or arrival != status["first_arrival_monotonic_ns"]
                 or stamp != status["stamp_ns"] or deadline != status["valid_until_monotonic_ns"]):
             return None
         picture, grid = item["front_bev_rgb"], item["local_occupancy"]
@@ -301,7 +304,7 @@ class ObservationPump:
                                   unpaired=self.sync.unpaired[topic], silence_s=silence / NS,
                                   longest_silence_s=max(self.max_gap[topic], silence) / NS)
         summary = dict(status=reason or "observing", elapsed_wall_s=(now - self.started) / NS,
-                       started_monotonic_ns=self.started,
+                       started_monotonic_ns=self.started, ttl_ns=round(self.options.stale_s * NS),
                        streams=streams, matched=self.sync.matched, discarded_groups=dict(self.sync.discarded),
                        pending_groups=len(self.sync.pending), superseded=self.superseded,
                        invalid_measurements=self.invalid, rendered=self.rendered, stale_at_render=self.stale_frames,
