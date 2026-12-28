@@ -10,6 +10,8 @@ from scipy.sparse.csgraph import shortest_path
 
 from .perception import intersects
 
+SLOT_SPACING_M = .87
+
 
 def normalize(x, limit=1.):
     length = math.hypot(*x)
@@ -118,24 +120,32 @@ class Network:
                 return xy + offset
         return xy
 
-    def walkway_point(self, key, side, rank):
-        """沿街方向点可能在路中。提前寻找本侧行人空间，不能穿过停靠车辆去触碰原点。"""
-        token = (key, side, rank)
+    def walkway_point(self, key, side, rank, party_size=1):
+        """导向点可能在路中。同行者整体投影到同一段可步行空间，防止分别落在停靠车辆两端。"""
+        spread = SLOT_SPACING_M * (party_size - 1) / 2
+        offset = 0. if spread else rank * SLOT_SPACING_M
+        token = (key, side, offset, party_size)
         if token not in self.walkways:
             point = self.points[key].xy
             edge = self.top if side > 0 else self.bottom
-            x = point[0] + rank * .87
+            x = point[0] + offset
             options = []
             for dx in (0., .8, -.8, 1.6, -1.6):
                 for back in (.54, 1.34, 2.14, 2.94, 3.74):
                     candidate = np.array([x + dx, edge + side * back])
-                    if back < 1.4 and any(abs(candidate[0] - self.points[k].xy[0]) < 1.1 for k in self.lanes):
+                    if back < 1.4 and any(abs(candidate[0] - self.points[k].xy[0]) < 1.1 + spread for k in self.lanes):
                         continue
-                    if self.free(candidate):
-                        options.append((math.hypot(dx, back), candidate))
-                        break
+                    if not self.free(candidate):
+                        continue
+                    if spread:
+                        a, b = candidate - [spread, 0.], candidate + [spread, 0.]
+                        if not self.free(a) or not self.free(b) or not self.connects(a, b[None])[0]:
+                            continue
+                    options.append((math.hypot(dx, back), candidate))
+                    break
             self.walkways[token] = min(options, key=lambda v: v[0])[1] if options else None
-        return self.walkways[token]
+        center = self.walkways[token]
+        return center + [rank * SLOT_SPACING_M, 0.] if spread and center is not None else center
 
     def duty_origin(self, xy):
         """只有岗位被两侧障碍同时夹住时才退到同一局部空间的宽处，避免封住唯一通道。"""
@@ -274,6 +284,11 @@ def near_foot(seen):
     return seen.dog.xyz[:2] if seen.dog is not None else seen.leg_obstacle
 
 
+def _leg_offset(seated):
+    """避碰与侧退都要为已看到的坐姿腿部留出同一块空间。"""
+    return .48 * bearing(seated.yaw)
+
+
 def _pull_over(person, people, seen, target, graph):
     """窄口迎面受阻时，让一方先退到可见的侧后空位。只用近身邻居，下一段仍交给速度障碍求解。"""
     if person.blocked < 3. or person.label not in ("going", "return_duty", "queue_advance"):
@@ -284,13 +299,15 @@ def _pull_over(person, people, seen, target, graph):
     at = person.xy
     neighbors = [people[j] for j in seen.neighbors if math.dist(people[j].xy, at) <= 1.8]
     # 先按编号让一方退避。已贴身且半秒后仍走不动时，对方可能受墙角约束，本人也要尝试侧退。
-    waiting = [q for q in neighbors if math.dist(q.xy, at) < .9 and (
+    waiting = [q.xy for q in neighbors if math.dist(q.xy, at) < .9 and (
         q.anchored or person.index > q.index or (person.blocked >= 3.5 and math.dist(q.xy, at) < .62))]
+    feet = [q.xy + _leg_offset(q) for q in neighbors if q.label == "seated"]
+    waiting.extend(pt for pt in feet if math.dist(pt, at) < .9)
     if not waiting:
         return target
-    axis = normalize(min(waiting, key=lambda q: math.dist(q.xy, at)).xy - at)
+    axis = normalize(min(waiting, key=lambda pt: math.dist(pt, at)) - at)
     tangent = left(axis)
-    away = np.array([p.xy - at for p in neighbors])
+    away = np.array([p.xy - at for p in neighbors] + [pt - at for pt in feet])
     side = graph.bank(at, .48)
     best, selected = -math.inf, None
     for radius in (.85, .56):
@@ -323,16 +340,17 @@ def _pedestrian_lane(person, velocity, graph, dt):
     """约束日常行走的下一小步，不能因避障切向运动或局部绕路直接穿越另一岸。"""
     if not graph.opposite:
         return
-    if person.label == "crossing" and person.reservation in graph.opposite:
+    crossing = person.label == "crossing" or (person.label == "yield" and person.phase_name == "crossing")
+    if crossing and person.reservation in graph.opposite:
         # 尽量保持在涂线范围内。受惊闪避和盲区突入不属于普通过街动作。
         offset = person.xy[0] - graph.points[person.reservation].xy[0]
         left_edge = min(0., -.94 - offset)
         right_edge = max(0., .94 - offset)
         velocity[0] = min(right_edge / dt, max(left_edge / dt, velocity[0]))
-    elif person.label in ("going", "queue_advance", "form_circle"):
+    elif person.label in ("going", "queue_advance", "form_circle", "block", "yield"):
         side = graph.bank(person.xy, .48)
         on_path = person.target is not None and graph.bank(person.target, .48) == side
-        if side and (person.label == "form_circle" or on_path):
+        if side and (person.label in ("form_circle", "block", "yield") or on_path):
             edge = graph.top if side == 1 else graph.bottom
             available = .48 + side * (person.xy[1] - edge)
             if velocity[1] * side * dt < -available:
@@ -360,7 +378,7 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
         hazards.append((delta, other.velocity, .64, 1. if other.anchored else .5))
         if other.label == "seated":
             # 座前有伸出的腿。仅依据本人近距看到或感受到的坐姿和朝向让出落脚区。
-            hazards.append((delta + .48 * bearing(other.yaw), np.zeros(2), .61, 1.))
+            hazards.append((delta + _leg_offset(other), np.zeros(2), .61, 1.))
         if person.group and person.group == other.group:
             dist = math.hypot(*delta)
             if dist > 1.12:

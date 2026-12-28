@@ -11,7 +11,7 @@ from embodied_navigation.common.geometry.rigid import point_to_segment_dist_2d
 from .citizens import Intent, NpcArchetype, seat_point
 from .reaction import face
 from .signal import phase
-from .steering import bearing, left, near_foot
+from .steering import SLOT_SPACING_M, bearing, left, near_foot
 
 
 class Schedule:
@@ -100,17 +100,34 @@ class Schedule:
     def green(self, now):
         return phase(self.net.spec["signal_s"], now) == "green"
 
+    def _wait_for_party(self, p, now, state):
+        """给后续同伴留一次红灯的会合时间，室内没有等灯开销。"""
+        delay = self.net.spec["signal_s"][0] if self.opposite else 4.8
+        p.start(state, now, delay)
+
     def choose(self, p, now):
         group = self.groups[p.group] if p.group else [p]
         lead = group[0].next_point
-        if (p is not group[0] and lead and lead != p.next_point and lead not in self.unattended
-                and len(self.slots[lead]) < self.net.points[lead].capacity):
+        following = p is not group[0] and bool(lead) and lead not in self.unattended
+        # 同行者早到了，或领队刚过街还没选下一站。超时后改约，避免反复排同一个满位。
+        arrived = lead == p.next_point and p.phase_name in ("regroup", "chat", "await_party")
+        if following and (lead in self.opposite or arrived):
+            if p.phase_name != "await_party":
+                self._wait_for_party(p, now, "await_party")
+                return
+            following = False
+        stalled = lead == p.next_point and now - p.phase_since >= 6.
+        if following and not stalled:
             key = lead
         else:
             best, key = -math.inf, ""
+            fallback = []
             for q in self.net.points.values():
                 load = len(self.slots[q.name])
-                if load + len(group) > q.capacity or q.name == p.next_point or q.name in self.unattended:
+                if q.name == p.next_point or q.name in self.unattended:
+                    continue
+                full = load + len(group) > q.capacity
+                if full and (p.group or self.net.bank(p.xy) * self.net.bank(q.xy) == -1):
                     continue
                 # 过街是到达对岸实际目的地的步骤，不能把出口当作新的过街起点。
                 if q.kind == "crossing" or (q.kind not in p.preferred and q.kind != "transit"):
@@ -119,16 +136,39 @@ class Schedule:
                     continue
                 if q.kind != "bench" and not self.net.free(q.xy):
                     continue
+                if p.group and (not self.opposite or self.net.bank(q.xy)):
+                    # 按落脚间距的一半核对左右两端，避免到店后队友挤成一列。
+                    half_step = SLOT_SPACING_M / 2
+                    lateral = half_step * (len(group) - 1) * left(bearing(q.yaw))
+                    if not all(self.net.free(q.xy + sign * lateral, half_step) for sign in (-1, 1)):
+                        continue
                 d = math.dist(q.xy, p.xy)
                 if d < 2.2:
+                    continue
+                if full:
+                    # 可选地点同时满位时提前登记本侧候补，避免晚出生者始终抢不到空位。
+                    waiting = sum(target == q.name for target in self.pending.values())
+                    fallback.append((waiting, d, q.name))
                     continue
                 score = p.rng.gumbel() - .064 * d - .45 * load
                 score += 1.7 * (q.kind in p.preferred)
                 score += 4.7 * (1. - p.energy) * (q.kind in ("bench", "rest"))
                 score += 1.5 * p.traits.curiosity * (q.kind in ("display", "photo"))
                 score += 1.2 * (q.kind == "chat" and bool(p.group))
+                if p.group and self.net.bank(p.xy) * self.net.bank(q.xy) == -1:
+                    score -= 1.25
+                if p.group and self.opposite and not self.net.bank(q.xy):
+                    # 两个路中导向点有时会投影到同一落脚点，不能连续触发两次等候。
+                    side = self._side(p)
+                    if side:
+                        rank = group.index(p) - (len(group) - 1) / 2
+                        destination = self.net.walkway_point(q.name, side, rank, len(group))
+                        if destination is None or math.dist(p.xy, destination) < .34:
+                            continue
                 if score > best:
                     best, key = score, q.name
+            if not key and fallback:
+                key = min(fallback)[-1]
         if key:
             self.reserve(p, key)
             p.start("going", now)
@@ -140,6 +180,8 @@ class Schedule:
         if task == "chat":
             p.start("chat", now, 7.8)
         elif task in ("shoe", "photo", "pick_self"):
+            if p.group:
+                self.reserve(p, p.home)
             self.micro(p, now, task)
         elif task in ("cross", "line", "commute", "rest"):
             self.reserve(p, p.home)
@@ -192,17 +234,19 @@ class Schedule:
             return q.xy - .94 * rank * forward
         if q.kind == "bench":
             return seat_point(q, 0.) + .75 * forward
+        party_size = 1
         if p.group:
             group = self.groups[p.group]
-            rank = group.index(p) - (len(group) - 1) / 2
-        goal = q.xy + left(forward) * (rank * .87)
+            party_size = len(group)
+            rank = group.index(p) - (party_size - 1) / 2
+        goal = q.xy + left(forward) * (rank * SLOT_SPACING_M)
         # 路中间的导向点描述沿街方向。已在人行道的行人走对应一侧，避免为触点踏入车道。
         side = self._side(p)
         if not side and q.kind == "transit" and self.opposite:
             # 出生在车道中的行人也要离开斑马线后再停步，不能在人流中等下一次预约。
             side = self.side[p.index] = 1 if p.xy[1] >= (self.net.bottom + self.net.top) / 2 else -1
         if side and not self.net.bank(q.xy):
-            return self.net.walkway_point(q.name, side, rank)
+            return self.net.walkway_point(q.name, side, rank, party_size)
         if self.net.bank(goal) != self.net.bank(q.xy):
             return q.xy
         return goal if self.net.free(goal) else q.xy
@@ -211,7 +255,39 @@ class Schedule:
         # 绿灯最后几个物理步内开步，落脚时可能已切黄。检查整个决策周期的通行许可。
         return self.green(now) and self.green(now + self.dt) and seen.ttc >= 3.
 
+    def _landed(self, p, side, now):
+        """更新所在岸后恢复原目的。只释放等候或在途预约，不改变人物当前位置。"""
+        self.side[p.index] = side
+        self.release(p)
+        if p.next_point in self.opposite:
+            self.choose(p, now)
+        else:
+            self.reserve(p, p.next_point)
+            p.start("going", now)
+
+    def _waiting(self, p, now):
+        """等候空位时让出斑马线两端的落脚区。只向本侧步道退让，不另占交互点。"""
+        side = self.net.bank(p.xy, .48)
+        if side and not self.net.bank(p.xy, -1.4):
+            for key in self.net.lanes:
+                if abs(self.net.points[key].xy[0] - p.xy[0]) < .94 + self.net.radius:
+                    goal = self.net.walkway_point(key, side, p.index % 3 - 1)
+                    if goal is not None:
+                        return Intent("queue_advance", goal, min(.92, p.speed))
+        key = self.pending.get(p.index)
+        if key and side and now - p.phase_since >= 3.:
+            # 已等过半个补位周期时，先向本侧的等候区缓行，但在正式预约前给入口留出余地。
+            goal = self.net.walkway_point(key, side, p.index % 3 - 1)
+            if goal is not None and math.dist(goal, p.xy) > 2.6:
+                return Intent("queue_advance", goal, min(.86, p.speed))
+        return Intent("waiting", pose="idle" if p.phase_name == "waiting" else "look")
+
     def _signal(self, p, q, now, seen):
+        side = self.net.bank(p.xy)
+        if side * self.net.bank(q.xy) == -1:
+            # 救助或受惊之后已经到了另一侧，不能被旧排队号牵引着横穿回去。
+            self._landed(p, side, now)
+            return None
         dest = self.opposite[q.name]
         goal = self._goal(p, q)
         if math.dist(p.xy, goal) > .34:
@@ -220,7 +296,12 @@ class Schedule:
                 self.choose(p, now)
                 return None
             return Intent("going", goal, min(.90, p.speed))
-        if (self.slots[q.name][0] != p.index or now < p.due or not self._can_enter(now, seen)
+        enough_green = True
+        if p.group and self.groups[p.group][0] is p:
+            # 领队为后排逐个前移留余量。每名成员仍须独立观察、等绿灯和确认车流间隙。
+            extra = min(1.3 * (len(self.groups[p.group]) - 1), self.net.spec["signal_s"][1] * .45)
+            enough_green = self.green(now + extra)
+        if (not enough_green or self.slots[q.name][0] != p.index or now < p.due or not self._can_enter(now, seen)
                 or len(self.in_transit[dest]) >= self.net.points[dest].capacity):
             return Intent("check_traffic", pose="look", face=q.yaw, focus=q.yaw + .95 * math.sin(2.4 * now))
         # 两岸都排满时照样能进过街通道，离开本侧腾出等候位，出口不抢对向等候位。
@@ -245,13 +326,7 @@ class Schedule:
             return Intent("check_traffic", pose="look", face=self.net.points[source].yaw)
         goal = self._goal(p, q)
         if side == -leaving and (math.dist(p.xy, goal) < .36 or self.net.bank(p.xy, -.42) == side):
-            self.side[p.index] = side
-            self.release(p)
-            if p.next_point not in self.opposite:
-                self.reserve(p, p.next_point)
-                p.start("going", now)
-            else:
-                self.choose(p, now)
+            self._landed(p, side, now)
             return None
         return Intent("crossing", goal, p.speed)
 
@@ -264,11 +339,8 @@ class Schedule:
             p.hold_origin = p.xy.copy()
             p.start("seated", now, p.rng.uniform(9., 18.))
             self.announce("rest", p, "bench")
-        elif q.kind == "chat" and p.group:
-            p.start("chat", now, 5.)
-            self.announce("chat", p, "friends")
         elif p.group:
-            p.start("regroup", now, 4.8)
+            self._wait_for_party(p, now, "regroup")
         elif q.kind in ("display", "photo", "rest", "loading", "shop"):
             p.start("browse", now, p.rng.uniform(3., 6.5))
             self.announce("browse", p, q.kind)
@@ -311,16 +383,28 @@ class Schedule:
             if (p.role not in (NpcArchetype.COMMUTER, NpcArchetype.PHONE, NpcArchetype.COURIER)
                     and not lo < p.xy[1] < hi):
                 self.micro(p, now, str(p.rng.choice(["shoe", "watch_time", "stretch", "pick_self"])))
+        if p.group and p.phase_name in ("going", "regroup", "await_party"):
+            # 候补时只共享约定地点，不传同伴坐标。途中改道要实际感知到领队。
+            leader = self.groups[p.group][0]
+            if p.phase_name == "await_party" or leader.index in seen.neighbors:
+                shared = leader.next_point
+                if shared and shared != p.next_point and shared not in self.unattended and shared not in self.opposite:
+                    self.reserve(p, shared)
+                    p.start("going", now)
         for _ in range(3):
             state = p.phase_name
             q = self.net.points.get(p.reservation)
+            if state == "await_party" and now < p.due:
+                return Intent("regroup", pose="look")
+            if state == "waiting" and now < p.due:
+                return self._waiting(p, now)
             if state in ("going", "crossing"):
                 if not q:
                     pending = self.pending.get(p.index)
                     if pending and self._book(p, pending):
                         continue
                     if now - p.phase_since < 6.:
-                        return Intent("waiting", pose="look")
+                        return self._waiting(p, now)
                     self.release(p)
                     self.choose(p, now)
                     continue
@@ -375,12 +459,19 @@ class Schedule:
             if now < p.due:
                 if state == "regroup":
                     peers = [peer for peer in self.groups[p.group] if peer is not p]
-                    if not all(peer.index in seen.neighbors and math.dist(p.xy, peer.xy) < 2.1 for peer in peers):
+                    close = [peer for peer in peers if peer.index in seen.neighbors and math.dist(p.xy, peer.xy) < 2.1]
+                    if q.kind == "chat" and close and (len(close) == len(peers) or p.due - now <= 5.):
+                        p.start("chat", now, 5.)
+                        self.announce("chat", p, "friends")
+                        return self.chat(p, now, seen)
+                    if len(close) < len(peers):
                         return Intent("regroup", pose="look", face=q.yaw)
                     self.release(p)
                     self.choose(p, now)
                     continue
                 if state == "chat":
+                    if not any(peer.index in seen.neighbors for peer in self.groups[p.group]):
+                        return Intent("regroup", pose="look")
                     return self.chat(p, now, seen)
                 if state == "browse":
                     return Intent("browse", pose="watch", face=q.yaw)
