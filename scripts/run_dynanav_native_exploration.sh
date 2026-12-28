@@ -73,16 +73,20 @@ while (($#)); do
             fi
             shift 2 ;;
         --experiment-config|--livo-config|--backend-config)
-            (($# >= 2)) || { echo "缺少 $1 的配置文件"; exit 2; }
+            (($# >= 2)) || { echo "Missing value for $1"; exit 2; }
             config_path=$2
             [[ $config_path = /* ]] || config_path="$CALLER_PWD/$config_path"
-            [[ -f "$config_path" ]] || { echo "$1 配置文件不存在 $config_path"; exit 2; }
             case "$1" in
                 --experiment-config)
+                    [[ -f "$config_path" ]] || { echo "Experiment config not found: $config_path"; exit 2; }
                     EXPERIMENT_CONFIG=$config_path
                     EXTRA_CAPTURE_ARGS+=(--experiment "$EXPERIMENT_CONFIG") ;;
-                --livo-config) LIVO_CONFIG=$config_path ;;
-                --backend-config) BACKEND_CONFIG=$config_path ;;
+                --livo-config)
+                    [[ -f "$config_path" ]] || { echo "LIVO config not found: $config_path"; exit 2; }
+                    LIVO_CONFIG=$config_path ;;
+                --backend-config)
+                    [[ -f "$config_path" ]] || { echo "Backend config not found: $config_path"; exit 2; }
+                    BACKEND_CONFIG=$config_path ;;
             esac
             shift 2 ;;
         --pct-max-grid-cells|--local-map-window-s|--local-map-radius-m|--local-recovery-window-s)
