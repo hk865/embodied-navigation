@@ -28,7 +28,7 @@ class LivingWorld:
         self.bus = StimulusBus()
         self.senses = Sense(spec, len(self.people))
         self.log = []
-        self.schedule = Schedule(self.net, self.people, self.announce)
+        self.schedule = Schedule(self.net, self.people, self.announce, self.dt)
         self.activities = Activities(self.schedule, spec["episodes"][episode]["incidents"],
                                      self.announce, self.bus, spec)
         self.intents = [Intent("new") for _ in self.people]

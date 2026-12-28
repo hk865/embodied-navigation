@@ -8,11 +8,12 @@
   "$defs": {
     "living": {
       "type": "object",
-      "required": ["stage","seed","decision_hz","blend_s","archetypes","perception","reflex","episodes","layouts"],
+      "required": ["stage","seed","decision_hz","skin_queue_steps","blend_s","archetypes","perception","reflex","episodes","layouts"],
       "properties": {
         "stage": {"const":"living"},
         "seed": {"type":"integer","minimum":0,"maximum":4294967295},
-        "decision_hz": {"enum":[10,20]},
+        "decision_hz": {"const":10},
+        "skin_queue_steps": {"type":"integer","minimum":0,"maximum":19},
         "blend_s": {"type":"number","minimum":0.15,"maximum":0.3},
         "archetypes": {"type":"object","required":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"],"propertyNames":{"enum":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"]},"additionalProperties":{"$ref":"#/$defs/citizen"}},
         "perception": {"type":"object","required":["central","peripheral","phone_scale","sound_m","pressure_m"],"properties":{"central":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"peripheral":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"phone_scale":{"type":"number","minimum":0,"maximum":1},"sound_m":{"type":"number","exclusiveMinimum":0},"pressure_m":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false},

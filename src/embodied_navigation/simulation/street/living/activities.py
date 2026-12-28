@@ -32,6 +32,7 @@ class Activities:
         self.incidents, self.announce, self.bus = incidents, announce, bus
         self.radius = config["perception"]["sound_m"]
         self.items = {}
+        self.reach = {}
         self.gates = set()
         self.travel = 0.
         self.last_pos = None
@@ -39,7 +40,7 @@ class Activities:
             if p.assignment in ("owner", "return_bag"):
                 q = self.net.points[p.home]
                 held = p.assignment == "return_bag"
-                position = np.r_[seat_point(q, .26) + .12 * bearing(q.yaw), self.net.height(q.xy) + .429]
+                position = np.r_[seat_point(q, .26) + .18 * bearing(q.yaw), self.net.height(q.xy) + .429]
                 self.items[p.home] = Item("bag", p.index, p.index if held else None, position, q.yaw,
                                           "held" if held else "bench")
                 if not held:
@@ -79,18 +80,29 @@ class Activities:
 
     def _handling(self, p, now, q, item, take):
         forward = bearing(q.yaw)
-        goal = seat_point(q, .26) + .73 * forward
+        reach, side = self.reach.get(p.model, (.52, .01))
+        goal = item.xyz[:2] + reach * forward + side * bearing(q.yaw + math.pi / 2)
         heading = q.yaw + math.pi
         action = "pickup" if take else "place"
         if p.phase_name != action:
-            if math.dist(p.xy, goal) > .14:
+            gap = math.dist(p.xy, goal)
+            if gap > .29:
                 return Intent("approach_bag", goal, min(p.speed, 1.), focus=face(p.xy, q.xy))
+            # 座面邻近处不能要求通用避碰器消灭最后几厘米的余量。只对已抵达且可达的手部工作位对正。
+            if gap > .001:
+                if not self.net.connects(p.xy, goal[None])[0]:
+                    return Intent("approach_bag", goal, .65, focus=heading)
+                delta = min(gap, .42 * self.schedule.dt)
+                p.xy = p.xy + (goal-p.xy) * (delta/gap)
+                p.covered += delta
+                return Intent("align_bag", face=heading)
             p.start(action, now, 2.6)
         intruder = p.index != item.owner
         if now - p.phase_since + 1e-8 >= 1.3:
             if take and item.state == "bench":
                 item.holder, item.since = p.index, now
                 item.state = "removed" if intruder else "held"
+                self.schedule.unattended.discard(q.name)
                 self.announce("third_party_pickup" if intruder else "own_pickup", p, "grip", item.owner)
             if not take and item.state == "held":
                 item.holder, item.since, item.state = None, now, "bench"
@@ -127,6 +139,7 @@ class Activities:
                 return intent
             if p.assignment == "owner" and "removal" in self.incidents:
                 p.left_item = p.departed = True
+                self.schedule.unattended.add(q.name)
                 self.announce("left_bag", p, "departure")
                 self.schedule.reserve(p, self.net.spec["departures"]["browse"])
                 p.start("going", now)
@@ -146,6 +159,9 @@ class Activities:
                 p.left_item = True
                 p.first_unattended = min(p.first_unattended, now)
         if p.phase_name in ("toward_bag", "pickup"):
+            if item.state == "bench" and not p.left_item:
+                p.start("new", now)
+                return Intent("abort_pickup", pose="look", face=q.yaw + math.pi)
             if p.phase_name == "pickup" or (now - p.last_bag < 3. and p.left_item):
                 return self._handling(p, now, q, item, True)
             p.start("new", now)

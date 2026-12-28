@@ -2,6 +2,7 @@
   "stage": "living",
   "seed": 7643,
   "decision_hz": 10,
+  "skin_queue_steps": 18,
   "blend_s": 0.22,
   "archetypes": {
     "commuter_hurried": {

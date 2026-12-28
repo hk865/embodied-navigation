@@ -78,6 +78,7 @@ class Crowd:
         self.sign = load_json(config / "storefront.json")["sign"]
         self.city = self.plan["stage"] == "urbanverse"
         self.stride = 200 // self.spec["decision_hz"]
+        self.lead = self.spec["skin_queue_steps"]
         self.steps = []
         self.frames = []
         self.loop_cost = []
@@ -101,6 +102,7 @@ class Crowd:
         people = self.world.people
         models = [p.model for p in people]
         bank = MotionBank(data_root() / self.plan["bank"], models)
+        self.world.activities.reach = bank.reach
         self.graph = MotionGraph(bank, models, [p.phase for p in people], self.spec["blend_s"])
         self.rig = bank.rig
         self.drive = self.world.drives()
@@ -132,7 +134,10 @@ class Crowd:
         self.robot = _robot(pos.numpy()[0], quat.numpy()[0], art.get_velocities()[0].numpy()[0])
         self.now = seconds
         self.start_s = seconds
-        self.phase = round(seconds * 200)
+        # 启动后的第一个不完整决策周期保持出生姿态。
+        self.commands = np.repeat(self.target[None], self.stride, axis=0)
+        self.index = 0
+        self.exposure = self.frame, self.drive
         self.start_wall = time.perf_counter()
         self.started = True
 
@@ -157,14 +162,17 @@ class Crowd:
         drive = self.world.decide(self.now, self.robot, matrices[:, self.rig.head, :3, 3],
                                   self.frame.gaze, matrices[:, self.rig.hip, :3, 3], self.vis.clear)
         self._flush()
-        # 视线判定只用上一周期末已执行的姿态。每四十分之一秒解算全身，再按物理步插值。
+        # 在第十八步观测并决定下一周期。该决定已确定后续一百毫秒的整段动作。
+        # 第十九步锁存整段末姿态，第二十步实测并存档该时刻的真实姿态。
         queue = []
-        start_step = round(self.now * 200) % self.stride
-        last = start_step
-        for end in range((start_step // 5 + 1) * 5, self.stride + 1, 5):
+        exposure = self.stride - self.lead
+        last = 0
+        for end in sorted({exposure, *range(5, self.stride + 1, 5)}):
             fraction = end / self.stride
             sub = [_drive(a, b, fraction, (self.stride-end)/200.) for a, b in zip(self.drive, drive)]
-            self.frame = self.graph.evaluate(self.now + (end - start_step) / 200., sub)
+            self.frame = self.graph.evaluate(self.now + end / 200., sub)
+            if end == exposure:
+                self.exposure = self.frame, sub
             targets = self.cast.transforms(self.frame)
             queue.append(interpolate(self.target, targets, end - last))
             last = end
@@ -172,7 +180,7 @@ class Crowd:
         self.commands = np.concatenate(queue)
         self.drive = drive
         # 原生渲染前一步锁存动画时间，关节样本由刚完成的感知决策计算。
-        sample = round(self.now * 200) - start_step + self.stride - 1
+        sample = round(self.now * 200) + exposure - 1
         from pxr import Usd
 
         # 出生姿态位于匿名会话层。写回较弱的根层会被出生姿态完全盖住。
@@ -184,7 +192,7 @@ class Crowd:
         self.loop_cost.append(time.perf_counter() - start)
 
     def before(self, i):
-        if not i or (i + self.phase) % self.stride == 0:
+        if round(self.now * 200) % self.stride == self.lead:
             self._plan()
             self.index = 0
         self.pending = self.commands[self.index]
@@ -208,13 +216,14 @@ class Crowd:
         robot_pose = np.array([*pos, *quat[1:], quat[0]], np.float32)
         self.steps.append((self.now, bodies, props, robot_pose))
         completed = round(self.now * 200)
-        if completed % self.stride == 0:
+        if completed % self.stride == self.lead:
             self.robot = _robot(pos, quat, measurement.v.numpy()[0])
         if completed % 20 == 0:
             labels = [p.label for p in self.world.people]
             links = self.links.get_link_transforms()[0].copy()
-            self.frames.append((*self.steps[-1], [d.position for d in self.drive], labels,
-                                self.frame.t, self.frame.q.astype(np.float32), links))
+            frame, drives = self.exposure
+            self.frames.append((*self.steps[-1], [d.position for d in drives], labels,
+                                frame.t, frame.q.astype(np.float32), links))
 
     def close(self):
         self.started = False
@@ -229,7 +238,7 @@ class Crowd:
         sense = self.world.senses
         result = dict(start_s=self.start_s, end_s=self.now, wall_s=wall, physical_steps=len(self.steps),
                       decision_steps=len(self.loop_cost), frames=len(self.frames), population=self.people_count,
-                      decision_hz=self.spec["decision_hz"], max_target_error_m=self.max_error,
+                      decision_hz=self.spec["decision_hz"], skin_queue_steps=self.lead, max_target_error_m=self.max_error,
                       max_quat_one_minus_abs_dot=self.max_rotation_error, physics_hz=200,
                       motion_ms_p50_p95=(np.percentile(self.loop_cost, [50, 95])*1e3).tolist(),
                       rtf=(self.now-self.start_s)/wall, sensor_fps_wall=len(self.frames)/wall,

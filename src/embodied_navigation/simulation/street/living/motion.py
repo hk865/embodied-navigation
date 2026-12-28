@@ -115,6 +115,12 @@ class MotionBank:
                 rotations.append(np.concatenate(part_q))
         self.t = np.stack(translations)
         self.q = np.stack(rotations)
+        # 双手触物帧按具体骨架求工作距离，衣着和身高变化时不共用一套腕部外参。
+        contact = self.ranges[self.models[0], "grip"]
+        mid = contact[0] + contact[1] // 2
+        pose = self.rig.world(self.t[:, mid], self.q[:, mid])
+        palms = pose[:, :, :2, 3][:, self.rig.hands].mean(axis=1)
+        self.reach = dict(zip(self.models, palms))
 
     def sample(self, model_indices, frames):
         i = np.floor(frames).astype(int)

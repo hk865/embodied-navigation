@@ -13,8 +13,10 @@ from .steering import bearing, left
 
 
 class Schedule:
-    def __init__(self, network, people, announce):
+    def __init__(self, network, people, announce, dt=.1):
         self.net, self.people, self.announce = network, people, announce
+        self.dt = dt
+        self.unattended = set()
         self.slots = defaultdict(list)
         self.groups = defaultdict(list)
         self.opposite = {}
@@ -49,7 +51,7 @@ class Schedule:
             best, key = -math.inf, ""
             for q in self.net.points.values():
                 load = len(self.slots[q.name])
-                if load + len(group) > q.capacity or q.name == p.next_point:
+                if load + len(group) > q.capacity or q.name == p.next_point or q.name in self.unattended:
                     continue
                 if q.kind not in p.preferred and q.kind != "transit":
                     continue
