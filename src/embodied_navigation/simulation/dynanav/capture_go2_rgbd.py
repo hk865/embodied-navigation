@@ -291,7 +291,7 @@ def run_capture(config):
 
         cancellation.check()
         camera_rig = create_camera_rig(stage, config.experiment)
-        shutter = MountedShutter(camera_rig.camera, receipts.result) if crowd is not None else None
+        shutter = MountedShutter(camera_rig.camera, receipts.result) if crowd is not None and rtx_lidar_enabled else None
         imu_sensor = create_imu_sensor(camera_rig)
         if rtx_lidar_enabled:
             from embodied_navigation.simulation.dynanav.capture.lidar import RtxLidar

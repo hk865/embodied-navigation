@@ -74,16 +74,18 @@ class MountedShutter:
 
         self.offset = COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS // 5_000_000
         # 镜头的原始局部安装矩阵始终不变。避免把锁存的父矩阵再乘一次实时基座。
-        self.base = UsdGeom.Xformable(camera.GetPrim().GetParent())
         mount = camera.GetOrderedXformOps()
         self.latch = camera.AddTransformOp(opSuffix="exposureBase")
         camera.SetXformOpOrder([self.latch, *mount], resetXformStack=True)
         self.receipt = receipt["camera_exposure"] = dict(
             samples=0, period_steps=20, render_delay_steps=self.offset, source="mounted_base_at_exposure")
-        self.latch.Set(self.base.ComputeLocalToWorldTransform(0.))
+        self.latch.Set(UsdGeom.Xformable(camera.GetPrim().GetParent()).ComputeLocalToWorldTransform(0.))
 
-    def sample(self, tick):
-        self.latch.Set(self.base.ComputeLocalToWorldTransform(0.))
+    def sample(self, tick, pos, rotation):
+        from pxr import Gf
+
+        # Fabric 管理的动态关节基座在 USD 中可能仍是启动姿态。只用当拍物理读回放置相机。
+        self.latch.Set(Gf.Matrix4d(Gf.Matrix3d(*rotation.T.ravel().tolist()), Gf.Vec3d(*pos.tolist())))
         self.receipt["samples"] += 1
         self.receipt["last_sample_tick"] = tick
 
@@ -212,7 +214,6 @@ class PhysicsStepper:
         latch_tick = self.shutter is not None and render_tick
         if self.shutter is not None:
             render_tick = tick % render_stride == self.shutter.offset
-        write_tick = render_tick or latch_tick
         if render_tick and not self.sync_usd_for_camera:
             rep.orchestrator.step(
                 rt_subframes=1, delta_time=0.005, pause_timeline=False,
@@ -225,13 +226,11 @@ class PhysicsStepper:
                 import omni.physxfabric
 
                 self._advance_crowd(SimulationManager, omni.physxfabric.get_physx_fabric_interface(),
-                                    carb.settings.get_settings(), tick, render_stride, write_tick, time_before)
+                                    carb.settings.get_settings(), tick, render_stride, render_tick, time_before)
             else:
                 SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
-                self._sync_results(omni.physx, write_tick, results_ready=self.mirror_at_exposure)
-        if latch_tick:
-            self.shutter.sample(tick)
+                self._sync_results(omni.physx, render_tick, results_ready=self.mirror_at_exposure)
         if render_tick and self.sync_usd_for_camera:
             start = perf_counter()
             from isaacsim.core.rendering_manager import RenderingManager
@@ -424,6 +423,8 @@ class PhysicsStepper:
         # IMU 世界速度含杠杆臂项：base 速度 + 角速度 × 质心到 IMU 的力臂；
         # link_coms_local 是收据阶段写入的本地质心，不能省略该项。
         Rb = quaternion_rotation(quat)
+        if latch_tick:
+            self.shutter.sample(tick, pos, Rb)
         com_local = np.array(result["link_coms_local"][0][0][0])
         sensor_velocity = v.numpy()[0] + np.cross(
             w.numpy()[0], Rb @ (imu_mount - com_local)
