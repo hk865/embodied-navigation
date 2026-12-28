@@ -82,9 +82,13 @@ class PhysicsStepper:
         mount,
         sync_usd_for_camera=False,
         capture_render_outputs=None,
+        mirror_at_exposure=False,
     ):
         self.capture_render_outputs = capture_render_outputs
         self.sync_usd_for_camera = sync_usd_for_camera
+        self.mirror_at_exposure = mirror_at_exposure and use_fabric and sync_usd_for_camera
+        if self.mirror_at_exposure:
+            self.mirror = receipts.result["usd_exposure_mirror"] = dict(fetches=0, writes=0)
         self.art = art
         self.experiment = experiment
         self.indices = indices
@@ -97,6 +101,16 @@ class PhysicsStepper:
         self.mount = mount
         self.last_imu_time = None
         self.previous_completed_tau = np.zeros(12)
+
+    def _sync_results(self, physx, render_tick):
+        """物理与实体视图逐步完成。在线人群的 USD 副本只供曝光使用，运动和接触均直接读物理视图。"""
+        physx.get_physx_simulation_interface().fetch_results()
+        if self.mirror_at_exposure:
+            self.mirror["fetches"] += 1
+            if not render_tick:
+                return
+            self.mirror["writes"] += 1
+        physx.get_physx_interface().update_transformations(False, True, True, False)
 
     def step(self, *, iteration, tau, q, qd, contact_state, sensor_rows):
         """执行一步物理并返回测量状态。
@@ -151,10 +165,7 @@ class PhysicsStepper:
             # RTX由原生管理器推进；避免Replicator再次调度异步物理/渲染帧。
             SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
-                omni.physx.get_physx_simulation_interface().fetch_results()
-                omni.physx.get_physx_interface().update_transformations(
-                    False, True, True, False
-                )
+                self._sync_results(omni.physx, render_tick)
         if render_tick and self.sync_usd_for_camera:
             from isaacsim.core.rendering_manager import RenderingManager
             if self.capture_render_outputs is not None:

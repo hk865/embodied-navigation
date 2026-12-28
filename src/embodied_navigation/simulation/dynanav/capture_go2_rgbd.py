@@ -483,6 +483,7 @@ def run_capture(config):
             mount=camera_rig.mount,
             sync_usd_for_camera=rtx_lidar is not None,
             capture_render_outputs=capture_render_outputs if rtx_lidar is not None else None,
+            mirror_at_exposure=crowd is not None,
         )
         truth_pose_buffer = None
         if config.experiment.get("slam_pose_source") == "simulation_truth":
