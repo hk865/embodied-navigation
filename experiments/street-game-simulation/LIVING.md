@@ -29,6 +29,7 @@ python3 -B scripts/prepare_living_crowd.py --isaac-root "$K"
 python3 -B scripts/run_street_go2.py --domain "$DOMAIN" --isaac-root "$K" \
   --scan-prefix "$SC" --lio-prefix "$LIO" --urbanverse "$U" --bank "$BK" \
   --living calm_bustling_negative_control --population 24 --speed 1 \
+  --operator-resolution-m 0.12 --lio-threads 1 --imu-profile configs/simulation/street/estimate_bias.json \
   --seconds 50 --observe-until 32
 ```
 
@@ -42,12 +43,14 @@ python3 -B scripts/run_street_go2.py --domain "$DOMAIN" --isaac-root "$K" \
 在启动器打印 `T` 后另开同域测量端。以下平移仅适用于本次核过的 Go2 安装。停止该进程用 `SIGINT`，按原生流程另行请求 Go2 停车。
 
 ```bash
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTDDS_BUILTIN_TRANSPORTS=UDPv4
 python3 -B scripts/observe_street_sensors.py --output "$T/measured/egoview" \
   --domain "$DOMAIN" --imu-mount 0.020153064280748367 0 -0.005108955316245556 \
   --max-hz 3 --archive-count 35 --archive-every-s 1.75
 ```
 
 - [只读端](../../src/embodied_navigation/perception/street_observer.py) 的输入为 `/dynanav/camera`、`/dynanav/rtx_livo/cloud_registered_full` 和 `/dynanav/rtx_livo/aft_mapped_to_init`。要求实测消息头纳秒相等。没有深度补洞，没有标签和任何上帝视角。缺帧时丢弃不可能配齐的组，积压时只渲染最新组合。
+- 上述传输组合且未预设其他 DDS 配置时，只读进程自动沿用[既有选择器](../../scripts/dynanav_observer_transport.py)请求 4 MiB 接收缓冲。控制器、录包进程和系统网络设置不受影响。已预设的 XML 优先级更高。实际送达率仍须读 `summary.json`，不能用成功加载配置代替测量。
 - 调用 `read_latest`，固定启动时 `summary.json` 的 `started_monotonic_ns`。过期、停机和正在原子替换时不提供旧观测。左为前向 RGB、右为自车朝上的 360° 栅格，三态为未知、地面回波和障碍回波。未知区域不能当作可通行空间。该图不替代膨胀扫掠证明。
 - 这里提供受限运动、抢占和感知契约。S0 动作集、S1 的信号与异步推理、S2 的报告和 S3 的跨任务决策由调用方实现。本分支没有复制另一工作树的大脑。人审与传感器引导航点验证不计为端到端自主任务成绩。
 

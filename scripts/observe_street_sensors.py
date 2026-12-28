@@ -2,9 +2,13 @@
 """只读同域的原生前视与雷惯测量，输出 768×384 双联图和三态局部占据切片。"""
 
 import argparse
+import os
 from pathlib import Path
 
+from dynanav_observer_transport import select_transport
+
 from embodied_navigation.perception.street_observer import ObservationOptions, observe
+from embodied_navigation.project import project_root
 
 
 def main():
@@ -21,6 +25,10 @@ def main():
     args = parser.parse_args()
     try:
         options = ObservationOptions(**vars(args))
+        # 只调整该只读进程的接收缓冲。已有的传输配置优先，绝不回写发端或系统网络参数。
+        choice = select_transport("livo", "auto", os.environ, project_root(), Path.cwd())
+        os.environ.update(choice["environment_assignment"])
+        print("测量端接收配置", choice["profile_sha256"] or "沿用原设置", flush=True)
         result = observe(options)
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))
