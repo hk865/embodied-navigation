@@ -12,11 +12,16 @@ def face(xy, other):
     return math.atan2(other[1] - xy[1], other[0] - xy[0])
 
 
-def _escape(npc, dog, graph, retreat, nearby=()):
+def _escape(npc, seen, graph, retreat, nearby=()):
     """先试原有的侧向让路，受阻则在远离机器狗的半平面寻找可达的短步。"""
+    dog = seen.dog
     forward = bearing(npc.yaw)
-    side = left(bearing(dog.yaw))
     away = normalize(npc.xy - dog.xyz[:2])
+    # 未看见时只能按脚步逼近方向选边，不借用视觉锥外的机体朝向。
+    if seen.channel == "pressure":
+        side = left(normalize(dog.velocity[:2]) if dog.speed > 0. else -away)
+    else:
+        side = left(bearing(dog.yaw))
     if float(side @ away) < 0:
         side *= -1.
     tangent = left(away)
@@ -62,7 +67,7 @@ def reflex(p, seen, now, network, announce, *, nearby=()):
         p.startled_clear = False
         p.startled_until = now + 1.65
         p.cooldown = now + 8.
-        p.step_aside = _escape(p, seen.dog, network, True, nearby)
+        p.step_aside = _escape(p, seen, network, True, nearby)
         signed = float(left(bearing(p.yaw)) @ (p.step_aside - p.xy))
         if math.dist(p.step_aside, p.xy) < .01:
             p.flinch = "brace"
@@ -179,7 +184,8 @@ def encounter(p, seen, now, network, announce, *, nearby=()):
             return Intent("yield", p.step_aside, 1.26, focus=heading, layer="social")
         p.encounter = ""
         p.yield_after = now + 2.4
-    if seen.dog is None:
+    visual = seen.channel in ("central", "peripheral")
+    if seen.dog is None or (not visual and p.encounter == "inspect"):
         if p.encounter == "inspect" and now >= p.interest_until:
             p.encounter, p.cooldown = "", now + 35.
         elif p.encounter == "inspect" and now - p.saw_dog < .7:
@@ -189,16 +195,18 @@ def encounter(p, seen, now, network, announce, *, nearby=()):
             return Intent("block", p.inspect_at, .95, focus=p.inspect_yaw, layer="social")
         return None
     dog = seen.dog
-    p.saw_dog = now
+    # 背后脚步与近身压迫允许避险，不能据此识别四足机器人、预判它的朝向或刷新拍摄目标。
+    if visual:
+        p.saw_dog = now
     toward = face(p.xy, dog.xyz)
-    if p.role == NpcArchetype.CURIOUS and now >= p.cooldown and seen.dog_distance < 7.5:
+    if visual and p.role == NpcArchetype.CURIOUS and now >= p.cooldown and seen.dog_distance < 7.5:
         if p.encounter != "inspect":
             p.interest_until = now + p.committed_s
             p.encounter = "inspect"
             announce("curious_approach", p, seen.channel)
         if now >= p.interest_until:
             p.cooldown, p.encounter = now + 35., "yield"
-            p.step_aside = _escape(p, dog, network, False, nearby)
+            p.step_aside = _escape(p, seen, network, False, nearby)
             p.yield_until = now + 1.8
             return Intent("yield", p.step_aside, 1.3, layer="social")
         ahead = dog.xyz[:2] + p.inspection_m * bearing(dog.yaw)
@@ -207,7 +215,7 @@ def encounter(p, seen, now, network, announce, *, nearby=()):
         if math.dist(ahead, p.xy) < margin or not network.free(ahead):
             return Intent("inspect", pose="bend", duration=3., face=toward, overlay="phone", layer="social")
         return Intent("block", ahead, 1.22, focus=toward, layer="social")
-    if p.role == NpcArchetype.GUARD and seen.dog_distance < 5. and now >= p.cooldown:
+    if visual and p.role == NpcArchetype.GUARD and seen.dog_distance < 5. and now >= p.cooldown:
         if p.label == "greet" and now - p.label_since >= 2.8:
             p.cooldown = now + 15.
         else:
@@ -216,7 +224,7 @@ def encounter(p, seen, now, network, announce, *, nearby=()):
         if p.traits.compliance >= .5:
             if now < p.yield_after and seen.ttc > 1.8:
                 return None
-            p.step_aside = _escape(p, dog, network, False, nearby)
+            p.step_aside = _escape(p, seen, network, False, nearby)
             announce("yield", p, seen.channel)
             p.encounter, p.yield_until = "yield", now + 1.8
             return Intent("yield", p.step_aside, 1.26, focus=toward, layer="social")

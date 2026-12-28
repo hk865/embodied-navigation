@@ -205,8 +205,21 @@ class Schedule:
         self.announce(name, p, "routine")
         p.start(name, now, duration)
 
-    def align(self, p, goal, heading, target, name):
-        """手指工作位需要厘米级对准。只沿静态可达的最后一小段收敛。"""
+    def _blocked_step(self, p, end, seen):
+        """入座和拾物都直接移动根节点。扫掠只负责机械限位，不给人物返回遮挡者身份。"""
+        delta = end - p.xy
+        distance = math.hypot(*delta)
+
+        def blocked(point, radius):
+            return (math.dist(point, p.xy) < radius + distance and float((point - p.xy) @ delta) > 0
+                    and point_to_segment_dist_2d(*point, *p.xy, *end) < radius)
+
+        foot = near_foot(seen) if seen is not None else None
+        return ((foot is not None and blocked(foot, .85))
+                or any(blocked(other.xy, .60) for other in self.people if other is not p))
+
+    def align(self, p, goal, heading, target, name, seen):
+        """手指工作位需要厘米级对准。只沿静态可达且本步没有近身接触的最后一小段收敛。"""
         gap = math.dist(p.xy, goal)
         if gap > .29:
             return Intent("approach_" + name, goal, min(p.speed, 1.), focus=face(p.xy, target))
@@ -214,8 +227,10 @@ class Schedule:
             if not self.net.connects(p.xy, goal[None])[0]:
                 return Intent("approach_" + name, goal, .65, focus=heading)
             delta = min(gap, .42 * self.dt)
-            p.xy = p.xy + (goal-p.xy) * (delta/gap)
-            p.covered += delta
+            end = p.xy + (goal-p.xy) * (delta/gap)
+            if not self._blocked_step(p, end, seen):
+                p.xy = end
+                p.covered += delta
             return Intent("align_" + name, face=heading)
 
     def chat(self, p, now, seen):
@@ -224,6 +239,26 @@ class Schedule:
         return Intent("chat", pose="wave" if int(now / 2.8) % len(group) == group.index(p) else "look",
                       face=face(p.xy, person.xy) if person else None)
 
+    def blind_exit(self, p):
+        """专用横穿点标出车头所在横向位置，落脚点始终是出发岸对面的安全步道。"""
+        key = self.net.spec["departures"]["blind"]
+        start = self.net.bank(self.net.points[p.home].xy)
+        return self.net.walkway_point(key, -start, 0)
+
+    def signal_walk(self, p, now):
+        """负对照沿普通过街队列行走。无斑马线的室内沿用普通预约，不依赖机器狗到达。"""
+        target = self.net.spec["departures"]["blind"]
+        if self.opposite:
+            side = self._side(p)
+            lanes = [k for k in self.net.lanes if self.net.bank(self.net.points[k].xy) == side
+                     and self.net.route(p.xy, self.net.crosswalk_goal(k))]
+            if not lanes:
+                self.choose(p, now)
+                return
+            target = min(lanes, key=lambda k: math.dist(p.xy, self.net.crosswalk_goal(k)))
+        self.reserve(p, target)
+        p.start("going", now)
+
     def _goal(self, p, q):
         forward = bearing(q.yaw)
         if p.index in self.in_transit[q.name]:
@@ -231,6 +266,9 @@ class Schedule:
         rank = self.slots[q.name].index(p.index)
         if q.name in self.opposite:
             return self.net.crosswalk_goal(q.name, rank=rank)
+        if (self.opposite and p.phase_name == "crossing" and p.assignment == "blind"
+                and q.name == self.net.spec["departures"]["blind"]):
+            return self.blind_exit(p)
         if q.kind == "queue":
             return q.xy - .94 * rank * forward
         if q.kind == "bench":
@@ -357,16 +395,8 @@ class Schedule:
         target = p.hold_origin + (anchor - p.hold_origin) * ratio
         # 末段起立开始前先检查整个落脚区。已进入动作则每步复检，不把接触对象传给行为层。
         end = p.hold_origin if remaining <= 1.6 else target
-        delta = end - p.xy
-        distance = math.hypot(*delta)
-        if distance > 1.e-8:
-            def blocked(point, radius):
-                return (math.dist(point, p.xy) < radius + distance and float((point - p.xy) @ delta) > 0
-                        and point_to_segment_dist_2d(*point, *p.xy, *end) < radius)
-
-            foot = near_foot(seen) if seen is not None else None
-            if ((foot is not None and blocked(foot, .85))
-                    or any(blocked(other.xy, .60) for other in self.people if other is not p)):
+        if math.dist(p.xy, end) > 1.e-8:
+            if self._blocked_step(p, end, seen):
                 p.due += self.dt
                 if elapsed < 1.32:
                     p.phase_since += self.dt
@@ -477,7 +507,7 @@ class Schedule:
                 if state == "browse":
                     return Intent("browse", pose="watch", face=q.yaw)
                 if state == "pick_self":
-                    approach = self.align(p, p.bottle_stance, p.bottle_yaw, p.bottle_stance, "bottle")
+                    approach = self.align(p, p.bottle_stance, p.bottle_yaw, p.bottle_stance, "bottle", seen)
                     if approach:
                         p.phase_since, p.due = now + self.dt, now + self.dt + 2.5
                         return approach

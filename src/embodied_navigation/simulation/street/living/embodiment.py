@@ -11,7 +11,6 @@ from ..rigging import bind
 from ..storefront_cast import create_parcel
 from .bottle import PersonalBottle
 from .handset import create_device
-from .steering import bearing
 
 
 def author_skins(stage, assets, bank, models, fabrics=None):
@@ -125,10 +124,7 @@ class Embodiment:
                 # 以接触瞬间掌心相对包中心的差值为固定握持偏移，跨路缘也不重算。
                 for p in world.people:
                     if p.home == key:
-                        x, y = bank.reach[p.model]
-                        root_xy = item.xyz[:2] + x*bearing(item.yaw) + y*bearing(item.yaw + math.pi/2)
-                        contact_z = world.net.height(root_xy) + bank.grip_height[p.model]
-                        self.grip_offsets[p.index] = item.xyz[2] - contact_z
+                        self.grip_offsets[p.index] = item.grip_offset(p, world.net, bank)
             self.extents.append(size.tolist())
             self.paths.append(path)
             ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
@@ -162,9 +158,8 @@ class Embodiment:
                 pair = frame.palms[item.holder]
                 delta = pair[0] - pair[1]
                 yaw = math.atan2(delta[1], delta[0])
-                center = pair.mean(axis=0)
-                if item.kind == "bag":
-                    center[2] += self.grip_offsets[item.holder]
+                offset = self.grip_offsets[item.holder] if item.kind == "bag" else 0.
+                center = item.held_center(pair, offset)
             else:
                 center, yaw = item.xyz, item.yaw - math.pi / 2
             objects.append([*center, 0., 0., math.sin(yaw/2), math.cos(yaw/2)])

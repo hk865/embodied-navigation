@@ -40,7 +40,7 @@ class LivingWorld:
         self.senses = Sense(spec, len(self.people))
         self.log = []
         self.schedule = Schedule(self.net, self.people, self.announce, self.dt)
-        self.activities = Activities(self.schedule, spec["episodes"][episode]["incidents"],
+        self.activities = Activities(self.schedule, spec["episodes"][episode],
                                      self.announce, self.bus, spec)
         self.intents = [Intent("new") for _ in self.people]
         for p in self.people:
@@ -82,7 +82,10 @@ class LivingWorld:
                 intent = encounter(p, seen, now, self.net, self.announce, nearby=nearby)
         if intent:
             # 互动抢占期间暂停原有日程的计时，不把未完成的动作算作已做完。
-            if p.phase_name == "pick_self":
+            if p.phase_name == "shoe" and now < p.due:
+                # 退避或应援已打断下蹲，恢复后重新留出原抽样的完整系带、起身时长。
+                p.phase_since, p.due = now, now + (p.due - p.phase_since)
+            elif p.phase_name == "pick_self":
                 # 已握住就携物避险。尚未握住则把水瓶留在原处，返回对准后重做下蹲。
                 if now - p.phase_since >= RETRIEVE_S:
                     p.start("waiting", now)
@@ -223,11 +226,11 @@ class LivingWorld:
                                 action, elapsed, intent.duration, p.look, down, overlay, p.heading_rate, p.has_device))
         return result
 
-    def decide(self, now, robot, heads, axes, hips, clear, adjacent=None):
+    def decide(self, now, robot, heads, axes, hips, clear, adjacent=None, *, lifted_bags=None):
         self.time = now
         self.bus.begin(now)
         self.activities.advance(robot)
-        self.activities.broadcast(now, heads, hips)
+        self.activities.broadcast(now, heads, hips, lifted_bags)
         seen = self.senses.sample(now, self.people, heads, axes, hips, robot, self.bus, clear, adjacent)
         self.observed = seen
         self.intents = [self._choose(p, s) for p, s in zip(self.people, seen)]

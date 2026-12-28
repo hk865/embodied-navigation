@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 
@@ -12,7 +13,7 @@ from embodied_navigation.common.geometry.rigid import wrap_angle
 from .citizens import Intent, seat_point
 from .perception import Visual
 from .reaction import face
-from .steering import bearing
+from .steering import WALK_ACCELERATION, bearing
 
 
 @dataclass
@@ -25,20 +26,38 @@ class Item:
     state: str
     since: float = 0.
 
+    def grip_offset(self, person, network, bank):
+        """取物帧的双掌相对包中心偏移。渲染、物理和观察者视线均沿用原座面高度。"""
+        x, y = bank.reach[person.model]
+        root = self.xyz[:2] + x*bearing(self.yaw) + y*bearing(self.yaw + math.pi/2)
+        contact_z = network.height(root) + bank.grip_height[person.model]
+        return self.xyz[2] - contact_z
+
+    def held_center(self, pair, offset):
+        center = pair.mean(axis=0)
+        if self.kind == "bag":
+            center[2] += offset
+        return center
+
 
 class Activities:
-    def __init__(self, schedule, incidents, announce, bus, config):
+    def __init__(self, schedule, episode, announce, bus, config):
         self.schedule = schedule
         self.net = schedule.net
         self.people = schedule.people
+        incidents = episode["incidents"]
+        self.blind_mode = episode["blind_mode"]
         self.incidents, self.announce, self.bus = incidents, announce, bus
         self.radius = config["perception"]["sound_m"]
+        self.reflex = config["reflex"]
         self.items = {}
         self.reach = {}
         self.gates = set()
         self.travel = 0.
         self.last_pos = None
         self.carrier_state = None
+        self.progress_x = deque(maxlen=config["decision_hz"] + 1)
+        self.crossing_lines = {}
         for p in self.people:
             if p.assignment == "senior" and "fall" in incidents:
                 # 取消事件角色已经使用的休息席，不改变通行区域和施救者的感知。
@@ -60,6 +79,7 @@ class Activities:
         # 阈值滤去原地站立时的小幅足式姿态抖动，不能用仿真时长替代行进。
         pos = robot.xyz[:2]
         self.carrier_state = robot
+        self.progress_x.append(float(pos[0]))
         if self.last_pos is None:
             self.last_pos = pos.copy()
         walked = math.dist(pos, self.last_pos)
@@ -70,29 +90,85 @@ class Activities:
             if self.travel >= gate["travel_m"] and math.dist(pos, gate["center"]) <= gate["radius_m"]:
                 self.gates.add(key)
 
-    def broadcast(self, now, heads, hips):
+    def _crossing_opportunity(self, p):
+        """导演只调节出发机会。按最近一秒的已走距离估计交会时间，不向低头族提供狗的位置。"""
+        if not self.net.opposite or self.carrier_state is None:
+            return True
+        robot = self.carrier_state.xyz[:2]
+        progress = self.progress_x[-1] - self.progress_x[0]
+        if self.net.bank(robot) or abs(progress) < .18:
+            return False
+        goal = self.schedule.blind_exit(p)
+        start = p.xy
+        if goal is None or (start[1] - robot[1]) * (goal[1] - robot[1]) >= 0.:
+            return False
+        # 遇停靠车辆按可通行折线估算。起步加速损失为 v²/(2a)，不假设行人能瞬间满速。
+        distance = p.speed**2 / (2. * WALK_ACCELERATION)
+        for end in self.net.route(start, goal):
+            length = math.dist(start, end)
+            dy = end[1] - start[1]
+            if dy and (start[1] - robot[1]) * (end[1] - robot[1]) <= 0.:
+                fraction = (robot[1] - start[1]) / dy
+                x = start[0] + fraction * (end[0] - start[0])
+                elapsed = (len(self.progress_x) - 1) * self.schedule.dt
+                arrival = (x - robot[0]) * elapsed / progress
+                walking = (distance + fraction * length) / p.speed
+                if self.blind_mode == "advance":
+                    # 常规巡逻给行人留出个人反应和近险时窗，慢行时也要提前一个近身半径。
+                    lead = max(self.reflex["ttc_s"] + p.reaction_s,
+                               self.reflex["distance_m"] * elapsed / abs(progress))
+                    return walking <= arrival <= walking + lead
+                return 0. <= arrival <= walking
+            distance += length
+            start = end
+        return False
+
+    def lifted_bags(self, palms, bank):
+        """只在实际提包期间提供上个物理步的包心。出生即手持、刚接触和普通携带不触发查看。"""
+        raised = {}
+        for name, item in self.items.items():
+            if item.kind != "bag" or item.holder is None:
+                continue
+            person = self.people[item.holder]
+            if person.phase_name == "pickup":
+                center = item.held_center(palms[item.holder], item.grip_offset(person, self.net, bank))
+                # 与离线提离证据使用相同的八厘米门槛。
+                if center[2] >= item.xyz[2] + .08:
+                    raised[name] = center
+        return raised
+
+    def broadcast(self, now, heads, hips, lifted_bags=None):
+        # 仅当上一物理步的骨架髋部和动作根都跨过出发时的巡逻线才记录。换约或只晃动身体不算。
+        for index, (line, start_side) in list(self.crossing_lines.items()):
+            person = self.people[index]
+            if person.phase_name != "crossing":
+                del self.crossing_lines[index]
+            elif (person.xy[1] - line) * start_side <= 0. and (hips[index, 1] - line) * start_side <= 0.:
+                self.announce("blind_route_crossing", person, "observed_pose")
+                del self.crossing_lines[index]
         for p in self.people:
             if p.phase_name == "fallen" and heads[p.index, 2] < self.net.height(p.xy) + .64:
                 self.bus.images.append(Visual("person_down", p.index, heads[p.index], onset=p.phase_since))
             if p.label in ("kneel_check", "beckon", "watch_circle", "call"):
                 self.bus.images.append(Visual("gather", p.index, hips[p.index]))
-        for k, item in enumerate(self.items.values()):
+        for k, (name, item) in enumerate(self.items.items()):
             if item.state == "bench":
                 self.bus.images.append(Visual("bag", -2-k, item.xyz, item.owner))
                 self.bus.images.append(Visual("attendant", item.owner, hips[item.owner]))
-            elif item.state == "removed" and now - item.since < 3.:
-                self.bus.images.append(Visual("taking_bag", item.holder, hips[item.holder], item.owner, item.since))
+            elif lifted_bags and name in lifted_bags:
+                # 取回与第三人取走共用物体编号。以包心做射线，提包者自己的身体也可能遮住它。
+                self.bus.images.append(Visual("taking_bag", -2-k, lifted_bags[name], onset=item.since))
             elif item.state == "ground":
                 self.bus.images.append(Visual("box_down", -2-k, item.xyz, item.owner, item.since))
 
-    def _handling(self, p, now, q, item, take):
+    def _handling(self, p, now, q, item, take, seen):
         forward = bearing(q.yaw)
         reach, side = self.reach.get(p.model, (.52, .01))
         goal = item.xyz[:2] + reach * forward + side * bearing(q.yaw + math.pi / 2)
         heading = q.yaw + math.pi
         action = "pickup" if take else "place"
         if p.phase_name != action:
-            approach = self.schedule.align(p, goal, heading, q.xy, "bag")
+            approach = self.schedule.align(p, goal, heading, q.xy, "bag", seen)
             if approach:
                 return approach
             p.start(action, now, 2.6)
@@ -121,7 +197,7 @@ class Activities:
     def _bench(self, p, now, q, seen):
         item = self.items[p.home]
         if p.phase_name in ("new", "place"):
-            intent = self._handling(p, now, q, item, False)
+            intent = self._handling(p, now, q, item, False, seen)
             if intent:
                 return intent
         if p.phase_name == "approach_seat":
@@ -144,7 +220,7 @@ class Activities:
                 p.start("going", now)
                 return None
             p.start("to_pick", now)
-        return self._handling(p, now, q, item, True)
+        return self._handling(p, now, q, item, True, seen)
 
     def _observe_bag(self, p, seen, q, now):
         item = self.items[q.name]
@@ -152,18 +228,20 @@ class Activities:
         owner = None
         if bag:
             p.bag_seen, p.last_bag = bag.xyz[:2].copy(), now
-            owner = next((s for s in seen.visible if s.kind == "attendant" and s.source == bag.subject), None)
-            if owner and math.dist(owner.xyz[:2], p.bag_seen) < 2.6:
-                p.saw_owner, p.left_item, p.first_unattended = True, False, math.inf
-            elif p.saw_owner and (owner or p.left_item):
-                p.left_item = True
-                p.first_unattended = min(p.first_unattended, now)
+        # 手臂、长椅或路人可能单独遮住包。认出返回的主人时，只核对本人最后见到的包位。
+        if bag or p.saw_owner:
+            owner = next((s for s in seen.visible if s.kind == "attendant" and s.source == item.owner), None)
+        if owner and math.dist(owner.xyz[:2], p.bag_seen) < 2.6:
+            p.saw_owner, p.left_item, p.first_unattended = True, False, math.inf
+        elif bag and p.saw_owner and (owner or p.left_item):
+            p.left_item = True
+            p.first_unattended = min(p.first_unattended, now)
         if p.phase_name in ("toward_bag", "pickup"):
             if item.state == "bench" and not p.left_item:
                 p.start("new", now)
                 return Intent("abort_pickup", pose="look", face=q.yaw + math.pi)
             if p.phase_name == "pickup" or (now - p.last_bag < 3. and p.left_item):
-                return self._handling(p, now, q, item, True)
+                return self._handling(p, now, q, item, True, seen)
             p.start("new", now)
         toward = face(p.xy, p.bag_seen if p.bag_seen is not None else q.xy)
         if p.phase_name == "scout":
@@ -208,7 +286,11 @@ class Activities:
 
     def _fall(self, p, now, q):
         if p.phase_name != "fallen":
-            if "fall" not in self.gates or not self._clear_landing(p, q.yaw):
+            # 受惊退避或社会互动后先自然回到落脚区，再按身体当前朝向核对完整扑倒段。
+            if math.dist(p.xy, q.xy) > .35:
+                return Intent("return_duty", q.xy, p.speed)
+            if ("fall" not in self.gates or abs(wrap_angle(q.yaw - p.yaw)) > .15
+                    or not self._clear_landing(p, q.yaw)):
                 return Intent("winded", pose="tired", face=q.yaw)
             p.start("fallen", now, p.rng.uniform(12., 25.) + 5.4)
             p.hold_origin, p.fall_heading = p.xy.copy(), q.yaw
@@ -254,8 +336,8 @@ class Activities:
             self.announce("box_drop", self.people[box.owner], "impact")
 
     def priority(self, p):
-        return p.phase_name in {"seated", "pickup", "place", "fallen"} or (
-            p.assignment == "senior" and not p.departed and "fall" in self.gates and "fall" in self.incidents)
+        # 落脚区尚未放行时人仍然站着，近身防御必须优先于开场条件。
+        return p.phase_name in {"seated", "pickup", "place", "fallen"}
 
     def next(self, p, now, seen):
         task, q = p.assignment, self.net.points[p.home]
@@ -270,10 +352,17 @@ class Activities:
         if task == "senior" and "fall" in self.incidents:
             return self._fall(p, now, q)
         if task == "blind":
-            if "blind" not in self.gates:
+            if self.blind_mode == "signal":
+                p.departed = True
+                self.schedule.signal_walk(p, now)
+                return None
+            if ("blind" not in self.gates or not self._crossing_opportunity(p)
+                    or not self.schedule.reserve(p, self.net.spec["departures"]["blind"])):
                 return Intent("phone_wait", pose="idle", face=q.yaw)
             p.departed = True
-            self.schedule.reserve(p, self.net.spec["departures"]["blind"])
+            if self.net.opposite and self.carrier_state is not None:
+                line = float(self.carrier_state.xyz[1])
+                self.crossing_lines[p.index] = (line, math.copysign(1., p.xy[1] - line))
             p.start("crossing", now)
             self.announce("blind_cut_in", p, "phone")
             return None

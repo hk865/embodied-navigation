@@ -237,6 +237,7 @@
     "living_patrol_full_loop": {
       "count": 18,
       "seconds": 225,
+      "blind_mode": "advance",
       "incidents": [
         "fall",
         "removal"
@@ -246,6 +247,7 @@
     "gauntlet_crowd_reactivity": {
       "count": 24,
       "seconds": 175,
+      "blind_mode": "conflict",
       "incidents": [
         "drop"
       ],
@@ -254,6 +256,7 @@
     "calm_bustling_negative_control": {
       "count": 18,
       "seconds": 190,
+      "blind_mode": "signal",
       "incidents": [],
       "seed": 41027
     }

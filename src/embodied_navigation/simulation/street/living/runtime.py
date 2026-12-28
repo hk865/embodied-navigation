@@ -54,7 +54,8 @@ def decide_drives(world, graph, now, robot, prior, frame, vis):
     vis.update(matrices[:, rig.part_ids])
     velocities = [p.velocity for p in world.people]
     drive = world.decide(now, robot, matrices[:, rig.head, :3, 3], frame.gaze,
-                         matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent)
+                         matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent,
+                         lifted_bags=world.activities.lifted_bags(frame.palms, graph.bank))
     for i, (before, after) in enumerate(zip(prior, drive)):
         if before.action != after.action and after.action in ("left", "right", "back"):
             neighbors = (prior[j].position[:2] for j in world.observed[i].neighbors)

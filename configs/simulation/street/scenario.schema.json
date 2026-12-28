@@ -37,10 +37,11 @@
     },
     "living_episode": {
       "type": "object",
-      "required": ["count","seconds","incidents","seed"],
+      "required": ["count","seconds","incidents","seed","blind_mode"],
       "properties": {
         "count": {"type":"integer","minimum":12,"maximum":100},
         "seconds": {"type":"integer","minimum":8,"maximum":1800},
+        "blind_mode": {"enum":["advance","conflict","signal"],"description":"提前穿行、迎面交会、普通等灯过街"},
         "incidents": {"type":"array","items":{"enum":["fall","drop","removal"]},"minItems":0,"uniqueItems":true},
         "seed": {"type":"integer","minimum":0,"maximum":4294967295}
       },
