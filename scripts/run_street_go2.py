@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--imu-profile", type=Path, help="冻结前端陀螺噪声和零偏估计参数的差量配置")
     parser.add_argument("--visual-levels", type=int, choices=range(1, 5),
                         help="显式冻结视觉图块金字塔层数，省略时保持原始配置")
+    parser.add_argument("--visual-normals", choices=("on", "off"),
+                        help="只冻结视觉法向参数 normal_en，省略时保持原始配置")
     parser.add_argument("--scan-prefix", type=Path, required=True, help="与本检出匹配的 SCAN 安装目录")
     parser.add_argument("--lio-prefix", type=Path, required=True, help="含扫描消息和原生前端的构建前缀")
     args = parser.parse_args()

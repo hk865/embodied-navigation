@@ -35,6 +35,7 @@ python3 -B scripts/run_street_go2.py --domain "$DOMAIN" --isaac-root "$K" \
 
 - 选择未占用的 ROS 域，保留启动器的独占检查。去掉 `--urbanverse "$U"` 进入室内。驻足只检验交互、采集、停车与负对照。未发出运动指令时不会从钟表时间生成巡逻进度。
 - 移动时去掉 `--observe-until`，修改 `--living`，取关卡默认时长或显式传 `--seconds 240 --patrol-until 232`。在巡查模式下，启动器按本轮新鲜估计的源时戳申请终止。操作者可以提前结束，主动终止、按时申请和超时分开核验。对 `T` 即启动器打印的目录，使用[当前代观测和航点接口](../../.agents/skills/dynanav-explore/references/native-interface.md)，请求路径为 `$T/native/capture`。必须收到同序号回执。终止须另核停车和进程清理。默认 PCT 与 SCAN，既有 `NAVIGATION_BACKEND=native_route` 指定原生路线跟随，后者需要独立观察与抢占。速度参数为命令上限。
+- 前端的 `--visual-levels 1..4` 和 `--visual-normals on|off` 只改冻结配置中的 `patch_pyrimid_level` 和 `normal_en`。省略两项保持默认四层、开启法向。参数对照须另起场次，正式复播沿用同场冻结参数并核对哈希。
 - 决策只能读本轮传感器、实测估计与受限回执。默认 `livo_post_vio`，可显式选 `--backend-pose`。点云仅用同源同戳 LIO 位姿。禁止把估计来源混用或把后端校正误当作点云自动回写。运动开始前的地图、布景坐标、私人录像与地图真值均不得参与选点。
 - 为 Agent 单独挂载白名单输入。模型人格、出生位置、锚点、事件、接触、全身姿态与评分都在仿真进程或私卷。主机同一用户可读的整个运行目录不构成权限沙箱。不得把配置、日志、私卷、原生命令行、仿真位姿和人审结果挂入决策容器。
 

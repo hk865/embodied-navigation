@@ -203,8 +203,8 @@ def add_cast(root, folder, street, take, seconds, *, kit=None):
                        motion_verified=None, street=str(street.relative_to(root)), geometry=geometry)
 
 
-def freeze_imu(folder, profile, *, visual_levels=None):
-    """惯导差量与视觉层数分开准入，共用同一份冻结配置，不开放话题和外参覆盖。"""
+def freeze_imu(folder, profile, *, visual_levels=None, visual_normals=None):
+    """惯导差量与视觉配置分开准入，共用同一份冻结配置，不开放话题和外参覆盖。"""
     options = {} if profile is None else load_json(profile)
     if (not isinstance(options, dict) or (not options and profile is not None)
             or options.keys() - {"gyr_cov", "ba_bg_est_en"}):
@@ -228,6 +228,11 @@ def freeze_imu(folder, profile, *, visual_levels=None):
             raise ValueError("视觉层数须为正整数且不超过基线")
         params["vio"][key] = visual_levels
         record["visual_changes"] = {key: visual_levels}
+    if visual_normals is not None:
+        if visual_normals not in ("on", "off"):
+            raise ValueError("视觉法向配置须为 on 或 off")
+        params["vio"]["normal_en"] = visual_normals == "on"
+        record.setdefault("visual_changes", {})["normal_en"] = params["vio"]["normal_en"]
     path = folder / "config/estimator.yaml"
     path.write_text(yaml.safe_dump(config))
     record["frozen_sha256"] = sha256_file(path)
@@ -238,7 +243,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
             living=None, bank=None, population=None, seed=None, backend_pose=False,
             operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None, lio_cpu=None,
-            visual_levels=None):
+            visual_levels=None, visual_normals=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     require_cpu(lio_cpu)
@@ -322,9 +327,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             launch.extend(["--lio-threads", str(lio_threads)])
         if lio_cpu is not None:
             launch.extend(["--lio-cpu", str(lio_cpu)])
-        overlay = imu_profile is not None or visual_levels is not None
+        overlay = imu_profile is not None or visual_levels is not None or visual_normals is not None
         if overlay:
-            path, frozen = freeze_imu(folder, imu_profile, visual_levels=visual_levels)
+            path, frozen = freeze_imu(folder, imu_profile, visual_levels=visual_levels, visual_normals=visual_normals)
             meta["imu_profile" if imu_profile is not None else "estimator_profile"] = frozen
             launch.extend(["--livo-config", str(path)])
             atomic_write_json(manifest, meta, ensure_ascii=False)

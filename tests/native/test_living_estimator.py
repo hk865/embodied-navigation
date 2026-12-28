@@ -55,3 +55,22 @@ class EstimatorFreezeTests(unittest.TestCase):
         for levels in (0, -1, True, 1., "1", 5):
             with self.subTest(levels=levels), self.assertRaises(ValueError):
                 freeze_imu(self.root, None, visual_levels=levels)
+
+    def test_visual_normal_only_affects_its_own_key(self):
+        original = yaml.safe_load(self.base.read_text())
+        self.assertIs(original["/**"]["ros__parameters"]["vio"]["normal_en"], True)
+        for profile in (self.profile, None):
+            for levels in (None, 2):
+                reference, _ = freeze_imu(self.root, profile, visual_levels=levels)
+                other = reference.read_bytes()
+                for value in ("off", "on"):
+                    path, record = freeze_imu(self.root, profile, visual_levels=levels, visual_normals=value)
+                    expected = other if value == "on" else other.replace(b"normal_en: true", b"normal_en: false")
+                    self.assertEqual(path.read_bytes(), expected)
+                    self.assertIs(record["visual_changes"]["normal_en"], value == "on")
+                    if levels is not None:
+                        self.assertEqual(record["visual_changes"]["patch_pyrimid_level"], levels)
+                    self.assertEqual(record["frozen_sha256"], sha256_file(path))
+        for invalid in (False, True, 1, "yes", "false"):
+            with self.assertRaisesRegex(ValueError, "法向"):
+                freeze_imu(self.root, self.profile, visual_normals=invalid)
