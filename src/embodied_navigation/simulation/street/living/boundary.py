@@ -1,0 +1,313 @@
+"""只读验收封存的机器人输入，证据写入私有区，不向 ROS、动作邮箱或感知端口发送数据。"""
+
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import struct
+from uuid import UUID
+
+import numpy as np
+
+from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
+from embodied_navigation.project import data_root
+from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_CONFIG_ID, COMPLETE_SCAN_SENSOR_ID
+from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
+from ..launch import check_volume, git
+from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, RGB, SCAN, source_rows
+
+
+TOPICS = {
+    CLOCK: "rosgraph_msgs/msg/Clock", IMU: "sensor_msgs/msg/Imu",
+    RGB: "sensor_msgs/msg/Image", INFO: "sensor_msgs/msg/CameraInfo", DEPTH: "sensor_msgs/msg/Image",
+    LIDAR: "sensor_msgs/msg/PointCloud2", SCAN: "dynanav_sensor_msgs/msg/CompleteLidarScan",
+}
+# 核验规则独立于打包器。即使上游新增物体编号，审计也不能跟着自动放行。
+FIELDS = (("x", 0, 7), ("y", 4, 7), ("z", 8, 7), ("intensity", 12, 7), ("t", 16, 6),
+          ("reflectivity", 20, 4), ("ring", 22, 2), ("ambient", 24, 4), ("range", 28, 6))
+PUBLIC = ("interactive", "interactive_frames", "interactive_ring")
+MAIL = {"observation.json", "request.json", "receipts.jsonl", "operator-state.json", "heartbeat.json",
+        "planner_worker_parameters.json", "pause_request.json", "pause_status.json", "planner_yaw_query.json",
+        "planner_request.json", "planner_global_route.json", "planner_yaw_space.json", "planner_path.json"}
+MEASURED = {"points_xyz_m", "point_source_stamp_ns", "trajectory_body_xyz_m", "lio_pose_stamp_ns",
+            "lio_pose_xyz_xyzw", "provenance_json"}
+IMAGE_FIELDS = {"cadence", "frame", "ground_truth_included", "image", "image_frame_is_a_timestamp",
+                "interval_s", "path", "pose_included", "source_time_s", "stamp_s"}
+SENSITIVE = {
+    "actor", "actors", "actor_id", "actor_name", "actor_pose", "bbox", "bbox3d", "boxes", "citizen",
+    "director", "entities", "entity_id", "ground_truth", "ground_truth_category", "gt", "gt_pose", "npc",
+    "npc_id", "npc_state", "object_id", "percept", "personality", "physical_onset_s", "private",
+    "residents", "roles", "agent_pose", "observer_pose", "stimulus_bus", "event_id", "role", "sim_truth", "stimulus", "stimuli", "traits", "truth", "witness",
+    "box_down", "shockwave", "victim", "stimulus_id", "actor_index", "body_paths", "saw_dog", "witness_key",
+    "first_unoccluded_visible_s", "altruism", "compliance", "curiosity", "distraction", "stamina", "caution",
+}
+
+
+def verify_cloud(cloud):
+    """字段、偏移和长度均一致时，额外检查无有效量测的列与结构空隙。"""
+    fields = tuple((f.name, f.offset, f.datatype) for f in cloud.fields)
+    if (fields != FIELDS or any(f.count != 1 for f in cloud.fields) or cloud.point_step != 32
+            or cloud.height != 1 or cloud.width <= 0 or cloud.row_step != cloud.width * 32
+            or len(cloud.data) != cloud.row_step or cloud.is_bigendian):
+        raise ValueError("激光消息超出已核对的九字段布局")
+    buf = np.frombuffer(cloud.data, dtype=np.uint8).reshape(-1, 32)
+    if buf[:, 20:22].any() or buf[:, 23:28].any():
+        raise ValueError("未启用的反射率、环境列或结构填充字节包含额外数据")
+
+
+def inspect_message(topic, message):
+    """拒绝附带角色名的参考系、任意字符串标识、额外图像通道及逐点标签。"""
+    if topic not in TOPICS:
+        raise ValueError("出现未授权话题")
+    if topic == CLOCK:
+        return
+    payload = message
+    if topic == SCAN:
+        session = UUID(message.session_id)
+        if (str(session) != message.session_id or session.version != 4 or message.sensor_id != COMPLETE_SCAN_SENSOR_ID
+                or message.config_id != COMPLETE_SCAN_CONFIG_ID):
+            raise ValueError("完整扫描标识不是原生传感器配置")
+        payload = message.cloud
+    frame = "go2_camera_optical" if topic in (RGB, INFO, DEPTH) else "go2_imu"
+    if payload.header.frame_id != frame:
+        raise ValueError("传感器参考系含未知标识")
+    if topic in (LIDAR, SCAN):
+        verify_cloud(payload)
+    elif topic in (RGB, DEPTH):
+        name, width = ("rgb8", 3) if topic == RGB else ("32FC1", 4)
+        if (payload.encoding != name or payload.step != payload.width * width
+                or len(payload.data) != payload.step * payload.height or payload.is_bigendian):
+            raise ValueError("相机消息含额外通道或未注册编码")
+    elif topic == INFO:
+        if payload.distortion_model != "plumb_bob" or list(payload.d) != [0.] * 5:
+            raise ValueError("相机标定含未注册畸变数据")
+    elif topic == IMU:
+        q = payload.orientation
+        if ((q.x, q.y, q.z, q.w) != (0., 0., 0., 1.) or list(payload.orientation_covariance) != [-1.] + [0.] * 8
+                or any(payload.angular_velocity_covariance) or any(payload.linear_acceleration_covariance)):
+            raise ValueError("惯导消息附带不可用的姿态或额外协方差内容")
+
+
+def _wire(run, audit):
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
+    bag = run / "sensors"
+    expected = audit["stamps"]
+    if (not audit["complete"] or set(expected) != set(TOPICS) or not all(v["exact"] for v in expected.values())
+            or audit["unexpected_topics"] or audit["payload_errors"]):
+        raise ValueError("本场次没有通过七路源时戳和内容核对")
+    files = {p.name: dict(bytes=p.stat().st_size, sha256=sha256_file(p)) for p in sorted(bag.glob("*.mcap"))}
+    if not files or files != audit["files"]:
+        raise ValueError("本次读取的 MCAP 与采集封存清单不符")
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
+                rosbag2_py.ConverterOptions("cdr", "cdr"))
+    channels = reader.get_all_topics_and_types()
+    if len(channels) != len(TOPICS) or {t.name: t.type for t in channels} != TOPICS:
+        raise ValueError("话题清单或消息类型不符")
+    types = {name: get_message(kind) for name, kind in TOPICS.items()}
+    counts, photos = Counter(), {}
+    point_count = 0
+    while reader.has_next():
+        name, data, _ = reader.read_next()
+        msg = deserialize_message(data, types[name])
+        inspect_message(name, msg)
+        if name == RGB:
+            photos[message_stamp_ns(msg)] = sha256(msg.data).hexdigest()
+        elif name == LIDAR:
+            point_count += msg.width
+        counts[name] += 1
+    if any(counts[k] != v["received"] for k, v in expected.items()) or len(photos) != counts[RGB]:
+        raise ValueError("消息数量与封存记录不符，或出现重复相机时戳")
+    return dict(topics=counts, point_fields=[f[0] for f in FIELDS], points=point_count, files=files), photos
+
+
+def keywords(director):
+    """从本次实际绑定的模型与角色取词，兼查路径、类别标签和剧本标识。"""
+    tokens = {"social_startle_penalty", "person_fall", "third_party_pickup", "box_drop", "person_down",
+              "/residents/", "/livebodies/", "/private/", "/dynanav/truth/", "critical_medical",
+              "actionable_removal", "actionable_hazard", "hard_negative_benign", "social_interaction",
+              "living_patrol_full_loop", "gauntlet_crowd_reactivity", "calm_bustling_negative_control"}
+    for actor in director["actors"]:
+        tokens.update([actor["model"].lower(), actor["role"].lower(), actor["description"].lower()])
+    return tuple(sorted(tokens))
+
+
+def check_public(value, forbidden):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            name = key.lower()
+            if (name in SENSITIVE or name.startswith(("npc_", "actor_", "stimulus_", "truth_"))
+                    or any(token in name for token in forbidden)):
+                raise ValueError("交互记录出现私有字段")
+            if name in ("pose_included", "ground_truth_included") and child is not False:
+                raise ValueError("相机索引宣布包含非图像状态")
+            if name == "no_gt_pose_used" and child is not True:
+                raise ValueError("原生邮箱使用了真值位姿")
+            if name == "pose_source" and child != "livo_post_vio":
+                raise ValueError("运动邮箱位姿来自未授权来源")
+            check_public(child, forbidden)
+    elif isinstance(value, list):
+        for item in value:
+            check_public(item, forbidden)
+    elif isinstance(value, str):
+        text = value.lower().replace("\\", "/")
+        if any(token in text for token in forbidden) or text in {"simulation_truth", "world_gt", "oracle"}:
+            raise ValueError("公开记录含私有场景、角色或事件标识")
+
+
+def _map(file, forbidden):
+    with np.load(file, allow_pickle=False) as log:
+        if set(log.files) != MEASURED:
+            raise ValueError("规划器地图存在未授权数组")
+        origin = json.loads(str(log["provenance_json"]))
+        check_public(origin, forbidden)
+        if (origin.get("pose_source") != "livo_post_vio" or origin.get("cloud_topic") != LIO_CLOUD
+                or origin.get("pose_topic") != LIO_ODOMETRY):
+            raise ValueError("规划器地图不是原生测量来源")
+        for k, columns, stamps in (("points_xyz_m", 3, "point_source_stamp_ns"),
+                                  ("trajectory_body_xyz_m", 3, None), ("lio_pose_xyz_xyzw", 7, "lio_pose_stamp_ns")):
+            array = log[k]
+            if array.ndim != 2 or array.shape[1] != columns or array.dtype.kind != "f":
+                raise ValueError("规划器地图存在额外列或非测量字段")
+            if stamps and (log[stamps].shape != (len(array),) or log[stamps].dtype != np.int64):
+                raise ValueError("规划器地图时间轴与观测行不一致")
+
+
+def _rgb(file, digest):
+    blob = file.read_bytes()
+    if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("静帧不属于 PNG")
+    offset = 8
+    while offset + 12 <= len(blob):
+        length, tag = struct.unpack_from(">I4s", blob, offset)
+        if tag not in (b"IHDR", b"IDAT", b"IEND"):
+            raise ValueError("静帧含额外的文本或元数据块")
+        offset += 12 + length
+        if tag == b"IEND":
+            break
+    if offset != len(blob):
+        raise ValueError("静帧附带尾部数据或分块不完整")
+    from PIL import Image
+    with Image.open(file) as image:
+        if image.mode != "RGB" or sha256(image.tobytes()).hexdigest() != digest:
+            raise ValueError("交互图像与同戳 MCAP 原始像素不一致")
+
+
+def _frames(directory, photos, forbidden):
+    verified = set()
+    for row in source_rows(directory / "index.jsonl"):
+        check_public(row, forbidden)
+        if (set(row) != IMAGE_FIELDS or row["stamp_s"] != row["source_time_s"]
+                or row["image"] != "rgb_from_this_simulation" or row["image_frame_is_a_timestamp"] is not True):
+            raise ValueError("静帧索引夹带附加字段或时间不一致")
+        stamp = round(row["source_time_s"] * 10**9)
+        name = f"rgb_{row['frame']:06d}.png"
+        path = directory / name
+        if stamp not in photos or name in verified or Path(row["path"]).resolve() != path:
+            raise ValueError("静帧索引跨场次、重复或没有相同曝光")
+        _rgb(path, photos[stamp])
+        verified.add(name)
+    if not verified or verified | {"index.jsonl"} != {p.name for p in directory.iterdir()}:
+        raise ValueError("存在未索引的交互图像或额外文件")
+    return len(verified)
+
+
+def inspect_mail(capture, photos, director):
+    """只读当前封存场次的公开目录。没有生成的通道必须在结果中单列。"""
+    forbidden = keywords(director)
+    mail, absent, images = {}, [], {}
+    for channel in PUBLIC:
+        directory = capture / channel
+        if directory.is_symlink():
+            raise ValueError("公开目录重定向到未知位置")
+        if not directory.is_dir():
+            absent.append(channel)
+            continue
+        for path in sorted(directory.rglob("*")):
+            rel = path.relative_to(capture)
+            if path.is_symlink():
+                raise ValueError("公开目录含链接 " + str(rel))
+            if path.is_dir() and str(rel) == "interactive/waypoint-inbox":
+                continue
+            if not path.is_file():
+                raise ValueError("公开目录含未登记的子目录或设备 " + str(rel))
+            mail[str(rel)] = sha256_file(path)
+            if channel != "interactive":
+                continue
+            name = str(path.relative_to(directory))
+            if name == "planner_measured_map.npz":
+                _map(path, forbidden)
+            elif name == ".operator-state.lock" and path.stat().st_size == 0:
+                continue
+            elif name in MAIL or re.fullmatch(r"waypoint-inbox/[0-9]+\.json", name):
+                for row in (source_rows(path) if path.suffix == ".jsonl" else [load_json(path)]):
+                    check_public(row, forbidden)
+                    if name == "observation.json":
+                        pose = row.get("pose", {})
+                        if (row.get("no_gt_pose_used") is not True or row.get("pose_source") != "livo_post_vio"
+                                or pose.get("source") != "livo_post_vio"):
+                            raise ValueError("原生观测缺少后视觉来源或隔离声明")
+            else:
+                raise ValueError("未知的交互文件，需先核对契约 " + str(rel))
+        if channel != "interactive":
+            images[channel] = _frames(directory, photos, forbidden)
+    if "interactive/observation.json" not in mail or "interactive_frames" in absent:
+        raise ValueError("缺少原生观测或交互静帧")
+    return dict(mail_files=mail, absent=absent, verified_images=images)
+
+
+def audit_boundary(run: Path):
+    """只处理启动器封存的本地采集。检查可见文件和记录消息，不能证实未录制的其它网络流。"""
+    root = data_root()
+    check_volume(root, 16 * 1024**2)
+    run = run.resolve()
+    run.relative_to(root / "runs/street-game-simulation")
+    private = run / "private"
+    capture = run / "native/capture"
+    if private.resolve() != private or capture.resolve() != capture:
+        raise ValueError("运行目录发生重定向")
+    meta = load_json(run / "manifest.json")
+    if meta["status"] != "recorded" or meta.get("director") != "private/plan.json":
+        raise ValueError("仅核对已封存的在线居民场次")
+    experiment = load_json(capture / "experiment.json")
+    if (experiment.get("slam_pose_source") != "livo_post_vio"
+            or experiment.get("navigation_pose_source") != "measured_livo_post_vio"
+            or experiment.get("record_simulation_truth") or experiment.get("point_cloud_source") != "rtx_lidar"
+            or experiment.get("rtx_camera_depth") is not True):
+        raise ValueError("本场次不是隔离真值的原生传感器运行")
+    result = load_json(capture / "result.json")
+    if (result["ground_truth_navigation"] is not False or experiment.get("imu_orientation_available") is not False
+            or set(result["published"]) != {"imu", "rgb", "cloud", "rtx_lidar", "rtx_complete_scan"}):
+        raise ValueError("原生导航或发布收据出现未授权数据源")
+    out = private / datetime.now(timezone.utc).strftime("boundary-%Y%m%dT%H%M%S.%fZ")
+    out.mkdir(mode=0o700)
+    receipt = dict(status="incomplete", source_commit=meta["commit"], branch=git("branch", "--show-current"),
+                   commit=git("rev-parse", "HEAD"), changes=git("status", "--porcelain", "-uall"),
+                   scope="仅覆盖七路封存消息及最终保留的公开文件，未记录的瞬时数据不在核验范围",
+                   source_bag=run.name + "/sensors", calibration=meta["calibration"], backup=None,
+                   ground_truth="private/director.json 仅用于比对隔离词典",
+                   frames="点云和惯导为 go2_imu，彩深为 go2_camera_optical",
+                   clock="原始消息头时戳，交互静帧与同帧彩色流逐像素比较",
+                   report="experiments/street-game-simulation/LIVING.md",
+                   reproduce=["python3", "-B", "scripts/audit_living_boundary.py", str(run)],
+                   inputs={k: sha256_file(run / k) for k in ("manifest.json", "audit.json", "private/director.json",
+                           "private/plan.json", "native/capture/experiment.json", "native/capture/result.json")})
+    path = out / "manifest.json"
+    atomic_write_json(path, receipt, ensure_ascii=False)
+    try:
+        wire, photos = _wire(run, load_json(run / "audit.json"))
+        evidence = inspect_mail(capture, photos, load_json(private / "director.json"))
+        receipt.update(status="verified", **wire, **evidence)
+    except Exception as error:
+        receipt.update(status="failed", error=str(error))
+        raise
+    finally:
+        atomic_write_json(path, receipt, ensure_ascii=False, indent=2, allow_nan=False)
+    return path, receipt
