@@ -65,6 +65,22 @@ def exposure_step(completed, physics_s, native_clock):
     return round(physics_s * 200) if native_clock else completed
 
 
+class SensorProducts:
+    """相机取整拍，OS1 仍在既有坐标帧相位渲染。两种输出均用原生时戳。"""
+
+    def __init__(self, rgb, overview, lidar):
+        from .lidar import COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS
+
+        self.offset = COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS // 5_000_000
+        self.cameras = (rgb.hydra_texture, overview.hydra_texture)
+        self.lidar = lidar.hydra_texture
+
+    def select(self, camera, lidar):
+        for texture in self.cameras:
+            texture.set_updates_enabled(camera)
+        self.lidar.set_updates_enabled(lidar)
+
+
 class PhysicsStepper:
     """拥有单步 0.005 s 步进及跨步保留的“上一 IMU 样本”状态。
 
@@ -89,8 +105,11 @@ class PhysicsStepper:
         sync_usd_for_camera=False,
         capture_render_outputs=None,
         mirror_at_exposure=False,
+        products=None,
     ):
         self.capture_render_outputs = capture_render_outputs
+        self.products = products
+        self.auto_write = True
         self.sync_usd_for_camera = sync_usd_for_camera
         self.mirror_at_exposure = mirror_at_exposure and use_fabric and sync_usd_for_camera
         if self.mirror_at_exposure:
@@ -112,8 +131,9 @@ class PhysicsStepper:
 
     def _advance_crowd(self, manager, fabric, settings, step, stride, render, time_before):
         """初始曝光前沿用原始写回。之后只在曝光步将物理状态自动传播至 USD。"""
-        if step > stride and (step % stride == 1 or render):
+        if step > stride and self.auto_write != render:
             settings.set_bool("/physics/updateToUsd", render)
+            self.auto_write = render
         start = perf_counter()
         # 逐步调用与原生管理器一致的两项操作，分别计时。两者使用同一个步前时戳和步长。
         dt = manager.get_physics_dt()
@@ -182,6 +202,11 @@ class PhysicsStepper:
         render_stride = 20 if self.sync_usd_for_camera else 10
         tick = exposure_step(i + 1, time_before + .005, self.mirror_at_exposure)
         render_tick = tick % render_stride == 0
+        if self.products:
+            scan = tick % render_stride == self.products.offset
+            if render_tick or scan:
+                self.products.select(render_tick, scan)
+            render_tick = render_tick or scan
         if render_tick and not self.sync_usd_for_camera:
             rep.orchestrator.step(
                 rt_subframes=1, delta_time=0.005, pause_timeline=False,
