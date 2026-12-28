@@ -156,8 +156,8 @@ class Sense:
             rel = robot.xyz[:2] - npc.xy
             distance = math.hypot(*rel)
             velocity = robot.velocity[:2] - npc.velocity
-            closing = float(rel @ robot.velocity[:2]) < 0.
-            near = distance < cfg["pressure_m"] and robot.speed > reflex["speed_mps"] and closing
+            fast_approach = robot.speed > reflex["speed_mps"] and float(rel @ robot.velocity[:2]) < 0.
+            near = distance < cfg["pressure_m"] and fast_approach
             # 距离极近时允许身后脚步告警，但墙后只能听见方向，不知道机器狗位置。
             if near and reading.bearing is None:
                 reading.bearing = math.atan2(rel[1], rel[0])
@@ -178,11 +178,18 @@ class Sense:
                 self.near_ticks[i] += 1
                 reading.channel = "pressure"
             if reading.channel:
-                reading.dog = robot
+                if reading.channel == "pressure":
+                    # 未达到视觉识别条件时，落脚避碰也只能按脚步速度方向估计来者朝向。
+                    direction = math.atan2(robot.velocity[1], robot.velocity[0])
+                    reading.dog = Robot(robot.xyz, robot.velocity, direction)
+                else:
+                    reading.dog = robot
                 reading.dog_distance = distance
                 reading.ttc = float(closest_approach(rel, velocity, .62))
-                reading.startled = ((robot.speed > reflex["speed_mps"] and distance < reflex["distance_m"])
-                                    or (reading.ttc < reflex["ttc_s"] and float(rel @ velocity) < 0))
+                # 远离或切向经过不算主动闯入。本人仍可能撞向正在退让的机器狗，保留独立的相对碰撞判据。
+                intrusion = fast_approach and distance < reflex["distance_m"]
+                converging = float(rel @ velocity) < 0.
+                reading.startled = converging and (intrusion or reading.ttc < reflex["ttc_s"])
             elif distance < 1.25 and (direct or clear(i, -1, hips[i], robot.xyz)):
                 # 脚边的低矮实体仅作为局部落脚障碍。没有类别、航向、速度，也不提前触发社交或报警。
                 reading.leg_obstacle = robot.xyz[:2].copy()

@@ -160,7 +160,7 @@ class Ledger:
         k = int(np.searchsorted(times, self.t[i]-1e-7))
         interrupt = {"rubberneck", "approach_aid", "approach_check", "call", "beckon", "kneel_check",
                      "form_circle", "watch_circle", "detour", "yield", "block", "inspect", "greet", "glare",
-                     "approach_bottle", "align_bottle"}
+                     "look_for_patient", "look_for_object", "approach_bottle", "align_bottle"}
         segments = []
         while k < len(times) and labels[k] == kind:
             start = k
