@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from ..storefront_sign import install_sign
+from .board import paint_menu
 from .signal import install_signals
 from .steering import bearing
 
@@ -54,6 +55,8 @@ def assemble(stage, assets, private, layout, sign, city):
             _translate(prim, (x, y))
         info = install_sign(stage, private, sign)
         facts["signs"].append(dict(info, xyz_m=sign["xyz_m"], size_m=[6., .5]))
+        if "menu_board" in layout:
+            facts["menu_board"] = paint_menu(stage, private, objects[layout["menu_board"]])
         _paint(stage, layout)
         sun = UsdLux.DistantLight.Define(stage, "/Daylight")
         sun.CreateIntensityAttr(540)

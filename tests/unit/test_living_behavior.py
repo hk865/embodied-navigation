@@ -6,6 +6,7 @@ import unittest
 
 import numpy as np
 
+from embodied_navigation.simulation.street.living.board import board_uv
 from embodied_navigation.simulation.street.living.citizens import NpcArchetype, seat_point
 from embodied_navigation.simulation.street.living.perception import (
     Percept, StimulusBus, Visibility, Visual, cones, intersects,
@@ -16,6 +17,15 @@ from living_fixtures import dog, read, world
 
 
 class ProfilesAndScenarios(unittest.TestCase):
+    def test_advertising_board_projection_uses_only_panel_for_uv_bounds(self):
+        yz = np.array([[2., 1.], [1., 1.], [1., 3.], [2., 3.], [3., 4.], [1.5, 2.]])
+        front = np.array([True, True, True, True, False, False])
+        uv = board_uv(yz, front)
+        np.testing.assert_allclose(uv[0], [.002, .002])
+        np.testing.assert_allclose(uv[2], [.998, .998])
+        np.testing.assert_allclose(uv[4], [.002, .998])
+        np.testing.assert_allclose(uv[5], [.5, .5])
+
     def test_mirror_bench_preserves_separation_and_approach_side(self):
         scene = world()
         item = scene.items["near_bench"]

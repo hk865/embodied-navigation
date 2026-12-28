@@ -53,7 +53,7 @@ def _pharmacy_text(folder, spec):
 
 
 def install_sign(stage, folder, spec, index=None):
-    from pxr import Gf, Sdf, UsdGeom, UsdShade
+    from pxr import Gf, Sdf, UsdGeom
 
     # 保留原有药房单店输出。新街区的每个店面有独立画布、实体尺寸和朝向。
     texture = _pharmacy_text(folder, spec) if index is None else _shop_text(folder, spec, index)
@@ -69,6 +69,16 @@ def install_sign(stage, folder, spec, index=None):
     mesh.CreateSubdivisionSchemeAttr("none")
     uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, "vertex")
     uv.Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+    bind_texture(stage, [mesh.GetPrim()], root, texture)
+    return dict(texture=texture.name, sha256=sha256_file(texture), font="DejaVu Sans Bold",
+                text=spec["name"], number=spec["number"],
+                carrier=spec.get("carrier", "Object_0_building"), gap_m=0.010)
+
+
+def bind_texture(stage, targets, root, texture):
+    """以相同的原色纹理与粗糙度绑定实体店招和原生广告面组。"""
+    from pxr import Sdf, UsdShade
+
     material = UsdShade.Material.Define(stage, root + "/Paint")
 
     def shader(name, shader_type):
@@ -87,7 +97,5 @@ def install_sign(stage, folder, spec, index=None):
     surface.CreateInput("roughness", t.Float).Set(0.64)
     surface.CreateInput("diffuseColor", t.Color3f).ConnectToSource(tex.CreateOutput("rgb", t.Float3))
     material.CreateSurfaceOutput().ConnectToSource(surface.CreateOutput("surface", t.Token))
-    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
-    return dict(texture=texture.name, sha256=sha256_file(texture), font="DejaVu Sans Bold",
-                text=spec["name"], number=spec["number"],
-                carrier=spec.get("carrier", "Object_0_building"), gap_m=0.010)
+    for prim in targets:
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(material)
