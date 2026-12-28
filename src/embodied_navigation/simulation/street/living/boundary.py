@@ -123,6 +123,7 @@ def _wire(run, audit):
     import rosbag2_py
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
+    from .observer_audit import ObserverAudit
 
     bag = run / "sensors"
     expected = audit["stamps"]
@@ -140,6 +141,7 @@ def _wire(run, audit):
         raise ValueError("话题清单或消息类型不符")
     types = {name: get_message(kind) for name, kind in TOPICS.items()}
     counts, photos = Counter(), {}
+    observer = ObserverAudit(run, _rgb)
     point_count = 0
     session = None
     while reader.has_next():
@@ -147,7 +149,9 @@ def _wire(run, audit):
         msg = deserialize_message(data, types[name])
         inspect_message(name, msg)
         if name == RGB:
-            photos[message_stamp_ns(msg)] = sha256(msg.data).hexdigest()
+            stamp = message_stamp_ns(msg)
+            photos[stamp] = sha256(msg.data).hexdigest()
+            observer.check_rgb(stamp, msg)
         elif name == LIDAR:
             point_count += msg.width
         elif name == SCAN:
@@ -156,7 +160,7 @@ def _wire(run, audit):
     if any(counts[k] != v["received"] for k, v in expected.items()) or len(photos) != counts[RGB]:
         raise ValueError("消息数量与封存记录不符，或出现重复相机时戳")
     return dict(topics=counts, point_fields=[f[0] for f in FIELDS], points=point_count,
-                files=files, scan_session=session), photos
+                files=files, scan_session=session, egoview=observer.finish()), photos
 
 
 def keywords(director):
