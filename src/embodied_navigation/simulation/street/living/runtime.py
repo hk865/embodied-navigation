@@ -198,12 +198,14 @@ class Crowd:
         from pxr import Usd
 
         # 出生姿态位于匿名会话层。写回较弱的根层会被出生姿态完全盖住。
+        # 原生父变换本帧生效，蒙皮形变晚一轮。两者取自同一决策区间，分别锁存。
+        roots = self.exposure[0].t[:, 0]
         with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
-            commit_skins(self.cast.skins, self.frame, time_code=sample)
+            commit_skins(self.cast.skins, self.frame, time_code=sample, displacement=roots)
         pos, _, base = self.cast.skins[0]
         resolved = np.array(pos.Get(sample), copy=True)
-        resolved[0] += np.asarray(base.Get(sample))
-        if not np.allclose(resolved, self.frame.t[0], rtol=0., atol=1e-5):
+        if (not np.allclose(resolved[0] + np.asarray(base.Get(sample)), roots[0], rtol=0., atol=1e-5)
+                or not np.allclose(resolved[1:], self.frame.t[0, 1:], rtol=0., atol=1e-5)):
             raise RuntimeError("合成舞台上的关节属性与决策帧不符")
         self.loop_cost.append(time.perf_counter() - start)
 

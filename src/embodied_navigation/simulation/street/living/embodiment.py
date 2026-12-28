@@ -34,18 +34,19 @@ def author_skins(stage, assets, bank, models):
     return attributes
 
 
-def commit_skins(attrs, frame, time_code=None):
+def commit_skins(attrs, frame, time_code=None, displacement=None):
     from pxr import Gf, Sdf, Usd, Vt
 
     # 将整个人的平移放在父变换，使渲染器的运动包围层次可以单独采样。
     # 骨架保留原始局部姿态。物理、私有存档和独立复播仍共用世界关节序列。
     positions = np.array(frame.t, dtype=np.float32, order="C", copy=True)
     positions[:, 0] = 0.
+    roots = frame.t[:, 0] if displacement is None else displacement
     rotations = np.ascontiguousarray(frame.q, np.float32)
     sample = Usd.TimeCode.Default() if time_code is None else Usd.TimeCode(time_code)
     with Sdf.ChangeBlock():
         for i, (pos, rot, base) in enumerate(attrs):
-            base.Set(Gf.Vec3d(*map(float, frame.t[i, 0])), sample)
+            base.Set(Gf.Vec3d(*map(float, roots[i])), sample)
             pos.Set(Vt.Vec3fArray.FromNumpy(positions[i]), sample)
             rot.Set(Vt.QuatfArray.FromNumpy(rotations[i]), sample)
 
