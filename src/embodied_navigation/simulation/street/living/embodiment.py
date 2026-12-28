@@ -157,7 +157,7 @@ class Embodiment:
                 yaw = math.atan2(delta[1], delta[0])
                 center = pair.mean(axis=0)
             else:
-                center, yaw = item.xyz, item.yaw + math.pi / 2
+                center, yaw = item.xyz, item.yaw - math.pi / 2
             objects.append([*center, 0., 0., math.sin(yaw/2), math.cos(yaw/2)])
         if self.devices:
             matrices = frame.matrices[self.devices, self.rig.hands[0]].copy()

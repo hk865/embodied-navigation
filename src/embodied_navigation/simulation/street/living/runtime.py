@@ -88,6 +88,8 @@ class Crowd:
     def populate(self, stage):
         if stage.GetRootLayer().customLayerData.get("animationClock") != "living":
             raise ValueError("该舞台未声明在线人物时钟")
+        # 匿名层独立采用每秒二十四个时间码。直接把层当编辑目标时不会反向补偿时间缩放。
+        stage.GetSessionLayer().timeCodesPerSecond = stage.GetTimeCodesPerSecond()
         self.facts = assemble(stage, self.assets, self.private, self.layout, self.sign, self.city)
 
     def finish(self, stage):
