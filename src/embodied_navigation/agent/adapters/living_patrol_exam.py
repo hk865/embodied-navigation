@@ -89,16 +89,15 @@ def _extract_json_object(raw_text: str | None) -> dict[str, Any] | None:
             lines = lines[:-1]
         text = "\n".join(lines).strip()
     decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch != "{":
-            continue
-        try:
-            parsed, _ = decoder.raw_decode(text[idx:])
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+    # 仅解析首个顶层左花括号，避免流式响应未闭合时误把 q011 内部子对象当作完整答案早停截断。
+    first_brace = text.find("{")
+    if first_brace < 0:
+        return None
+    try:
+        parsed, _ = decoder.raw_decode(text[first_brace:])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:

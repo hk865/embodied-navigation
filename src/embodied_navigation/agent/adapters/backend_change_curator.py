@@ -100,7 +100,7 @@ _CURATOR_SYSTEM_PROMPT = (
     "须与空手正常走过的 routine_pedestrian 严格区分；设 severity=\"warning\"、"
     "contact_channel=\"security_dispatch\" 或 \"operator\"；"
     "summary 必须客观陈述可见事实（绝不臆测盗窃或恶意），并尽量附画面中可读标识/文字；\n"
-    "- hazard_or_blockage：新增积液/散落障碍/通道阻塞或物理安全隐患。"
+    "- hazard_or_blockage：仅限新增积液/散落障碍/被抛落或新阻断通道的箱体物品或物理安全隐患（静态停放的路边轿车/SUV 属既有环境背景，四帧位置未变时必须归为 none）。"
     "设 contact_channel=\"facility_maintenance\"。\n"
     "若为 none 或 routine_pedestrian，contact_channel 必须为 null 且 request_safety_hold=false。\n"
     "附加零剧透观察字段（仅填客观可见内容，不确定则留空串 \"\"）："

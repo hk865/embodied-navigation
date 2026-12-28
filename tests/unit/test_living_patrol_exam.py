@@ -208,6 +208,31 @@ class LivingPatrolExamTests(unittest.TestCase):
             self.assertNotIn("bad_extra", ans)
             self.assertEqual(json.loads((ep_dir / "agent_answers.json").read_text(encoding="utf-8")), ans)
 
+    def test_extract_json_does_not_early_stop_on_nested_q011_object(self) -> None:
+        # 模拟流式未闭合外层 JSON 中 q011 内部对象先闭合的场景，确保不会早停丢弃全部题号。
+        partial = '{"q001":[["CAFE","08"]],"q002":0,"q011":{"坐下休息":2}'
+        full = partial + ',"q012":[]}'
+        seen: list[tuple[bool, bool]] = []
+
+        class _StreamCheckTransport:
+            def complete(self, payload: dict, *, deadline: float, is_complete=None, cancel_token=None) -> str:
+                del payload, deadline, cancel_token
+                seen.append((bool(is_complete(partial)), bool(is_complete(full))))
+                return full
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ep_dir = Path(tmp) / "ep_stream"
+            (ep_dir / "native" / "backend_curation").mkdir(parents=True)
+            answers = answer_living_patrol_questionnaire(
+                ep_dir,
+                {"vlm_ocr": {"events": []}},
+                transport=_StreamCheckTransport(),
+            )
+        self.assertEqual(seen, [(False, True)])
+        self.assertEqual(answers["q001"], [["CAFE", "08"]])
+        self.assertEqual(answers["q011"], {"坐下休息": 2})
+        self.assertEqual(answers["q012"], [])
+
     def test_private_path_rejected_hard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             priv_ep = Path(tmp) / "private"
