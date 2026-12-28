@@ -101,14 +101,22 @@ def witness(p, seen, now, network, announce):
     toward = face(p.xy, p.incident)
     if p.witness in ("aid", "check"):
         goal = p.incident + normalize(p.xy - p.incident, 1.)
-        if math.dist(p.xy, p.incident) > 1.25 and network.free(goal):
+        # 受助者的头部会随动作摆动。同一次查看使用较宽的退出半径，换人或再次跌倒时重新接近。
+        distance = math.dist(p.xy, p.incident)
+        radius = 1.45 if p.helped else 1.25
+        if distance > radius and network.free(goal):
             return Intent("approach_" + p.witness, goal, 1.68, layer="social")
-        if math.dist(p.xy, p.incident) > 1.45:
+        if distance > 1.45:
             return Intent("call", pose="wave", face=toward, layer="social")
         if not p.helped:
+            # 遮挡时可以找向最后目击点。到达后必须重新看见倒地者，不能凭记忆触发其恢复。
+            if p.witness == "aid" and direct is None:
+                return Intent("look_for_patient", pose="watch", face=toward, layer="social")
             p.helped = True
+            if p.label == "kneel_check":
+                p.label_since = now
             announce("assistance" if p.witness == "aid" else "inspect_object", p, "sight", p.victim)
-        if (p.label == "kneel_check" and now - p.label_since >= 3.6) or p.label == "beckon":
+        elif (p.label == "kneel_check" and now - p.label_since >= 3.6) or p.label == "beckon":
             heading = face(p.xy, seen.dog.xyz) if seen.dog else toward + math.pi / 2
             return Intent("beckon", pose="wave", face=heading, layer="social")
         return Intent("kneel_check", pose="bend", duration=3.6, face=toward, layer="social")
