@@ -83,6 +83,18 @@ class ShotTests(unittest.TestCase):
         self.assertIn("13.00", _notes(None, [], 92., trail)[2])
         self.assertEqual(_peak(dict(peak_offsets_ms=[-10, -5])), "-10/-5 ms")
 
+    def test_revisit_shows_no_future_or_implied_initial_evidence(self):
+        row = dict(returned_s=11., first_bag_visible_s=None, first_verified_clear_s=None,
+                   independent_return_evidence=dict(sim_time_s=12., basis="clear_pixels"))
+        early = _notes(None, [], 11., [row])
+        self.assertIn("首访未看清", early[2])
+        self.assertNotIn("为空", early[2])
+        later = _notes(None, [], 12., [row])
+        self.assertIn("为空", later[2])
+        self.assertNotIn("移走", later[1])
+        row.update(first_bag_visible_s=.1, first_verified_occupied_s=12.)
+        self.assertIn("仍在", _notes(None, [], 12., [row])[1])
+
     def test_priority_keeps_fall_even_when_unseen_from_front(self):
         times = np.arange(200) / 10
         robot = np.zeros((len(times), 7))

@@ -139,8 +139,21 @@ def _notes(row, labels, seconds, revisits):
             if cleared is not None and cleared <= seconds < cleared + 4.:
                 detail = f"前视见包 {visit['first_bag_visible_s']:.2f} s     原位已空 {cleared:.2f} s"
                 return "重访", "长椅包裹已移走", detail, GOLD
+            occupied = visit.get("first_verified_occupied_s")
+            if occupied is not None and occupied <= seconds < occupied + 4.:
+                detail = f"前视见包 {visit['first_bag_visible_s']:.2f} s     原位再见 {occupied:.2f} s"
+                return "重访", "长椅包裹仍在", detail, GOLD
             if returned is not None and returned <= seconds < returned + 3.:
-                return "重访", "再次靠近长椅", "已回到长椅附近，前视尚无原位清空证据", GOLD
+                first = visit["first_bag_visible_s"]
+                if first is None or first >= returned:
+                    view = visit.get("independent_return_evidence")
+                    detail = "首访未看清包裹，无法判断变化"
+                    if view and view["sim_time_s"] <= seconds:
+                        now = "座面为空" if view["basis"] == "clear_pixels" else "座面有包"
+                        detail = f"本次{now}，首访证据不足，无法判断变化"
+                else:
+                    detail = "首访见过包裹，本次尚待核实座面"
+                return "重访", "再次靠近长椅", detail, GOLD
         active = [k for k in ("kneel_check", "beckon", "watch_circle", "greet", "chat", "seated",
                               "shoe", "crossing", "yield", "block", "inspect", "phone_wait") if k in labels]
         title = "  ·  ".join(ACTIONS[k] for k in active[:3]) or "沿街活动"

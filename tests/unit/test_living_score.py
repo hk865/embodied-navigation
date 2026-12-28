@@ -480,6 +480,9 @@ class ExposureBoundaries(unittest.TestCase):
         self.assertTrue(report["returned"])
         self.assertIsNone(report["first_bag_visible_s"])
         self.assertFalse(report["change_observable"])
+        self.assertIsNone(report["return_evidence"])
+        self.assertEqual(report["independent_return_evidence"]["basis"], "clear_pixels")
+        self.assertEqual(report["independent_return_evidence"]["pixels"], 25)
 
     def test_alarm_at_transition_is_not_assigned_to_previous_negative(self):
         event = dict(event_id="g", ground_truth_category="hard_negative_benign",

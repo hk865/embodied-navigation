@@ -143,16 +143,20 @@ def revisit(events, motion, sight):
         at_anchor = np.linalg.norm(motion["props"][ticks, j, :3] - anchor, axis=1) < .1
         present = valid & at_anchor & (sight["prop_pixels"][:, j] >= MIN_PIXELS)
         first = _first_view(sight, present & (frames < before), "prop_pixels", j)
-        second = None
-        if returned is not None and first is not None:
-            initial = int(round(first["sim_time_s"]*1e9))
+        second = return_view = None
+        if returned is not None:
+            # 分开保存回访本身与跨次比较。首访被遮住时仍能证明后来座面为空。
             visit = np.searchsorted(steps[starts], frames, side="right")
-            later = valid & (frames >= returned) & (visit > np.searchsorted(steps[starts], initial, side="right"))
+            later = valid & (frames >= returned)
             if static:
-                second = _first_view(sight, later & present, "prop_pixels", j)
+                candidates, basis = later & present, "prop_pixels"
             else:
-                cleared = later & ~present & (sight["clear_pixels"][:, j] >= MIN_PIXELS)
-                second = _first_view(sight, cleared, "clear_pixels", j)
+                candidates, basis = later & ~present & (sight["clear_pixels"][:, j] >= MIN_PIXELS), "clear_pixels"
+            return_view = _first_view(sight, candidates, basis, j)
+            if first is not None:
+                initial = int(round(first["sim_time_s"]*1e9))
+                separate = visit > np.searchsorted(steps[starts], initial, side="right")
+                second = _first_view(sight, candidates & separate, basis, j)
         comparison = "unknown" if second is None else "still_present" if static else "cleared"
         result.append(dict(event_id=e["event_id"], first_near_s=first_near/1e9 if first_near is not None else None,
                            near_m=5., departure_m=8., first_bag_visible_s=first["sim_time_s"] if first else None,
@@ -161,7 +165,7 @@ def revisit(events, motion, sight):
                            first_verified_occupied_s=second["sim_time_s"] if comparison == "still_present" else None,
                            comparison=comparison, presence_comparable=second is not None,
                            change_observable=comparison == "cleared", anchor_xyz_m=anchor.tolist(),
-                           first_evidence=first, return_evidence=second))
+                           first_evidence=first, return_evidence=second, independent_return_evidence=return_view))
     return result
 
 
