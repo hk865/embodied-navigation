@@ -93,7 +93,8 @@ class LivingWorld:
             p.route[-1] = target
         elif math.dist(target, p.target) > .01:
             p.route, p.target = self.net.route(p.xy, target), target.copy()
-        while len(p.route) > 1 and math.dist(p.xy, p.route[0]) < .35:
+        while (len(p.route) > 1 and math.dist(p.xy, p.route[0]) < .35
+               and self.net.connects(p.xy, p.route[1][None])[0]):
             p.route.pop(0)
             p.last_dist = math.inf
         if not p.route:
@@ -126,7 +127,11 @@ class LivingWorld:
         if any(q.state == "removed" and q.holder == p.index for q in self.items.values()):
             speed = 1.82
         objects = [s.xyz[:2] for s in seen.visible if s.kind == "box_down"]
-        return steer(p, self.people, seen, target, speed, self.net, self.dt, objects, evasive=intent.layer == "reflex")
+        v = steer(p, self.people, seen, target, speed, self.net, self.dt, objects, evasive=intent.layer == "reflex")
+        obstacle = seen.dog.xyz[:2] if seen.dog is not None else seen.leg_obstacle
+        if obstacle is not None:
+            v = limit_footstep(v, obstacle - p.xy, self.dt)
+        return v
 
     def _integrate(self, p, intent, velocity, seen):
         dt = self.dt
@@ -198,3 +203,11 @@ class LivingWorld:
         for p, d, v, s, ratio in zip(self.people, self.intents, velocities, seen, fractions):
             self._integrate(p, d, v * ratio, s)
         return self.drives(now + self.dt)
+
+
+def limit_footstep(velocity, offset, dt):
+    """近身急停的最后半步保留足尖余量。只缩短本人的已验位移，不改机器狗运动。"""
+    d = math.hypot(*offset)
+    approach = float(velocity @ offset) * dt
+    available = max(0., d - .84) * d
+    return velocity * (available / approach) if approach > available else velocity

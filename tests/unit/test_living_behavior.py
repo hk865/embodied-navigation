@@ -1,6 +1,5 @@
 """活体街区的因果性、决策优先级和场景引用独立验收。"""
 
-import json
 from pathlib import Path
 import unittest
 
@@ -8,26 +7,11 @@ import numpy as np
 
 from embodied_navigation.simulation.street.living.citizens import NpcArchetype
 from embodied_navigation.simulation.street.living.perception import (
-    Percept, Robot, StimulusBus, Visibility, Visual, cones, intersects,
+    Percept, StimulusBus, Visibility, Visual, cones, intersects,
 )
 from embodied_navigation.simulation.street.living.reaction import encounter, reflex, witness
 from embodied_navigation.simulation.street.living.steering import half_plane, solve_velocity
-from embodied_navigation.simulation.street.living.world import LivingWorld
-
-DIRECTORY = Path(__file__).resolve().parents[2] / "configs/simulation/street"
-
-
-def read(name):
-    return json.loads((DIRECTORY / (name + ".json")).read_text())
-
-
-def world(episode=0, n=18, layout="boulevard", seed=41):
-    spec = read("living")
-    return LivingWorld(spec, read(layout), read("living_motion"), list(spec["episodes"])[episode], n, seed, [])
-
-
-def dog(xy, velocity=(0, 0)):
-    return Robot(np.r_[xy, .64], np.r_[velocity, 0.], 0.)
+from living_fixtures import dog, read, world
 
 
 class ProfilesAndScenarios(unittest.TestCase):

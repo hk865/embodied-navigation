@@ -27,6 +27,7 @@ class Visual:
     source: int
     xyz: np.ndarray
     subject: int | None = None
+    onset: float = 0.
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ class Percept:
     ttc: float = math.inf
     startled: bool = False
     dog_distance: float = math.inf
+    leg_obstacle: np.ndarray | None = None
 
 
 class Sense:
@@ -139,6 +141,7 @@ class Sense:
         self.cone_ticks = np.zeros(n, dtype=int)
         self.acquisitions = np.zeros(n, dtype=int)
         self.near_ticks = np.zeros(n, dtype=int)
+        self.footing_ticks = np.zeros(n, dtype=int)
 
     def sample(self, now, people, heads, axes, hips, robot, bus, clear, adjacent=None):
         cfg = self.spec["perception"]
@@ -180,6 +183,10 @@ class Sense:
                 reading.ttc = float(closest_approach(rel, velocity, .62))
                 reading.startled = ((robot.speed > reflex["speed_mps"] and distance < reflex["distance_m"])
                                     or (reading.ttc < reflex["ttc_s"] and float(rel @ velocity) < 0))
+            elif distance < 1.25 and (direct or clear(i, -1, hips[i], robot.xyz)):
+                # 脚边的低矮实体仅作为局部落脚障碍。没有类别、航向、速度，也不提前触发社交或报警。
+                reading.leg_obstacle = robot.xyz[:2].copy()
+                self.footing_ticks[i] += 1
             for j in np.flatnonzero(zone[1:offset]):
                 stim = bus.images[j]
                 if stim.source != i and clear(i, stim.source, eye, stim.xyz):

@@ -94,6 +94,11 @@ class Citizen:
     encounter: str = ""
     witness: str = ""
     witness_key: tuple = ()
+    spent_incidents: set = field(default_factory=set)
+    respond_until: float = -math.inf
+    glance_target: np.ndarray | None = None
+    glance_until: float = -math.inf
+    glance_after: float = -math.inf
     last_witness: float = -math.inf
     incident: np.ndarray | None = None
     victim: int | None = None

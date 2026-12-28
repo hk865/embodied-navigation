@@ -9,6 +9,7 @@ import numpy as np
 
 from .citizens import Intent, NpcArchetype, seat_point
 from .reaction import face
+from .signal import phase
 from .steering import bearing, left
 
 
@@ -20,9 +21,9 @@ class Schedule:
         self.slots = defaultdict(list)
         self.in_transit = defaultdict(list)
         self.groups = defaultdict(list)
-        self.opposite = {}
-        for a, b in network.spec["crossings"]:
-            self.opposite[a], self.opposite[b] = b, a
+        self.opposite = network.opposite
+        self.pending = {}
+        self.side = {p.index: self.net.bank(p.xy, .48) for p in people}
         for p in people:
             if p.group:
                 self.groups[p.group].append(p)
@@ -31,27 +32,77 @@ class Schedule:
             p.routine_after = p.rng.uniform(11., 31.)
 
     def release(self, p):
+        self.pending.pop(p.index, None)
         if p.reservation:
-            group = self.in_transit[p.reservation]
-            if p.index in group:
-                group.remove(p.index)
-            else:
-                self.slots[p.reservation].remove(p.index)
+            transit = self.in_transit[p.reservation]
+            (transit if p.index in transit else self.slots[p.reservation]).remove(p.index)
             p.reservation = ""
 
+    def _side(self, p):
+        # 被抢占后可能正站在路缘外，仍从最近所处的人行道出发。
+        side = self.net.bank(p.xy)
+        if side:
+            self.side[p.index] = side
+        return self.side[p.index]
+
+    def _first(self, p, key):
+        """目的地保持不变，换岸先订本侧等候点。盲区切入由事件层发起，另走专用路径。"""
+        q = self.net.points[key]
+        if not self.opposite or (p.assignment == "blind" and key == self.net.spec["departures"]["blind"]):
+            return key
+        side = self._side(p)
+        if key in self.opposite:
+            if not side:
+                side = 1 if p.xy[1] > (self.net.bottom + self.net.top) / 2 else -1
+            return key if self.net.bank(q.xy) == side else self.opposite[key]
+        if side * self.net.bank(q.xy) != -1:
+            return key
+        # 有同伴已经订好本岸的过街点时，沿用双方约定的路线，不能读取视线外的同伴位置。
+        if p.group:
+            lead = self.groups[p.group][0]
+            if (lead is not p and lead.next_point == key and lead.reservation in self.opposite
+                    and self.net.bank(self.net.points[lead.reservation].xy) == side):
+                return lead.reservation
+        candidates = []
+        for source, dest in self.opposite.items():
+            if source not in self.net.lanes or self.net.bank(self.net.points[source].xy) != side:
+                continue
+            entering = self.net.crosswalk_goal(source)
+            leaving = self.net.crosswalk_goal(source, arrive=True)
+            path = math.dist(p.xy, entering) + math.dist(entering, leaving) + math.dist(leaving, q.xy)
+            full = len(self.slots[source]) >= self.net.points[source].capacity
+            candidates.append((path + .45 * len(self.slots[source]) + 2. * full, source))
+        return min(candidates)[1] if candidates else None
+
+    def _book(self, p, key):
+        """按登记顺序补空位。未占到的位置既不写入槽位，也不把人物作为排队前驱。"""
+        occupants = self.slots[key]
+        first = next((i for i, target in self.pending.items() if target == key), p.index)
+        if (len(occupants) >= self.net.points[key].capacity or first != p.index
+                or key in self.unattended or (key in self.opposite and key not in self.net.lanes)):
+            self.pending[p.index] = key
+            return False
+        self.pending.pop(p.index, None)
+        occupants.append(p.index)
+        p.reservation = key
+        return True
+
     def reserve(self, p, key):
+        """日程、初始剧本和事件后的强制离场共用容量约束。"""
         self.release(p)
-        self.slots[key].append(p.index)
-        p.next_point = p.reservation = key
+        p.next_point = key
+        stage = self._first(p, key)
+        if stage is None:
+            return False
+        return self._book(p, stage)
 
     def green(self, now):
-        red, green, amber = self.net.spec["signal_s"]
-        return red <= now % (red + green + amber) < red + green
+        return phase(self.net.spec["signal_s"], now) == "green"
 
     def choose(self, p, now):
         group = self.groups[p.group] if p.group else [p]
-        lead = group[0].reservation
-        if (p is not group[0] and lead and group[0].phase_name != "crossing"
+        lead = group[0].next_point
+        if (p is not group[0] and lead and lead != p.next_point and lead not in self.unattended
                 and len(self.slots[lead]) < self.net.points[lead].capacity):
             key = lead
         else:
@@ -60,11 +111,10 @@ class Schedule:
                 load = len(self.slots[q.name])
                 if load + len(group) > q.capacity or q.name == p.next_point or q.name in self.unattended:
                     continue
-                if q.kind not in p.preferred and q.kind != "transit":
+                # 过街是到达对岸实际目的地的步骤，不能把出口当作新的过街起点。
+                if q.kind == "crossing" or (q.kind not in p.preferred and q.kind != "transit"):
                     continue
                 if p.occupied_hands and q.kind in ("bench", "chat", "photo"):
-                    continue
-                if q.kind == "crossing" and q.name not in self.opposite:
                     continue
                 if q.kind != "bench" and not self.net.free(q.xy):
                     continue
@@ -90,9 +140,6 @@ class Schedule:
             p.start("chat", now, 7.8)
         elif task in ("shoe", "photo", "pick_self"):
             self.micro(p, now, task)
-        elif task == "cross" and p.home in self.opposite:
-            self.reserve(p, self.opposite[p.home])
-            p.start("going", now)
         elif task in ("cross", "line", "commute", "rest"):
             self.reserve(p, p.home)
             p.start("going", now)
@@ -113,17 +160,63 @@ class Schedule:
 
     def _goal(self, p, q):
         forward = bearing(q.yaw)
-        crossing = self.in_transit[q.name]
-        rank = (crossing if p.index in crossing else self.slots[q.name]).index(p.index)
+        if p.index in self.in_transit[q.name]:
+            return self.net.crosswalk_goal(self.opposite[q.name], arrive=True)
+        rank = self.slots[q.name].index(p.index)
+        if q.name in self.opposite:
+            return self.net.crosswalk_goal(q.name, rank=rank)
         if q.kind == "queue":
             return q.xy - .94 * rank * forward
         if q.kind == "bench":
             return seat_point(q, 0.) + .75 * forward
-        group = self.groups[p.group]
         if p.group:
+            group = self.groups[p.group]
             rank = group.index(p) - (len(group) - 1) / 2
         goal = q.xy + left(forward) * (rank * .87)
+        # 路中间的导向点描述沿街方向。已在人行道的行人走对应一侧，避免为触点踏入车道。
+        side = self.net.bank(q.xy) or self._side(p)
+        if side and self.net.bank(goal) != side:
+            goal[1] = self.net.top + .5 if side == 1 else self.net.bottom - .5
         return goal if self.net.free(goal) else q.xy
+
+    def _signal(self, p, q, now, seen):
+        dest = self.opposite[q.name]
+        goal = self._goal(p, q)
+        if math.dist(p.xy, goal) > .34:
+            if p.blocked > 6.:
+                self.release(p)
+                self.choose(p, now)
+                return None
+            return Intent("going", goal, min(.90, p.speed))
+        if (self.slots[q.name][0] != p.index or now < p.due or not self.green(now) or seen.ttc < 3.
+                or len(self.in_transit[dest]) >= self.net.points[dest].capacity):
+            return Intent("check_traffic", pose="look", face=q.yaw, focus=q.yaw + .95 * math.sin(2.4 * now))
+        # 两岸都排满时照样能进过街通道，离开本侧腾出等候位，出口不抢对向等候位。
+        self.release(p)
+        self.in_transit[dest].append(p.index)
+        p.reservation = dest
+        p.start("crossing", now)
+        self.announce("crossing", p, "signal")
+        return None
+
+    def _cross(self, p, q, now, seen):
+        source = self.opposite[q.name]
+        leaving = self.net.bank(self.net.points[source].xy)
+        side = self.net.bank(p.xy)
+        if side == leaving and (not self.green(now) or seen.ttc < 3.):
+            # 刚获准却被对向行人堵在路缘或中途退回原岸时，再查一次信号。已进入路面则优先清空通道。
+            return Intent("check_traffic", pose="look", face=self.net.points[source].yaw)
+        goal = self._goal(p, q)
+        if side == -leaving and (math.dist(p.xy, goal) < .36 or self.net.bank(p.xy, -.42) == side):
+            self.side[p.index] = side
+            self.release(p)
+            if p.next_point not in self.opposite:
+                self.reserve(p, p.next_point)
+                p.start("going", now)
+            else:
+                self.choose(p, now)
+            return None
+        return Intent("crossing", goal, p.speed)
 
     def _arrived(self, p, q, now):
         if q.kind == "queue":
@@ -167,6 +260,24 @@ class Schedule:
             state = p.phase_name
             q = self.net.points.get(p.reservation)
             if state in ("going", "crossing"):
+                if not q:
+                    pending = self.pending.get(p.index)
+                    if pending and self._book(p, pending):
+                        continue
+                    if now - p.phase_since < 6.:
+                        return Intent("waiting", pose="look")
+                    self.release(p)
+                    self.choose(p, now)
+                    continue
+                if p.index in self.in_transit[q.name]:
+                    action = self._cross(p, q, now, seen)
+                    if action is not None:
+                        return action
+                    continue
+                if state == "going" and self.net.bank(p.xy) * self.net.bank(q.xy) == -1:
+                    # 一次救助或退避可能使承诺的日程落在另一侧，恢复时按当前岸重新接入。
+                    self.reserve(p, p.next_point)
+                    continue
                 goal = self._goal(p, q)
                 if math.dist(p.xy, goal) < (.19 if q.kind == "bench" else .34):
                     self._arrived(p, q, now)
@@ -182,6 +293,7 @@ class Schedule:
                             if math.dist(p.xy, goal) < math.dist(peer.xy, goal):
                                 pace *= .66
                 return Intent(state, goal, pace)
+
             if state == "in_line":
                 first = self.slots[q.name][0] == p.index
                 goal = self._goal(p, q)
@@ -191,17 +303,11 @@ class Schedule:
                 if not first or now < p.due:
                     return Intent("queue_wait", pose="look", face=q.yaw)
             if state == "check_traffic":
-                destination = self.opposite[q.name]
-                if (now < p.due or not self.green(now) or seen.ttc < 3.
-                        or len(self.in_transit[destination]) >= q.capacity):
-                    return Intent(state, pose="look", face=q.yaw, focus=q.yaw + .95 * math.sin(2.4 * now))
-                # 穿行者释放本侧等待位，进入过街通道，避免两岸满员互相等空位。
-                self.release(p)
-                self.in_transit[destination].append(p.index)
-                p.next_point = p.reservation = destination
-                p.start("crossing", now)
-                self.announce("crossing", p, "signal")
+                action = self._signal(p, q, now, seen)
+                if action is not None:
+                    return action
                 continue
+
             if state == "seated":
                 result = self.chair(p, q, now)
                 if now < p.due:

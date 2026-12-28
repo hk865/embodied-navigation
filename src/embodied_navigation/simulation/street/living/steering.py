@@ -50,11 +50,85 @@ class Network:
         self.boxes = np.asarray(obstacles, float).reshape(-1, 2, 3)
         self.lo, self.hi = self.boxes[:, 0, :2], self.boxes[:, 1, :2]
         self.radius = radius
-        edges = np.zeros((len(self.nodes), len(self.nodes)))
-        for i, point in enumerate(self.nodes):
-            d = np.linalg.norm(self.nodes - point, axis=1)
-            edges[i] = np.where((d < 9.) & self.connects(point, self.nodes), d, 0.)
-        self.distances, self.previous = shortest_path(edges, directed=False, return_predecessors=True)
+        # 街道的两侧可步行区按路缘分开。长椅占用路缘时容许沿边绕过，不能借此走向对岸。
+        self.opposite = {x: y for pair in spec.get("crossings", []) for x, y in (pair, pair[::-1])}
+        self.bottom, self.top = spec.get("road", {}).get("y", (0., 0.))
+        self.lanes = self._lanes()
+        # 只扩充寻路图，不改变按原始布点抽样的出生序列。狭窄拐角需要贴墙的可见折点。
+        turns = []
+        for lo, hi in zip(self.lo, self.hi):
+            for dx, dy in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                corner = np.array([lo[0] if dx < 0 else hi[0], lo[1] if dy < 0 else hi[1]])
+                point = corner + .39 * np.array([dx, dy])
+                if self.free(point, .36):
+                    turns.append(point)
+        nodes = np.vstack((self.nodes, *turns))
+        self.graphs = {0: self._graph(nodes)}
+        if self.opposite:
+            for side in (1, -1):
+                self.graphs[side] = self._graph(nodes[[self.bank(p, .48) == side for p in nodes]])
+
+    def _graph(self, nodes):
+        edges = np.zeros((len(nodes), len(nodes)))
+        for i, point in enumerate(nodes):
+            d = np.linalg.norm(nodes - point, axis=1)
+            edges[i] = np.where((d < 9.) & self.connects(point, nodes), d, 0.)
+        distances, previous = shortest_path(edges, directed=False, return_predecessors=True)
+        return nodes, distances, previous
+
+    def bank(self, xy, margin=0.):
+        """上侧为正，下侧为负。道路内部和未设路口的室内场景都不预设人行岸。"""
+        if self.opposite:
+            if xy[1] >= self.top - margin:
+                return 1
+            if xy[1] <= self.bottom + margin:
+                return -1
+        return 0
+
+    def _lanes(self):
+        """沿斑马线选两条方向相反的通道，避开出口处真实的座椅和灯柱。"""
+        lanes = {}
+        for a, b in self.spec.get("crossings", []):
+            upper, lower = sorted((a, b), key=lambda k: self.points[k].xy[1], reverse=True)
+            center = self.points[upper].xy[0]
+            valid = []
+            for x in center + np.arange(-.8, .81, .1):
+                edges = np.array([[x, self.top + .54], [x, self.bottom - .54]])
+                if all(self.free(p) for p in edges) and self.connects(edges[0], edges[1:])[0]:
+                    valid.append(x)
+            if valid:
+                for key, target in ((upper, min(center - .43, max(valid) - .8)),
+                                    (lower, max(center + .43, min(valid) + .8))):
+                    lanes[key] = min(valid, key=lambda x: abs(x - target))
+        return lanes
+
+    def crosswalk_goal(self, source, *, arrive=False, rank=0):
+        """出发者沿人行道排队，到达者沿本方向通道先离开路面，避免对向人流争同一落脚点。"""
+        sign = self.bank(self.points[source].xy)
+        side = -sign if arrive else sign
+        edge = self.top if side > 0 else self.bottom
+        xy = np.array([self.lanes[source], edge + side * .54])
+        if not rank:
+            return xy
+        depth = np.array([0., side * .78])
+        lateral = np.array([-sign * .78, 0.])
+        for offset in (depth * rank, lateral * rank, depth * (rank // 2) + lateral * (1 + rank % 2)):
+            if self.free(xy + offset):
+                return xy + offset
+        return xy
+
+    def duty_origin(self, xy):
+        """只有岗位被两侧障碍同时夹住时才退到同一局部空间的宽处，避免封住唯一通道。"""
+        near = self.nearest(xy, .68)
+        if len(near) < 2 or np.min(near @ near.T) >= 0:
+            return xy.copy()
+        for radius in (.85, 1.15, 1.5):
+            for angle in np.arange(0., 2 * math.pi, math.pi / 24):
+                candidate = xy + radius * bearing(angle)
+                if (self.free(candidate, .71) and self.connects(xy, candidate[None])[0]
+                        and self.bank(candidate) == self.bank(xy)):
+                    return candidate
+        return xy.copy()
 
     def height(self, xy):
         road = self.spec.get("road")
@@ -73,22 +147,26 @@ class Network:
         return not np.any(np.all((x >= self.lo - r) & (x <= self.hi + r), axis=1))
 
     def route(self, a, b):
-        """相邻交互点可直达，受阻时从可见接入点中选最短路。无路不穿墙。"""
+        """相邻交互点可直达，受阻时从本侧可见接入点中选最短路。无路不穿墙。"""
         if not self.free(b):
             return []
         if not intersects(a, b, self.lo - self.radius, self.hi + self.radius).any():
             return [b]
-        costs = self.distances + np.linalg.norm(self.nodes - a, axis=1)[:, None]
-        costs += np.linalg.norm(self.nodes - b, axis=1)[None, :]
-        costs[~self.connects(a, self.nodes), :] = np.inf
-        costs[:, ~self.connects(b, self.nodes)] = np.inf
+        side = self.bank(a, .48)
+        nodes, distances, previous = self.graphs[side if side == self.bank(b, .48) else 0]
+        if not len(nodes):
+            return []
+        costs = distances + np.linalg.norm(nodes - a, axis=1)[:, None]
+        costs += np.linalg.norm(nodes - b, axis=1)[None, :]
+        costs[~self.connects(a, nodes), :] = np.inf
+        costs[:, ~self.connects(b, nodes)] = np.inf
         i, j = np.unravel_index(np.argmin(costs), costs.shape)
         if not np.isfinite(costs[i, j]):
             return []
-        path = [b, self.nodes[j]]
+        path = [b, nodes[j]]
         while i != j:
-            j = self.previous[i, j]
-            path.append(self.nodes[j])
+            j = previous[i, j]
+            path.append(nodes[j])
         return path[::-1]
 
     def nearest(self, a, within):
@@ -171,6 +249,25 @@ def sweep_fraction(start, displacement, radius=.60):
     return weight
 
 
+def _pedestrian_lane(person, velocity, graph, dt):
+    """约束日常行走的下一小步，不能因避障切向运动或局部绕路直接穿越另一岸。"""
+    if not graph.opposite:
+        return
+    if person.label == "crossing" and person.reservation in graph.opposite:
+        # 尽量保持在涂线范围内。受惊闪避和盲区突入不属于普通过街动作。
+        offset = person.xy[0] - graph.points[person.reservation].xy[0]
+        left_edge = min(0., -.94 - offset)
+        right_edge = max(0., .94 - offset)
+        velocity[0] = min(right_edge / dt, max(left_edge / dt, velocity[0]))
+    elif person.label in ("going", "queue_advance", "form_circle"):
+        side = graph.bank(person.xy, .48)
+        if side:
+            edge = graph.top if side == 1 else graph.bottom
+            available = .48 + side * (person.xy[1] - edge)
+            if velocity[1] * side * dt < -available:
+                velocity[1] = -side * available / dt
+
+
 def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=False):
     """决策器给目标，社会力给偏好，互惠约束给速度。静态结构和机器狗不承担互惠义务。"""
     at = person.xy
@@ -181,6 +278,10 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     hazards = [(d, np.zeros(2), .32, 1.) for d in graph.nearest(at, 1.75)]
     for p in parcels:
         hazards.append((p - at, np.zeros(2), .59, 1.))
+    for cue in seen.visible:
+        # 倒地者的头与站立根节点位置不同，目击者同时为可见的头部留出空间。
+        if cue.kind == "person_down":
+            hazards.append((cue.xyz[:2] - at, np.zeros(2), .64, 1.))
     for idx in seen.neighbors:
         other = people[idx]
         delta = other.xy - at
@@ -191,8 +292,10 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
                 preferred += .32 * (dist - 1.12) * normalize(delta)
             preferred += .18 * (other.velocity - v)
     if seen.dog is not None:
-        avoid = .59 + .22 * person.traits.compliance
+        avoid = .73 + .22 * person.traits.compliance
         hazards.append((seen.dog.xyz[:2] - at, seen.dog.velocity[:2], avoid, 1.))
+    elif seen.leg_obstacle is not None:
+        hazards.append((seen.leg_obstacle - at, np.zeros(2), .85, 1.))
     for delta, vel, radius, share in sorted(hazards, key=lambda h: math.hypot(*h[0]) - h[2]):
         distance = math.hypot(*delta)
         if not 1e-6 < distance < 4.5:
@@ -205,6 +308,7 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     desired = solve_velocity(preferred, speed, constraints)
     acceleration = 4.6 if evasive else 2.3
     velocity = v + clamp_speed(desired - v, acceleration * dt)
+    _pedestrian_lane(person, velocity, graph, dt)
     # 限加速度可能使已求出的速度重新进入障碍物。检验整个平移段并保留可行的切向分量。
     for trial in (velocity, velocity * [1, 0], velocity * [0, 1]):
         end = at + trial * dt

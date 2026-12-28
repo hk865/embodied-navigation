@@ -243,6 +243,7 @@ class Crowd:
                       rtf=(self.now-self.start_s)/wall, sensor_fps_wall=len(self.frames)/wall,
                       in_cone=sense.cone_ticks.tolist(), occluded=sense.blocks.tolist(),
                       acquisitions=sense.acquisitions.tolist(), near=sense.near_ticks.tolist(),
+                      local_footing=sense.footing_ticks.tolist(),
                       gates=sorted(self.world.activities.gates), actions=self.world.counters,
                       reroutes=self.world.reroutes, travel_m=self.world.activities.travel)
         atomic_write_json(self.private / "episode.json", result, ensure_ascii=False, indent=2, allow_nan=False)

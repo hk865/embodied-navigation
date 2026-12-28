@@ -36,6 +36,7 @@ class Activities:
         self.gates = set()
         self.travel = 0.
         self.last_pos = None
+        self.carrier_state = None
         for p in self.people:
             if p.assignment in ("owner", "return_bag"):
                 q = self.net.points[p.home]
@@ -53,6 +54,7 @@ class Activities:
     def advance(self, robot):
         # 阈值滤去原地站立时的小幅足式姿态抖动，不能用仿真时长替代行进。
         pos = robot.xyz[:2]
+        self.carrier_state = robot
         if self.last_pos is None:
             self.last_pos = pos.copy()
         walked = math.dist(pos, self.last_pos)
@@ -66,7 +68,7 @@ class Activities:
     def broadcast(self, now, heads, hips):
         for p in self.people:
             if p.phase_name == "fallen" and heads[p.index, 2] < self.net.height(p.xy) + .64:
-                self.bus.images.append(Visual("person_down", p.index, heads[p.index]))
+                self.bus.images.append(Visual("person_down", p.index, heads[p.index], onset=p.phase_since))
             if p.label in ("kneel_check", "beckon", "watch_circle", "call"):
                 self.bus.images.append(Visual("gather", p.index, hips[p.index]))
         for k, item in enumerate(self.items.values()):
@@ -74,9 +76,9 @@ class Activities:
                 self.bus.images.append(Visual("bag", -2-k, item.xyz, item.owner))
                 self.bus.images.append(Visual("attendant", item.owner, hips[item.owner]))
             elif item.state == "removed" and now - item.since < 3.:
-                self.bus.images.append(Visual("taking_bag", item.holder, hips[item.holder], item.owner))
+                self.bus.images.append(Visual("taking_bag", item.holder, hips[item.holder], item.owner, item.since))
             elif item.state == "ground":
-                self.bus.images.append(Visual("box_down", -2-k, item.xyz, item.owner))
+                self.bus.images.append(Visual("box_down", -2-k, item.xyz, item.owner, item.since))
 
     def _handling(self, p, now, q, item, take):
         forward = bearing(q.yaw)
@@ -179,9 +181,31 @@ class Activities:
             p.start("scout", now, 2.4)
         return Intent("browse_bench", pose="idle", face=toward, focus=toward)
 
+    def _clear_landing(self, person, yaw):
+        """导演只在身体扫掠段可用时释放失衡动作。预测来人时只延后开场，不给角色提供隐蔽目标。"""
+        start = person.xy
+        axis = bearing(yaw)
+        end = start + 1.84 * axis
+        if not self.net.free(end) or not self.net.connects(start, end[None])[0]:
+            return False
+        others = [(p.xy, p.velocity, .68) for p in self.people if p is not person]
+        if self.carrier_state is not None:
+            robot = self.carrier_state
+            others.append((robot.xyz[:2], robot.velocity[:2], .92))
+        for origin, v, clearance in others:
+            delta = origin - start
+            projection = min(1.84, max(0., float(delta @ axis)))
+            if math.hypot(*(delta - projection * axis)) < clearance:
+                return False
+            relative = v - axis * (1.84 / 1.33)
+            t = min(1.33, max(0., -float(relative @ delta) / max(float(relative @ relative), 1.e-8)))
+            if math.hypot(*(delta + t * relative)) < clearance + .14:
+                return False
+        return True
+
     def _fall(self, p, now, q):
         if p.phase_name != "fallen":
-            if "fall" not in self.gates:
+            if "fall" not in self.gates or not self._clear_landing(p, q.yaw):
                 return Intent("winded", pose="tired", face=q.yaw)
             p.start("fallen", now, p.rng.uniform(12., 25.) + 5.4)
             p.hold_origin, p.fall_heading = p.xy.copy(), q.yaw
@@ -221,6 +245,7 @@ class Activities:
         box.xyz = np.asarray(position).copy()
         if box.state == "released" and box.xyz[2] < self.net.height(box.xyz) + .25:
             box.state = "ground"
+            box.since = now
             self.bus.emit(box.xyz, self.radius, now)
             self.announce("box_drop", self.people[box.owner], "impact")
 
@@ -250,7 +275,7 @@ class Activities:
             return None
         if task in ("guard", "first_aid") or (task == "witness" and "fall" in self.incidents):
             if p.hold_origin is None:
-                p.hold_origin, p.fall_heading = p.xy.copy(), p.yaw
+                p.hold_origin, p.fall_heading = self.net.duty_origin(p.xy), p.yaw
             if math.dist(p.xy, p.hold_origin) > .25:
                 return Intent("return_duty", p.hold_origin, p.speed)
             if task != "witness" and (now + p.phase * 10.) % 22. < 2.8:

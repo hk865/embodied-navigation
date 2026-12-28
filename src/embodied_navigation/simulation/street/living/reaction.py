@@ -45,15 +45,42 @@ def reflex(p, seen, now, network, announce):
     return None
 
 
+def _glance(p, seen, now, announce):
+    """只记住聚集者最后可见的位置。短时遮挡不重发刺激，也不反复抢占系鞋带等日程。"""
+    if p.phase_name in ("shoe", "pick_self", "place", "pickup", "seated", "crossing"):
+        return None
+    if now >= p.glance_until:
+        if p.traits.curiosity <= .4 or now < max(p.cooldown, p.glance_after):
+            return None
+        group = next((s for s in seen.visible if s.kind == "gather"), None)
+        if group is None:
+            return None
+        p.glance_target = group.xyz[:2].copy()
+        p.glance_until = now + .9 + p.traits.curiosity
+        p.glance_after = p.glance_until + 7.
+        announce("secondary_attention", p, "gather", group.source)
+    return Intent("rubberneck", pose="watch", face=face(p.xy, p.glance_target), layer="social")
+
+
 def witness(p, seen, now, network, announce):
+    if p.witness and now >= p.respond_until:
+        p.spent_incidents.add(p.witness_key)
+        p.witness = ""
+        p.helped = False
     direct = next((s for kind in ("person_down", "box_down", "taking_bag")
-                   for s in seen.visible if s.kind == kind), None)
+                   for s in seen.visible if s.kind == kind and
+                   (s.kind, s.source, s.onset) not in p.spent_incidents), None)
+    if p.witness and direct is None and now - p.last_witness > 3.:
+        p.spent_incidents.add(p.witness_key)
+        p.witness = ""
+        p.helped = False
     if direct:
         p.incident = direct.xyz[:2].copy()
         p.last_witness, p.victim = now, direct.source
-        if not p.witness or p.witness_key != (direct.kind, direct.source):
-            p.witness_key = (direct.kind, direct.source)
+        if not p.witness or p.witness_key != (direct.kind, direct.source, direct.onset):
+            p.witness_key = (direct.kind, direct.source, direct.onset)
             p.helped = False
+            p.glance_until = now
             if p.occupied_hands:
                 p.witness = "bypass"
             elif direct.kind == "person_down" and p.traits.altruism > .6:
@@ -64,20 +91,13 @@ def witness(p, seen, now, network, announce):
                 p.witness = "spectate"
             else:
                 p.witness = "bypass"
+            # 物体可以长时间留在路面。注意力会衰减，走路时仍把可见物纳入局部避碰。
+            span = {"aid": 26., "check": 12., "spectate": 4. + 5. * p.traits.curiosity, "bypass": 4.}
+            p.respond_until = now + span[p.witness]
+            p.glance_after = p.respond_until + 4.
             announce("witness_" + p.witness, p, "sight", direct.source)
-    elif p.witness and now - p.last_witness > 3.:
-        p.witness = ""
-        p.helped = False
     if not p.witness:
-        group = next((s for s in seen.visible if s.kind == "gather"), None)
-        if group and p.traits.curiosity > .4 and now >= p.cooldown:
-            if p.label != "rubberneck":
-                announce("secondary_attention", p, "gather", group.source)
-            if p.label == "rubberneck" and now - p.label_since > 1.8:
-                p.cooldown = now + 7.
-            else:
-                return Intent("rubberneck", pose="watch", face=face(p.xy, group.xyz), layer="social")
-        return None
+        return _glance(p, seen, now, announce)
     toward = face(p.xy, p.incident)
     if p.witness in ("aid", "check"):
         goal = p.incident + normalize(p.xy - p.incident, 1.)
