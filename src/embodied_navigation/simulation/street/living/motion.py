@@ -255,6 +255,7 @@ class MotionGraph:
         self.retreats = {}
         self.tags = [(None, False, "")] * len(models)
         self.start = np.zeros(len(models))
+        self.elapsed = [0.] * len(models)
         self.duration = transition_s
         self.previous = None
         self.rig = bank.rig
@@ -329,7 +330,10 @@ class MotionGraph:
             self.start.fill(seconds - self.duration)
         else:
             for i, (key, old) in enumerate(zip(keys, self.tags)):
-                if key != old:
+                # 同一片段可被两段日程接力复用，动作时钟归零时也要从上一姿态混合。
+                # 跨步由里程驱动。反放、循环及停帧均不按采样帧序号判断。
+                restarted = key[0] not in GAITS and drives[i].elapsed + 1.e-8 < self.elapsed[i]
+                if key != old or restarted:
                     self.start[i] = seconds
                     self.origins[0][i] = self.previous[0][i]
                     self.origins[1][i] = self.previous[1][i]
@@ -359,6 +363,7 @@ class MotionGraph:
             elif seconds - self.start[i] + 1.e-9 >= self.duration:
                 step.apply(self.rig, t[i], q[i], drives[i], self.duration)
         self.tags = keys
+        self.elapsed = [d.elapsed for d in drives]
         self.previous = t.copy(), q.copy()
         yaw = np.array([d.yaw for d in drives])
         base = np.asarray([d.position for d in drives])
