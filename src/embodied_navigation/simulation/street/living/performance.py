@@ -440,6 +440,12 @@ def _report(row, table):
     return "\n".join(lines)
 
 
+def read_capture(run):
+    """复用场次封存、全帧时钟及安装位姿核对。仅返回本场数据，不生成报告。"""
+    meta = _sealed(run)
+    return meta, *_collect(run, meta)
+
+
 def audit_performance(runs):
     """批量读取独立已封存场次，各自留下带 UTC 的新私卷，保留同批对照。"""
     root, repo = data_root(), project_root()
