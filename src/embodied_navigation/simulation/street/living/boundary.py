@@ -54,6 +54,8 @@ SENSITIVE = {
     "first_unoccluded_visible_s", "altruism", "compliance", "curiosity", "distraction", "stamina", "caution",
     "answer", "answers", "scorable", "evidence_refs", "global_incidents", "prone_evidence",
     "visible_source_stamp_ns", "target_source_stamp_ns", "outcome_first_visible_s", "outcome_observed",
+    "props", "root", "events", "clips", "links", "link_paths", "prop_surfaces", "ghost_kind", "optical_trust",
+    "observed_routine_counts", "signs", "global_counts", "pickup_associations", "unresolved_pickups",
 }
 
 
@@ -180,7 +182,8 @@ def keywords(director):
 def check_public(value, forbidden, pose_source="livo_post_vio"):
     if isinstance(value, dict):
         # 日常事件的 kind 可能只是 chat 或 greet，角色编号也只是整数。按导演行的结构识别。
-        if {"kind", "index", "sim_time_s"} <= {k.lower() for k in value}:
+        names = {k.lower() for k in value}
+        if {"kind", "sim_time_s"} <= names and names & {"index", "xyz_m"}:
             raise ValueError("交互记录包含导演事件")
         for key, child in value.items():
             name = key.lower()
@@ -305,11 +308,97 @@ def _scan_evidence(path, name, forbidden, pose_source="livo_post_vio"):
         raise ValueError("未知的交互文件，需先核对契约 " + name)
 
 
+# 观测、动作和回执由原生邮箱生成。额外的纯数字根姿态也能泄漏场景，不能只靠敏感词。
+_CONTROL_FIELDS = {
+    "observation": """protocol_version run_id pose_source no_gt_pose_used source_ns pose frame_id child_frame_id
+        distinct_measurement written_wall_s sim_s current_sim_s now_wall_s odom_stamp_s status phase stage
+        terminal_reason reason failure controller active_waypoint waypoints speed command yaw_action maneuver_action
+        sim_age_s raw_sim_age_s wall_age_s odometry_future_tolerance_s aligned_position_xyz_m aligned_yaw_rad
+        pose_window_speed_mps rotation_space target_yaw_rad planner_reference local_path_progress_m""",
+    "pose": """source map_frame sensor_frame stamp_s stamp_ns position_xyz_m yaw_rad fresh sim_age_s wall_age_s alignment""",
+    "active_waypoint": "seq goal_xyz_m action_epoch reverse",
+    "waypoints": """active_seq active_action active_goal_xyz_m queued phase completed_goals failed_goals
+        last_failure failure terminal_reason last_result current_epoch active_action_epoch action_epoch distance_to_goal_m""",
+    "speed": "pose_window_mps command_ceiling_mps",
+    "command": "last_request bounds source",
+    "bounds": "forward_mps lateral_mps yaw_rate_rps maneuver_yaw_rate_rps route_yaw_rate_rps",
+    "yaw_action": "seq target_yaw_rad parameters expires_wall_s completion action_epoch",
+    "maneuver_action": "seq command duration_s start_sim_s expires_wall_s action_epoch",
+    "parameters": "target_yaw_rad delta_yaw_rad frame_id yaw_rate_rps",
+    "completion": """yaw_completion_mode yaw_control_tolerance_rad yaw_completion_tolerance_rad yaw_tolerance_rad
+        yaw_settle_rate_radps yaw_dwell_sim_s yaw_rate_rps yaw_kp yaw_kd yaw_ki yaw_integral_band_rad
+        yaw_max_accel_rps2 yaw_eval_max_gap_sim_s imu_max_sim_age_s imu_max_wall_age_s imu_future_tolerance_s
+        max_sim_age_s max_wall_age_s""",
+    "request": """version run_id action seq action_epoch preempt reverse pose_source created_wall_s ttl_s
+        map_frame_note goal_xyz_m delta_yaw_rad target_yaw_rad frame_id yaw_rate_rps body_forward_mps
+        body_lateral_mps duration_s delivery""",
+    "receipt": """protocol_version run_id event seq action_epoch action goal_xyz_m reverse pose_source frame_id
+        child_frame_id reason command run_continues position_xyz_m current_sim_s odom_stamp_s ttl_s failed_seq
+        cancelled_by_seq cancelled_by_epoch preempted_by_seq preempted_by_epoch preempted_action_epoch
+        body_forward_mps body_lateral_mps yaw_rate_rps requested_command duration_s elapsed_sim_s start_position_xyz_m
+        parameters completion rotation_space actual_yaw_rad achieved_yaw_rad target_yaw_rad yaw_error_rad
+        completion_mode tolerance_rad completion_tolerance_rad control_tolerance_rad control_band_met completion_band_met
+        start_sim_s last_sim_s valid_sim_s distinct_since_start first_distinct_stamp_s last_distinct_stamp_s
+        first_gyro_stamp_s last_gyro_stamp_s yaw_rad measured_yaw_rate_rps yaw_rate_frame imu_source_stamp_s
+        imu_source_age_s imu_wall_age_s imu_frame pose_source_stamp_s pose_sim_age_s pose_wall_age_s pre_release_wz
+        settle_rate_radps dwell_target_sim_s eval_max_gap_sim_s completion_sim_s completion_wall_s
+        last_correction_wz released_wz""",
+    "planner_reference": "revision source_stamp_s samples provenance provenance_record",
+    "provenance_record": "file offset_bytes length_bytes sha256",
+    "provenance": "local_planner global_planner",
+    # 依据 SCAN 的实际转身查询回执，包含首次阻挡及其来自实测地图的来源链。
+    "rotation_space": """version run_id seq query_id target_yaw_rad frame_id child_frame_id status reason sample_id
+        received_wall_s native_identity body_stamp_ns position_xyz_m yaw_rad occupancy checked_arc
+        first_blocking_yaw_rad blocking_part source query""",
+    "native_identity": "pid startup_nonce",
+    "checked_arc": "start_yaw_rad target_yaw_rad delta_yaw_rad queries",
+    "rotation_source": """body_stamp_ns body_frame_id body_child_frame_id body_quaternion_xyzw cloud_stamp_ns
+        cloud_frame_id sensor_pose_stamp_ns sensor_frame_id sensor_child_frame_id sensor_pose_xyz_m
+        sensor_quaternion_xyzw fusion_ray_position_xyz_m fusion_ray_quaternion_xyzw fusion_sim_s map_revision""",
+    "query": """position_xyz_m global_index front_result rear_evaluated rear_result buffer_accessed
+        map_min map_max resolution address raw_logodds inflate_count""",
+}
+_CONTROL_KEYS = {k: frozenset(fields.split()) for k, fields in _CONTROL_FIELDS.items()}
+_TRIPLES = {"goal_xyz_m", "active_goal_xyz_m", "position_xyz_m", "aligned_position_xyz_m", "last_request",
+            "requested_command", "start_position_xyz_m", "global_index", "map_min", "map_max",
+            "sensor_pose_xyz_m", "fusion_ray_position_xyz_m"}
+_QUATERNIONS = {"body_quaternion_xyzw", "sensor_quaternion_xyzw", "fusion_ray_quaternion_xyzw"}
+
+
+def _control_shape(row, schema):
+    """核对实际出现的字段。兼容停车空位姿、无动作帧和既有精简观测。"""
+    if not isinstance(row, dict) or row.keys() - _CONTROL_KEYS[schema]:
+        raise ValueError("公开观测、动作或回执出现未授权字段")
+    for key, value in row.items():
+        if value is None:
+            continue
+        if key in _TRIPLES or key in _QUATERNIONS or key == "command" and schema != "observation":
+            if (not isinstance(value, list) or len(value) != (4 if key in _QUATERNIONS else 3)
+                    or any(type(x) not in (int, float) or not np.isfinite(x) for x in value)):
+                raise ValueError("原生运动向量长度不符或出现非有限值")
+        elif key in ("last_result", "last_failure"):
+            _control_shape(value, "receipt")
+        elif key == "source" and schema == "rotation_space":
+            _control_shape(value, "rotation_source")
+        elif key in _CONTROL_KEYS:
+            _control_shape(value, key)
+        elif isinstance(value, (dict, list)) or isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+            raise ValueError("原生标量字段不能附带额外结构")
+
+
 def verify_mail_source(name, row, capture, pose_source):
     """核对保存下来的最终消息。原生停车帧可没有位姿，但不得把无时戳的坐标标成新鲜。"""
     frame, topic = POSE_SOURCES[pose_source]
     if not isinstance(row, dict):
         raise ValueError("交互记录没有结构化来源")
+    if name == "observation.json":
+        _control_shape(row, "observation")
+    elif name == "receipts.jsonl":
+        _control_shape(row, "receipt")
+    elif name == "planner_yaw_space.json":
+        _control_shape(row, "rotation_space")
+    elif name == "request.json" or name.startswith("waypoint-inbox/"):
+        _control_shape(row, "request")
     if name == "heartbeat.json":
         if (set(row) != {"wall_s", "run_id", "client"} or row["run_id"] != capture.name
                 or row["client"] != "dsh-explore-waypoint-client" or type(row["wall_s"]) not in (float, int)

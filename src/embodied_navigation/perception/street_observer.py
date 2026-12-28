@@ -346,9 +346,12 @@ class PublisherGuard:
         self.sources = {}
 
     def check(self, node):
+        # 历史端点只用于识别重启。任何一路此刻不可见时，暂缓提交待绘制的同戳帧。
+        ready = True
         for topic in TOPICS:
             sources = node.get_publishers_info_by_topic(topic)
             if not sources:
+                ready = False
                 continue
             if len(sources) != 1:
                 raise RuntimeError("同一测量话题存在多个发布者")
@@ -359,7 +362,7 @@ class PublisherGuard:
         if LIO_CLOUD in self.sources and LIO_ODOMETRY in self.sources:
             if self.sources[LIO_CLOUD][:2] != self.sources[LIO_ODOMETRY][:2]:
                 raise RuntimeError("点云与雷惯位姿来自不同节点")
-        return len(self.sources) == len(TOPICS)
+        return ready
 
 
 @contextmanager
