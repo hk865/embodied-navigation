@@ -62,7 +62,8 @@
         "gates": {"type":"object","required":["fall","removal","drop","blind"],"propertyNames":{"enum":["fall","removal","drop","blind"]},"additionalProperties":{"$ref":"#/$defs/progress_gate"}},
         "signal_s": {"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":3,"maxItems":3},
         "crossings": {"type":"array","items":{"type":"array","items":{"type":"string","minLength":1},"minItems":2,"maxItems":2},"minItems":0},
-        "departures": {"type":"object","required":["owner","escape","browse","blind","recovery"],"propertyNames":{"enum":["owner","escape","browse","blind","recovery"]},"additionalProperties":{"type":"string","minLength":1}}
+        "departures": {"type":"object","required":["owner","escape","browse","blind","recovery"],"propertyNames":{"enum":["owner","escape","browse","blind","recovery"]},"additionalProperties":{"type":"string","minLength":1}},
+        "pedestrian_signals": {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true}
       },
       "additionalProperties": false
     },

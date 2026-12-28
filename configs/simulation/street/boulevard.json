@@ -97,7 +97,15 @@
     ["patio_umbrella_01",12.1,2.8,0],
     ["crosswalk_button_01",8.72,-1.96,180,1.03],
     ["crosswalk_signal_01",8.72,-1.96,180,2.45],
-    ["patio_umbrella_01",-11.8,1.42,15]
+    ["patio_umbrella_01",-11.8,1.42,15],
+    ["lamppost_single_01",-13.2,-9.4,-90],
+    ["lamppost_single_01",7.75,-7.6,-90],
+    ["lamppost_single_01",20.4,-1.95,90],
+    ["crosswalk_signal_01",-13.2,-9.4,0,2.45],
+    ["crosswalk_signal_01",7.75,-7.6,0,2.45],
+    ["crosswalk_signal_01",20.4,-1.95,180,2.45],
+    ["crosswalk_signal_01",-13.6,-1.66,180,2.45],
+    ["crosswalk_signal_01",15.1,-9.25,0,2.45]
   ],
   "cast": [
     ["commuter_hurried",-5,-5.22,5,"east_end","commute"],
@@ -137,7 +145,7 @@
     [-14.6,-4.35],
     [-6.4,-4.35]
   ],
-  "gates": {"fall":{"travel_m":29.7,"center":[14.75,-12.6],"radius_m":4.6},"removal":{"travel_m":42,"center":[5,-12.5],"radius_m":7.5},"drop":{"travel_m":4,"center":[1.8,-4.35],"radius_m":6},"blind":{"travel_m":5,"center":[1.7,-4.3],"radius_m":3.45}},
+  "gates": {"fall":{"travel_m":29.7,"center":[13.4,-12.5],"radius_m":3.75},"removal":{"travel_m":42,"center":[5,-12.5],"radius_m":7.5},"drop":{"travel_m":4,"center":[1.8,-4.35],"radius_m":6},"blind":{"travel_m":5,"center":[1.7,-4.3],"radius_m":3.45}},
   "signal_s": [10,7,2],
   "crossings": [
     ["zebra_n","zebra_s"],
@@ -153,5 +161,6 @@
     ["1",7.55,2.95],
     ["1",15.14,3.1],
     ["1",22.7,2.9]
-  ]
+  ],
+  "pedestrian_signals": ["zebra_n","west_s","zebra_s","east_n","west_n","east_s"]
 }

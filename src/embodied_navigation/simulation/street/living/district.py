@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from ..storefront_sign import install_sign
+from .signal import install_signals
 from .steering import bearing
 
 
@@ -73,6 +74,8 @@ def assemble(stage, assets, private, layout, sign, city):
             prim.AddScaleOp().Set(Gf.Vec3f(.62))
         stage.DefinePrim(path + "/Model").GetReferences().AddReference(str(source / name / (name + ".usd")))
         facts["furniture"].append(dict(path=path, name=name, xyz_m=[x, y, height], angle=yaw))
+    if city:
+        install_signals(stage, assets, layout, facts)
     return facts
 
 
