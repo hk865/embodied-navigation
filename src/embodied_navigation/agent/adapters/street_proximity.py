@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+from io import BytesIO
 import json
+import logging
 import math
 from pathlib import Path
 import time
@@ -91,6 +94,7 @@ class ProximityPolicy:
         self.stamp = None
         self.centers = np.empty((0, 2))
         self.recent = {}
+        self.associations = {}
 
     def evaluate(self, view, requested):
         stamp = view["stamp_ns"]
@@ -111,6 +115,7 @@ class ProximityPolicy:
                 velocity.append((v+self.recent[j])/2)
         self.centers, self.stamp = centers, stamp
         self.recent = {i: v for i, (_, v) in matches.items()}
+        self.associations = matches
         f, l, yaw = requested
         if math.hypot(f, l) < .025 and abs(yaw) < .02:
             return None
@@ -124,7 +129,31 @@ class ProximityPolicy:
         return None
 
 
-def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
+def _write_trigger(path, samples):
+    """每段至多一份测量窗。只在定向撤销完成后编码，关联保持策略当时选中的原值。"""
+    measured, control, commands, scale, grids, centers, links = zip(*samples)
+    offsets = np.cumsum([0] + [len(row) for row in centers], dtype=np.int32)
+    previous = np.full(offsets[-1], -1, dtype=np.int32)
+    velocities = np.zeros((offsets[-1], 2), dtype=np.float64)
+    for frame, pairs in enumerate(links):
+        for i, (j, v) in pairs.items():
+            # 前驱是上一帧内的序号。负一表示未关联，负二表示前驱在保留窗外。
+            pos = offsets[frame] + i
+            previous[pos] = j if frame else -2
+            velocities[pos] = v
+
+    # 只存三态原格、双戳、请求与点团证据。以同名逐项收据为判定与撤销结果的唯一来源。
+    buffer = BytesIO()
+    np.savez(buffer, stamp_ns=measured, control_stamp_ns=control, requested=commands,
+             resolution_m=scale, local_occupancy=np.stack(grids), center_offsets=offsets,
+             centers_xy_m=np.concatenate(centers), previous_index=previous, velocity_xy_mps=velocities)
+    if buffer.tell() > 512 * 1024:
+        raise ValueError("单段测量证据超出 512 KiB")
+    with path.open("xb") as stream:
+        stream.write(buffer.getbuffer())
+
+
+def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False, archive_trigger=False):
     """仅绑定启动时已接收的一条 goto，返回结果由操作者决定是否继续。"""
     if type(seq) is not int or seq <= 0:
         raise ValueError("需要已接收的正整数航点序号")
@@ -145,6 +174,7 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
     began = last_view = time.monotonic()
     receipt = folder.parent / f"proximity-{seq:06d}-{time.monotonic_ns()}.jsonl"
     sample_count = 0
+    window = deque(maxlen=5) if archive_trigger else None
     with receipt.open("x", encoding="utf-8") as log:
         def record(**fields):
             log.write(json.dumps(fields, allow_nan=False) + "\n")
@@ -158,7 +188,14 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
                 after, _ = go2.leg_status(seq)
                 result = dict(status=after if after in ("completed", "cancelled", "preempted") else "unconfirmed",
                               status_after_conflict=after)
-            return record(**result, **evidence, samples=sample_count)
+            final = record(**result, **evidence, samples=sample_count)
+            if window:
+                try:
+                    _write_trigger(receipt.with_suffix(".npz"), window)
+                except Exception as exc:
+                    # 诊断写入失败不得重发撤销、改判拒绝或覆盖已有收据。
+                    logging.getLogger(__name__).warning("未写入单段测量证据 %s，%s", receipt.name, exc)
+            return final
 
         try:
             record(seq=seq, started_monotonic_ns=started, wall_s=wall_s, backend_pose=backend_pose)
@@ -181,6 +218,10 @@ def watch_leg(run: Path, seq: int, *, wall_s: float = 180., backend_pose=False):
                     sample_count += 1
                     decision = policy.evaluate(view, leg["requested"])
                     record(**leg, measured_ns=policy.stamp, decision=decision)
+                    if window is not None:
+                        # 每轮读取独立原格，策略也逐帧替换点团和关联。撤销前只保留测量白名单引用。
+                        window.append((policy.stamp, leg["stamp_ns"], leg["requested"], view["resolution_m"],
+                                       view["local_occupancy"], policy.centers, policy.associations))
                     if decision:
                         return cancel(decision=decision, measured_ns=policy.stamp, requested=leg["requested"])
                 if time.monotonic() - last_view > 2.:
