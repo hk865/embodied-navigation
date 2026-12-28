@@ -17,7 +17,7 @@ from ..curation import outdoor_event, validate_event
 from ..launch import check_volume, git
 from ..rtx_audit import DEPTH, audit_native_bag, source_rows
 from .anatomy import verify_motion
-from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, startle_attribution
+from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, safety_criteria, startle_attribution
 from .progress import execution_record
 from .qa import EMERGENCIES, alarms, category, grade, prompts, revisit, sheet
 from .visibility import MIN_PIXELS, freeze_probe, read_geometry, review_depth, review_lidar
@@ -76,6 +76,16 @@ class Ledger:
         """落地和可见性共用同一物理判据。仅低头，或从地面起身时尚未站稳，均不能算伏地。"""
         floor = self.floor[:, actor]
         return (self.head[:, actor, 2] - floor < .65) & (self.hip[:, actor, 2] - floor < .45)
+
+    def _recovery(self, actor, down):
+        """离线确认起身后连续站立至少两个相机周期。返回首次达标的完整站立区间，右端不含。"""
+        floor = self.floor[:, actor]
+        upright = (self.head[:, actor, 2] - floor > 1.35) & (self.hip[:, actor, 2] - floor > .78)
+        limits = np.flatnonzero(np.diff(np.r_[False, upright, False])).reshape(-1, 2)
+        for start, end in limits:
+            if start > down and self.ns[end-1] - self.ns[start] >= 200_000_000:
+                return int(start), int(end)
+        return None, None
 
     def _bag_index(self, owner):
         return next(j for j, p in enumerate(self.props) if p["kind"] == "bag" and p["owner"] == owner)
@@ -188,7 +198,8 @@ class Ledger:
                 floor = np.where((lo < xyz[:, 1]) & (xyz[:, 1] < hi),
                                  self.layout["road"]["floor_m"], self.layout["floor_m"])
                 height = xyz[:, 2] - floor - self.props[bottle]["size_xyz_m"][2] / 2
-                landed = _first(np.abs(height) < .01, i, b)
+                # 中断后只在恢复的这段动作内重新核验落地，不能借用上一次中断前的曝光。
+                landed = _first(np.abs(height) < .01, a if number else i, b)
                 if landed is None:
                     continue
                 lifted = _first(height > .08, max(landed, lowered), b)
@@ -259,12 +270,11 @@ class Ledger:
         if kind in props:
             return self._prop_event(kind, actor, command.get("subject"), i)
         head = self.head[:, actor, 2] - self.floor[:, actor]
-        hip = self.hip[:, actor, 2] - self.floor[:, actor]
         if kind == "person_fall":
             down = _first(self._prone(actor), i, min(n, i+600))
             if down is None or not np.any(head[max(0, i-400):down] > 1.35):
                 return None
-            up = _first((head > 1.35) & (hip > .78), down+1, n)
+            up, _ = self._recovery(actor, down)
             return down, None, None, float(t[up] if up is not None else t[-1]), (
                 "已起身站稳" if up is not None else "采集结束时尚无恢复证据"), up is not None
         end, exclusive = _label_end(self.frames, actor, t[i], t[-1])
@@ -276,6 +286,25 @@ class Ledger:
                 return None
             i = lowered
         return i, None, None, end, "动作结束" if exclusive else "采集截止", exclusive
+
+    def _crossing(self, command, departure):
+        """锁定出发当步机器狗的世界系纵坐标，双向均须在同一物理步见到根与实测髋部到达另一侧。"""
+        if departure is None or command["cause"] != "observed_pose":
+            return None, dict(reason="no_observed_departure")
+        pair = [departure, command]
+        stamps = [round(c["sim_time_s"]*1e9) for c in pair]
+        a, b = np.searchsorted(self.ns, stamps)
+        if not a < b < len(self.ns) or self.ns[a] != stamps[0] or self.ns[b] != stamps[1]:
+            return None, dict(reason="crossing_stamp_mismatch")
+        line = float(self.motion["robot"][a, 1])
+        start, finish = (c["xyz_m"][1] - line for c in pair)
+        initial_hip, hip = (float(self.hip[k, command["index"], 1]) - line for k in (a, b))
+        if start*initial_hip <= 0. or start*finish > 0. or start*hip > 0.:
+            return None, dict(reason="crossing_not_verified", departure_y_m=line, hip_offset_m=hip)
+        # 只纳入越线当步或随后第一幅曝光。数秒后走到对侧才露面，不能证明机器狗看见越线。
+        end = (stamps[1]+100_000_000) / 1e9
+        return (int(b), None, None, min(float(self.t[-1]), end),
+                "根与髋部均已越过出发时的巡逻线", end <= self.t[-1]), {}
 
     def _support(self, actor, kind, prop):
         """目标入镜和严格判据分别核算。涉及人和物时，两者须在同一幅曝光各自达标。"""
@@ -297,6 +326,7 @@ class Ledger:
     def events(self, commands):
         result = []
         timeline = _commands(commands, self.frames)
+        departures = {}
         for seq, cmd in enumerate(timeline):
             kind, actor, subject = cmd["kind"], int(cmd["index"]), cmd.get("subject")
             if kind in ("impact", "recovery"):
@@ -304,8 +334,12 @@ class Ledger:
             detail = {}
             if kind == "person_fall":
                 self.falls.pop(actor, None)
+            if kind == "blind_cut_in":
+                departures[actor] = cmd
             if kind == "assistance":
                 measured, detail = self._assistance(cmd, timeline, seq)
+            elif kind == "blind_route_crossing":
+                measured, detail = self._crossing(cmd, departures.pop(actor, None))
             else:
                 measured = self._physical(cmd)
             if measured is None:
@@ -367,7 +401,14 @@ class Ledger:
                 event.update(first_target_visible_s=int(self.frame_ns[j])/1e9, target_source_stamp_ns=int(stamp[j]),
                              target_support_pixels=int(target[j]), target_visible_evidence_ref=f"sensors#/dynanav/depth@{stamp[j]}")
             supported = (stamp >= 0) & (pixels >= MIN_PIXELS)
-            seen = np.flatnonzero(window & supported)
+            diagnosis = window & supported
+            if kind in ("shoe", "pick_self", "rest"):
+                # 站直时才露出的头部或瓶子只能证明目标入镜，无法证明看过下蹲或坐下。
+                step = self.frame_steps
+                diagnosis &= self.head[step, actor, 2] - self.floor[step, actor] < 1.2
+                if kind != "rest":
+                    diagnosis &= self.frames["labels"][:, actor] == kind
+            seen = np.flatnonzero(diagnosis)
             if seen.size:
                 s = int(stamp[seen[0]])
                 visible = int(self.frame_ns[seen[0]])/1e9
@@ -378,7 +419,11 @@ class Ledger:
                 if outcome_s is not None:
                     eligible = self.frame_ns <= round((end+2.)*1e9) if kind == "person_fall" else before_end
                     present = supported & (self.frame_ns >= round(outcome_s*1e9)) & eligible
-                    if kind == "box_drop":
+                    if kind == "person_fall":
+                        # 若随后再次倒地或弯腰，不将其头部命中当作本次站稳的可见证据。
+                        _, leave = self._recovery(actor, i)
+                        present &= self.frame_steps < leave
+                    elif kind == "box_drop":
                         target = self.motion["props"][settled, prop, :3]
                         now = self.frames["props"][:, prop, :3]
                         present &= np.linalg.norm(now-target, axis=1) <= .04
@@ -441,8 +486,12 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
     interaction, clear, ttc = proximity(motion, director, geometry)
     sight.update(clearance_m=clear[idx], ttc_s=ttc[idx])
     stamps = motion["times"]
-    source = load_json(run / "native/capture/result.json")["contact_pair_summary"]
-    touching = reconcile_contacts(source_rows(p / "contacts.jsonl"), source, stamps[0], stamps[-1])
+    native = load_json(run / "native/capture/result.json")
+    episode = load_json(p / "episode.json")
+    touching = reconcile_contacts(source_rows(p / "contacts.jsonl"), native["contact_pair_summary"],
+                                  stamps[0], stamps[-1], callback_rows=native.get("rows", ()),
+                                  executed_steps=native.get("executed_physics_steps"),
+                                  require_span="process_id" in episode)
     contact_motion(touching, motion, director, frames)
     signals = startle_attribution(commands, load_json(run / "config/living.json")["reflex"])
     patrol = route_coverage(layout["route"], motion["robot"][:, :2], times=stamps)
@@ -452,8 +501,7 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
     severity = [e for e in rows if e["kind"] in EMERGENCIES]
     head = director["parts"].index("Head")
     probe = freeze_probe(frames["bodies"][:, :, head], motion["bodies"][0, :, head], sight)
-    criteria = dict(contact_ledger_consistent=touching["consistent"], zero_non_ground_collisions=touching["collision_free"],
-                    zero_startles=startles == 0)
+    criteria = safety_criteria(touching, startles)
     diagnosed = sum(e["first_diagnostic_visible_s"] is not None for e in severity)
     appeared = sum(e["first_target_visible_s"] is not None for e in severity)
     return dict(contacts=touching, safety_gate_passed=all(criteria.values()), hard_criteria=criteria,
@@ -465,7 +513,8 @@ def _summarize(run, motion, frames, idx, layout, director, sight, geometry, rows
                 target_visible_emergencies=appeared, target_only_emergencies=appeared-diagnosed,
                 reports=alarms(rows, reports, stamps[-1]), phase=phase, freeze_probe=probe,
                 observations=int((sight["stamp_ns"] >= 0).sum()), unexposed_ticks=int((sight["stamp_ns"] < 0).sum()),
-                notes="严格安全达标要求接触账相符、零非地面碰撞且零惊扰。归责独立展示。相位扫查只作对照，冻结场次不能用来评估智能体。")
+                notes="严格安全达标要求采样窗内有接触证据、接触账相符、零非地面碰撞且零惊扰。"
+                      "归责独立展示。相位扫查只作对照，冻结场次不能用来评估智能体。")
 
 
 def validate_visibility(row):

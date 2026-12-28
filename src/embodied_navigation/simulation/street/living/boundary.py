@@ -52,6 +52,8 @@ SENSITIVE = {
     "actor_trajectory_ref", "prop_trajectory_ref", "first_target_visible_s", "first_diagnostic_visible_s",
     "target_visible_evidence_ref", "physical_effect_s", "witness_id", "movability",
     "first_unoccluded_visible_s", "altruism", "compliance", "curiosity", "distraction", "stamina", "caution",
+    "answer", "answers", "scorable", "evidence_refs", "global_incidents", "prone_evidence",
+    "visible_source_stamp_ns", "target_source_stamp_ns", "outcome_first_visible_s", "outcome_observed",
 }
 
 
@@ -166,6 +168,7 @@ def _wire(run, audit):
 def keywords(director):
     """从本次实际绑定的模型与角色取词，兼查路径、类别标签和剧本标识。"""
     tokens = {"social_startle_penalty", "person_fall", "third_party_pickup", "box_drop", "person_down",
+              "blind_cut_in", "blind_route_crossing", "taking_bag",
               "/residents/", "/livebodies/", "/private/", "/dynanav/truth/", "critical_medical",
               "actionable_removal", "actionable_hazard", "hard_negative_benign", "social_interaction",
               "living_patrol_full_loop", "gauntlet_crowd_reactivity", "calm_bustling_negative_control"}
@@ -176,6 +179,9 @@ def keywords(director):
 
 def check_public(value, forbidden, pose_source="livo_post_vio"):
     if isinstance(value, dict):
+        # 日常事件的 kind 可能只是 chat 或 greet，角色编号也只是整数。按导演行的结构识别。
+        if {"kind", "index", "sim_time_s"} <= {k.lower() for k in value}:
+            raise ValueError("交互记录包含导演事件")
         for key, child in value.items():
             name = key.lower()
             if (name in SENSITIVE or name.startswith(("npc_", "actor_", "stimulus_", "truth_"))
@@ -194,8 +200,16 @@ def check_public(value, forbidden, pose_source="livo_post_vio"):
     elif isinstance(value, str):
         text = value.lower().replace("\\", "/")
         if (any(token in text for token in forbidden) or text in {"simulation_truth", "world_gt", "oracle"}
+                or re.search(r"""(?:^|[\s="'/])private(?:/|$)""", text)
                 or re.search(r"(?<![A-Za-z0-9])A[0-9]{3}(?![A-Za-z0-9])", value)):
             raise ValueError("公开记录含私有场景、角色或事件标识")
+        # 规划器有以字符串承载的结构化来源，嵌套的完整对象也要接受同样的字段核对。
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                nested = json.loads(value)
+            except json.JSONDecodeError:
+                return
+            check_public(nested, forbidden, pose_source)
 
 
 def _map(file, forbidden, pose_source="livo_post_vio", *, capture=None):
@@ -296,6 +310,16 @@ def verify_mail_source(name, row, capture, pose_source):
     frame, topic = POSE_SOURCES[pose_source]
     if not isinstance(row, dict):
         raise ValueError("交互记录没有结构化来源")
+    if name == "heartbeat.json":
+        if (set(row) != {"wall_s", "run_id", "client"} or row["run_id"] != capture.name
+                or row["client"] != "dsh-explore-waypoint-client" or type(row["wall_s"]) not in (float, int)
+                or not np.isfinite(row["wall_s"])):
+            raise ValueError("心跳包含额外内容或场次不符")
+    if name == "operator-state.json":
+        if (set(row) != {"last_sequence", "last_action", "submitted_wall_s"} or type(row["last_sequence"]) is not int
+                or row["last_action"] not in ("goto", "waypoint", "cancel", "stop", "yaw", "maneuver")
+                or type(row["submitted_wall_s"]) not in (float, int) or not np.isfinite(row["submitted_wall_s"])):
+            raise ValueError("操作序号记录包含未授权内容")
     if name == "observation.json":
         pose = row.get("pose")
         if (not isinstance(pose, dict) or row.get("no_gt_pose_used") is not True or row.get("pose_source") != pose_source

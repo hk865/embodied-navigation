@@ -12,11 +12,35 @@ from embodied_navigation.common.runtime_io import load_json, sha256_file
 from embodied_navigation.simulation.dynanav.capture.lidar import OUSTER_DTYPE
 from ..native_curation import camera_views, image_index, native_depth_pairs
 from ..rtx_audit import LIDAR, message_stamp_ns, source_rows
-from ..storefront_review import observed_surface
+from ..storefront_review import observed_surface, surface_matches
 
 
 OFFSETS = np.arange(-30, 31, dtype=int)
 MIN_PIXELS = 25
+SURFACE_KEYS = ("actor_pixels", "head_pixels", "prop_pixels", "sign_pixels")
+
+
+def resolve_surface_support(matches, pixel_count):
+    """同一深度像素只能证明一个实体。前后表面都落在深度容差内时只留最近者，同深异物均弃用。"""
+    nearest = np.full(pixel_count, np.inf)
+    for pixels, z in matches.values():
+        np.minimum.at(nearest, pixels, z)
+    # 同一头部也在全身点集中。两个投影仅有浮点舍入差异，不应当作两个实体互相遮挡。
+    owners = np.zeros(pixel_count, np.int32)
+    ids, candidates, raw = {}, {}, {}
+    for key, (pixels, z) in matches.items():
+        region, index = key
+        identity = ("actor_pixels" if region == "head_pixels" else region, index)
+        entity = ids.setdefault(identity, len(ids) + 1)
+        front = z <= nearest[pixels] + 1.e-6
+        unique = np.unique(pixels[front])
+        raw[key] = len(unique) if front.all() else len(np.unique(pixels))
+        previous = owners[unique]
+        owners[unique] = np.where((previous == 0) | (previous == entity), entity, -1)
+        candidates[key] = entity, unique
+    accepted = {key: int(np.count_nonzero(owners[pixels] == entity))
+                for key, (entity, pixels) in candidates.items()}
+    return raw, accepted
 
 
 @dataclass(frozen=True)
@@ -116,6 +140,7 @@ def review_depth(run, frames, motion, director, surfaces):
            (("actor_pixels", len(models)), ("head_pixels", len(models)), ("sign_pixels", len(targets)),
             ("prop_pixels", len(objects)), ("clear_pixels", len(objects)))}
     out.update(times=frames["times"], stamp_ns=np.full(n, -1, np.int64))
+    out.update({"raw_" + key: np.zeros_like(out[key]) for key in SURFACE_KEYS})
     sweep = np.zeros_like(OFFSETS)
     subjects, windows = set(), 0
     out["initial_head_pixels"] = np.zeros_like(out["head_pixels"])
@@ -127,24 +152,30 @@ def review_depth(run, frames, motion, director, surfaces):
         if out["stamp_ns"][t] != -1:
             raise ValueError("多次曝光映射到同一物理时刻")
         out["stamp_ns"][t] = stamp
+        matches = {}
         for j, poses in enumerate(motion["bodies"][i]):
             if _in_view(heads[0, j, :3], .29, view, camera, depth.shape):
                 out["initial_head_pixels"][t, j] = observed_surface(initial[j], view, camera, depth)
             if not _in_view(poses[hip, :3], 1.8, view, camera, depth.shape):
                 continue
             layers = surfaces[models[j]]
-            out["actor_pixels"][t, j] = observed_surface(_character(layers, poses), view, camera, depth)
-            out["head_pixels"][t, j] = observed_surface(rigid(layers.head, poses[head]), view, camera, depth)
+            matches["actor_pixels", j] = surface_matches(_character(layers, poses), view, camera, depth)
+            matches["head_pixels", j] = surface_matches(rigid(layers.head, poses[head]), view, camera, depth)
         for j, points in enumerate(objects):
             world = rigid(points, motion["props"][i, j])
-            out["prop_pixels"][t, j] = observed_surface(world, view, camera, depth)
+            matches["prop_pixels", j] = surface_matches(world, view, camera, depth)
             if j in reference:
                 out["clear_pixels"][t, j] = cleared_pixels(reference[j], view, camera, depth)
         camera_y = -float(view[3, :3] @ view[1, :3])
         for j, points in enumerate(targets):
             sign = director["signs"][j]
             if (camera_y - sign["xyz_m"][1]) * sign.get("normal_y", 1) > 0:
-                out["sign_pixels"][t, j] = observed_surface(points, view, camera, depth)
+                matches["sign_pixels", j] = surface_matches(points, view, camera, depth)
+        raw, accepted = resolve_surface_support(matches, depth.size)
+        for key, count in accepted.items():
+            region, j = key
+            out["raw_" + region][t, j] = raw[key]
+            out[region][t, j] = count
         # 均匀抽取最多约一百六十帧。所有偏移用同一组曝光与人体，不挪动任何消息。
         if seq % max(1, (len(views)+159)//160):
             continue
@@ -157,7 +188,24 @@ def review_depth(run, frames, motion, director, surfaces):
                 break
     if set(int(s) for s in out["stamp_ns"] if s >= 0) != views.keys() or not views:
         raise ValueError("深度、相机姿态与封存曝光不一一对应")
-    return out, _sweep(sweep, windows, len(subjects))
+    report = _sweep(sweep, windows, len(subjects))
+    report["surface_evidence"] = surface_evidence(out)
+    return out, report
+
+
+def surface_evidence(sight):
+    """旧版仅累计每个对象的命中数，不能反推出其与其它物体重合的像素。"""
+    if not all("raw_" + k in sight for k in SURFACE_KEYS):
+        return dict(status="not_recorded", counts=None)
+    counts = {}
+    for name in SURFACE_KEYS:
+        raw, accepted = sight["raw_" + name], sight[name]
+        counts[name] = dict(raw=int(raw.sum()), accepted=int(accepted.sum()),
+                            excluded=int((raw-accepted).sum()),
+                            no_longer_supported=int(np.count_nonzero((raw >= MIN_PIXELS) & (accepted < MIN_PIXELS))))
+    return dict(status="checked", counts=counts,
+                definition="同帧实测深度容差两厘米，已采样的人、道具及招牌按像素只认最近实体，"
+                           "一微米内异物同深不计。头部包含在人体内，不能相加。未建模表面无法判定实例归属。")
 
 
 def freeze_probe(heads, initial, sight):
@@ -165,7 +213,8 @@ def freeze_probe(heads, initial, sight):
     moved = np.linalg.norm(heads[..., :3] - initial[None, :, :3], axis=-1) >= .8
     valid = moved & (sight["stamp_ns"][:, None] >= 0)
     before = sight["initial_head_pixels"][valid]
-    now = sight["head_pixels"][valid]
+    # 冻结检测是原位与实时位置的单目标对照，二者应共用排歧前的几何口径。
+    now = sight.get("raw_head_pixels", sight["head_pixels"])[valid]
     fixed, live = (before >= MIN_PIXELS).sum(), (now >= MIN_PIXELS).sum()
     return dict(moving_actor_exposures=int(valid.sum()), static_first_step_head_pixels=int(before.sum()),
                 same_tick_head_pixels=int(now.sum()), static_support_ge25=int(fixed), same_tick_support_ge25=int(live),

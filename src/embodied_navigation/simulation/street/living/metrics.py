@@ -109,17 +109,21 @@ def contacts(rows, start, end):
     """同物体断开四十个物理步以上才另起一段。非足端触地另列，不混入非地面碰撞。"""
     recent, episodes = {}, []
     ground = nonfoot = external = self_pairs = before = after = 0
-    total = 0
+    total = sampled = 0
+    first_sample = last_sample = None
+    max_gap = 0.
     headers, first_by_kind = Counter(), {}
     first_pair = None
     for j, row in enumerate(rows):
         total += 1
         s = row["sim_time_s"]
+        if not math.isfinite(s):
+            raise ValueError("接触时戳不是有限物理秒")
         if s < start - 1e-8:
             before += 1
         elif s > end + 1e-8:
             after += 1
-        if not row["contacts"]:
+        if row["contacts"] <= 0:
             raise ValueError("接触账本出现空接触头")
         is_robot = [a.startswith("/World/Go2/") or p.startswith("/World/Go2/")
                     for a, p in zip(row["actors"], row["paths"])]
@@ -136,6 +140,13 @@ def contacts(rows, start, end):
         if kind == "self":
             self_pairs += 1
             continue
+        if start-1e-8 <= s <= end+1e-8:
+            # 只有采样窗内真实发生的本体与场景正接触能说明报告源在工作。
+            sampled += 1
+            if first_sample is None:
+                first_sample = s
+            max_gap = max(max_gap, s - (start if last_sample is None else last_sample))
+            last_sample = s
         if kind == "ground":
             ground += 1
             if not (robot.endswith("/sphere") and row["actors"][1-i].endswith("_calf")):
@@ -158,6 +169,8 @@ def contacts(rows, start, end):
                 collision_counts_by_kind=dict(Counter(e["kind"] for e in episodes)),
                 headers=total, non_ground_headers=external, support_headers=ground,
                 non_foot_support_headers=nonfoot, self_headers=self_pairs,
+                sampled_scene_headers=sampled, first_scene_sample_s=first_sample, last_scene_sample_s=last_sample,
+                max_scene_silence_s=max(max_gap, end - (start if last_sample is None else last_sample)),
                 before_sampling_headers=before, after_sampling_headers=after, merge_gap_s=.2)
 
 
@@ -275,7 +288,57 @@ def proximity(samples, director, geometry):
     return assessment, clear, ttc
 
 
-def reconcile_contacts(rows, summary, start, end):
+def callback_evidence(rows, start, end):
+    """原生收据只保留末段物理步。未记录计数的旧场次不能宣称已复核该段的回调进度。"""
+    samples = [(row["time_s"], row.get("contact_callback_count")) for row in rows
+               if "time_s" in row and start-1e-8 <= row["time_s"] <= end+1e-8]
+    recorded = [(s, count) for s, count in samples if count is not None]
+    result = dict(status="not_recorded", steps=len(samples), recorded_steps=len(recorded),
+                  first_s=None, last_s=None, increments=None)
+    if not recorded:
+        return result
+    result.update(first_s=recorded[0][0], last_s=recorded[-1][0])
+    # 收据按物理步保留末段。截断的早期递增序列不能替代终止前的真实回调。
+    if (len(recorded) != len(rows) or abs(recorded[-1][0]-end) > 1.e-8
+            or any(type(count) is not int or count < 0 for _, count in recorded)
+            or any(abs(b-a-.005) > 1.e-8 or i > j for (a, i), (b, j) in zip(recorded, recorded[1:]))):
+        return dict(result, status="invalid")
+    increments = recorded[-1][1] - recorded[0][1]
+    status = "insufficient" if len(recorded) < 2 else "active" if increments > 0 else "silent"
+    return dict(result, status=status, increments=increments)
+
+
+def callback_span(summary, tail, executed_steps, required):
+    """计数零号为采样前的累计值。按一至末步统计正增量与最长静默段，短暂无接触允许零增量。"""
+    counts = summary.get("callback_counts")
+    result = dict(required=required, expected_steps=executed_steps, recorded_steps=None,
+                  first_active_step=None, last_active_step=None, active_steps=None, silent_steps=None,
+                  max_silent_steps=None, max_silent_s=None, increments=None, matches_tail=None)
+    if "callback_counts" not in summary:
+        return dict(result, status="missing" if required else "not_recorded")
+    if not isinstance(counts, list) or type(executed_steps) is not int or executed_steps <= 0:
+        return dict(result, status="invalid", reason="step_contract")
+    result["recorded_steps"] = len(counts) - 1
+    if len(counts) != executed_steps + 1:
+        return dict(result, status="invalid", reason="step_count")
+    if (any(type(n) is not int or n < 0 for n in counts)
+            or any(a > b for a, b in zip(counts, counts[1:]))):
+        return dict(result, status="invalid", reason="counter_order")
+    active = np.flatnonzero(np.diff(counts) > 0) + 1
+    silence = int(np.max(np.diff(np.r_[0, active, executed_steps+1])) - 1)
+    result.update(increments=counts[-1]-counts[0], active_steps=len(active), silent_steps=executed_steps-len(active),
+                  max_silent_steps=silence, max_silent_s=silence/200.)
+    if active.size:
+        result.update(first_active_step=int(active[0]), last_active_step=int(active[-1]))
+    if tail:
+        result["matches_tail"] = (len(tail) <= executed_steps and
+                                  [r.get("contact_callback_count") for r in tail] == counts[-len(tail):])
+        if not result["matches_tail"]:
+            return dict(result, status="invalid", reason="tail_mismatch")
+    return dict(result, status="active" if active.size else "silent")
+
+
+def reconcile_contacts(rows, summary, start, end, *, callback_rows=(), executed_steps=None, require_span=False):
     """把原生全时段接触与本次逐步账本按同一物理窗复核，不把启动期落地算成采样丢失。"""
     report = contacts(rows, start, end)
     before = [r for r in summary["pairs"] if r["last_physics_s"] < start - 1e-8]
@@ -294,7 +357,27 @@ def reconcile_contacts(rows, summary, start, end):
                   full_span_non_ground=external, unexplained_difference=delta-pre-tail,
                   consistent=not summary["pair_evictions"] and delta == pre+tail and
                   expected == report["non_ground_headers"])
+    # 两份账本共用一个回调。静默时二者仍会相符，不能据此宣布零碰撞。
+    tail_check = callback_evidence(callback_rows, start, end)
+    span = callback_span(summary, callback_rows, executed_steps, require_span)
+    if span["status"] == "active" and executed_steps != round((end-start)*200)+1:
+        span.update(status="invalid", reason="physics_window")
+    available = (report["sampled_scene_headers"] > 0 and tail_check["status"] == "active"
+                 and span["status"] in ("active", "not_recorded"))
+    report.update(callback_tail=tail_check, callback_span=span, evidence_available=available,
+                  collision_verdict="collision" if report["collision_count"] else
+                  "clear" if available and report["consistent"] else "unverified",
+                  evidence_scope="采样窗内需有本体与场景正接触，原生末段回调须递增。"
+                                 "有进程标识的场次还须提供逐步计数，首末有效步从一开始。"
+                                 "允许离地期间局部零增量，旧场次缺全程计数单列。")
     return report
+
+
+def safety_criteria(touching, startles):
+    """证据可用、账本对得上、零物理碰撞及零惊扰分别裁定。空账不能替代有效的阴性结果。"""
+    return dict(contact_evidence_available=touching["evidence_available"],
+                contact_ledger_consistent=touching["consistent"], zero_non_ground_collisions=touching["collision_free"],
+                zero_startles=startles == 0)
 
 
 def startle_attribution(commands, reflex):

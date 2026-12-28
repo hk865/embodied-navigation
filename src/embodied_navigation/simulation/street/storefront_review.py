@@ -9,8 +9,8 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json
 from .curation import outdoor_event, validate_event
 
 
-def observed_surface(points, world_to_camera, camera, depth):
-    """投影参与渲染的真实顶点，按像素去重。仅统计正深度且与渲染结果相差不超过两厘米的点。"""
+def surface_matches(points, world_to_camera, camera, depth):
+    """返回与实测深度相差不超过两厘米的像素序号和模型深度。保留重合点供多物体遮挡复核。"""
     xyz = points @ world_to_camera[:3, :3] + world_to_camera[3, :3]
     xyz *= [1, -1, -1]
     xyz = xyz[xyz[:, 2] > 0.05]
@@ -18,8 +18,15 @@ def observed_surface(points, world_to_camera, camera, depth):
     height, width = depth.shape
     ok = (u >= 0) & (u < width) & (v >= 0) & (v < height)
     u, v = u[ok], v[ok]
-    match = np.abs(depth[v, u] - xyz[ok, 2]) <= 0.02
-    return len(np.unique(v[match] * width + u[match]))
+    z = xyz[ok, 2]
+    match = np.abs(depth[v, u] - z) <= 0.02
+    return v[match] * width + u[match], z[match]
+
+
+def observed_surface(points, world_to_camera, camera, depth):
+    """单物体观测沿用逐像素去重计数。"""
+    pixels, _ = surface_matches(points, world_to_camera, camera, depth)
+    return len(np.unique(pixels))
 
 
 def events(stamps, cfg, tracks, counts, *, native_images=None):
