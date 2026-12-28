@@ -281,6 +281,15 @@ class Ledger:
             return down, None, None, float(t[up] if up is not None else t[-1]), (
                 "已起身站稳" if up is not None else "采集结束时尚无恢复证据"), up is not None
         end, exclusive = _label_end(self.frames, actor, t[i], t[-1])
+        if kind in ("assert_right_of_way", "witness_bypass"):
+            # 这两种声明不一定切换动作。继续赶路或等候不能把一次决定的可见期延长到下个路口。
+            # 仅在绕行已经落实为持续动作时沿用该动作的真实窗口。其余只采信当步或随后首幅曝光。
+            frame = int(np.searchsorted(self.frame_ns, self.ns[i]))
+            detour = (kind == "witness_bypass" and frame < len(self.frame_ns)
+                      and self.frames["labels"][frame, actor] == "detour")
+            if not detour:
+                stop = (int(self.ns[i])+100_000_000) / 1e9
+                return i, None, None, min(float(t[-1]), stop), "仅确认本次决策脉冲", stop <= t[-1]
         if kind in ("shoe", "pick_self"):
             return self._micro(command, i, head)
         if kind == "rest":
