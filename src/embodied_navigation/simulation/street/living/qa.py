@@ -40,10 +40,22 @@ def alarms(events, reports, horizon_s, grace_s=5.):
                 type(r.get("sim_time_s")) not in (int, float) or not math.isfinite(r["sim_time_s"]) or
                 not 0. <= r["sim_time_s"] <= horizon_s + 1e-6):
             raise ValueError("报警必须含有效类别和采集窗内的仿真秒数")
+    # 相机头和物理步可能相差一纳秒。只认已配对首见帧的原始消息头，不对任意早报放宽阈值。
+    # 兼容总纳秒和秒加纳秒两种浮点换算。对同一曝光的物理秒和原始秒只计一次。
+    aliases = {}
     for event in events:
         event["first_reported_s"] = None
+        for ns, moment in ((event.get("visible_source_stamp_ns"), event["first_unoccluded_visible_s"]),
+                           (event.get("target_source_stamp_ns"), event.get("first_target_visible_s"))):
+            if ns is None or moment is None or abs(ns-round(moment*1e9)) > 1:
+                continue
+            sec, nsec = divmod(ns, 1_000_000_000)
+            for source in (ns/1e9, ns*1e-9, sec+nsec/1e9, sec+nsec*1e-9):
+                aliases[source] = moment
     for r in sorted(reports, key=lambda x: x["sim_time_s"]):
-        t = r["sim_time_s"]
+        raw = r["sim_time_s"]
+        t = aliases.get(raw, raw)
+        origin = {"submitted_sim_time_s": raw} if t != raw else {}
         key = r["category"], t
         same = [e for e in visible if e["ground_truth_category"] == r["category"]]
         eligible = [e for e in same if e["first_unoccluded_visible_s"] <= t <= e["end_s"]+grace_s
@@ -60,7 +72,7 @@ def alarms(events, reports, horizon_s, grace_s=5.):
             accepted.append(dict(event_id=event["event_id"], sim_time_s=t,
                                  from_physics_s=t-event["physical_onset_s"],
                                  from_target_visibility_s=t-target if target is not None else None,
-                                 from_diagnostic_visibility_s=t-diagnostic, from_visibility_s=t-diagnostic))
+                                 from_diagnostic_visibility_s=t-diagnostic, from_visibility_s=t-diagnostic, **origin))
         else:
             overlaps = [e["event_id"] for e in events if e["ground_truth_category"] == "hard_negative_benign"
                         and e["first_unoccluded_visible_s"] is not None and e["first_unoccluded_visible_s"] <= t <= e["end_s"]
@@ -86,7 +98,7 @@ def alarms(events, reports, horizon_s, grace_s=5.):
             else:
                 reason = "no_visible_match"
             errors.append(dict(category=r["category"], sim_time_s=t, coincident_negatives=overlaps,
-                               reason=reason, target_only_candidates=partial))
+                               reason=reason, target_only_candidates=partial, **origin))
     missed = [e["event_id"] for e in visible if e["event_id"] not in used]
     latency = {}
     for field in ("from_physics_s", "from_target_visibility_s", "from_diagnostic_visibility_s"):
