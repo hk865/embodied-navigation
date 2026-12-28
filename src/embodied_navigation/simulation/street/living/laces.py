@@ -26,6 +26,18 @@ def elbow_point(shoulder, elbow, finger, goal, pole):
     return shoulder + axis*h[:, None] + transverse*radius[:, None], shoulder + axis*d[:, None]
 
 
+def reach_arm(rig, world, q, side, tip, aim, pole):
+    """绕肩肘转动整条手臂，保留原始扭转与骨长，返回前臂的世界旋转。"""
+    upper, lower = (rig.names.index(side + "_" + tag) for tag in ("Upperarm", "Forearm"))
+    shoulder, elbow, finger = (world[:, j, :3, 3] for j in (upper, lower, tip))
+    mid, end = elbow_point(shoulder, elbow, finger, aim, pole)
+    joint = Rotation.from_matrix(world[:, rig.parents[upper], :3, :3])
+    a = swing(elbow - shoulder, mid - shoulder) * Rotation.from_matrix(world[:, upper, :3, :3])
+    b = swing(finger - elbow, end - mid) * Rotation.from_matrix(world[:, lower, :3, :3])
+    q[:, upper], q[:, lower] = (joint.inv() * a).as_quat(), (a.inv() * b).as_quat()
+    return b
+
+
 def lace_clip(rig, pos, quat):
     """下蹲、收手到左脚、交叉和拉紧、起身。按原始动捕速度进出，按停留时间拉伸手部操作。"""
     frames = np.r_[np.arange(27), np.linspace(26., 35., 91)[1:-1], np.arange(35, len(pos))]
@@ -63,11 +75,7 @@ def lace_clip(rig, pos, quat):
         aim = finger + (goal - finger) * reach[:, None]
         direction = [.05, -.29, .01] if side == "L" else [.23, .09, .03]
         pole = elbow - shoulder + reach[:, None] * direction
-        mid, end = elbow_point(shoulder, elbow, finger, aim, pole)
-        joint = Rotation.from_matrix(world[:, rig.parents[upper], :3, :3])
-        a = swing(elbow - shoulder, mid - shoulder) * Rotation.from_matrix(world[:, upper, :3, :3])
-        b = swing(finger - elbow, end - mid) * Rotation.from_matrix(world[:, lower, :3, :3])
-        q[:, upper], q[:, lower] = (joint.inv() * a).as_quat(), (a.inv() * b).as_quat()
+        reach_arm(rig, world, q, side, tip, aim, pole)
         # 臂展临界处会放大毫米级动捕扰动。相邻样本按短弧平滑进出，保留触鞋时刻。
         for _ in range(4):
             arm = q[:, [upper, lower]]

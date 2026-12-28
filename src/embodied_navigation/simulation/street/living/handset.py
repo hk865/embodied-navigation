@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .kinematics import blend, transform_array
+from .laces import reach_arm
 
 
 def viewing_angle(rig, q, tag):
@@ -16,6 +17,31 @@ def viewing_angle(rig, q, tag):
     aim = Rotation.from_euler("ZYZ", [yaw, down, -np.pi/2])
     local = (parent.inv() * aim).as_quat()
     q[:, wrist] = blend(q[:, wrist], local, .76)
+
+
+def reading_pose(rig, walk, t, q, offset):
+    """在读屏片段里收肘。以本人的步行胸廓和双眼校准，使用同一掌心偏置反算腕位。"""
+    chest = rig.parents[rig.arms["L"][0]]
+    eyes = [rig.names.index(s + "_Eye") for s in ("L", "R")]
+    base = walk[:, chest]
+    eye = walk[:, :, :3, 3][:, eyes].mean(axis=1)
+    torso = Rotation.from_matrix(base[:, :3, :3])
+    relative = torso.inv().apply(eye - base[:, :3, 3]).mean(axis=0)
+    world = rig.world(t, q)
+    frame = Rotation.from_matrix(world[:, chest, :3, :3])
+    basis = frame * torso.mean().inv()
+    # 读屏时的自然持距短于举机取景。仰角和视线分别给定，避免将前臂与机背法线强行对齐。
+    screen = world[:, chest, :3, 3] + frame.apply(relative)
+    screen += basis.apply(Rotation.from_euler("ZY", [.24, .53]).apply([.445, 0., 0.]))
+    wrist = rig.names.index("L_Hand")
+    arm = rig.names.index("L_Upperarm")
+    aim = basis * Rotation.from_euler("ZYZ", [.24, .065, -np.pi/2])
+    held = Rotation.from_matrix(world[:, wrist, :3, :3])
+    target = Rotation.from_quat(blend(held.as_quat(), aim.as_quat(), .92))
+    reach = world[:, wrist, :3, 3] - world[:, arm, :3, 3]
+    goal = screen - target.apply(offset) + .17 * (reach - reach.mean(axis=0))
+    parent = reach_arm(rig, world, q, "L", wrist, goal, basis.apply([.03, .43, -1.]))
+    q[:, wrist] = (parent.inv() * target).as_quat()
 
 
 class HandsetGrip:

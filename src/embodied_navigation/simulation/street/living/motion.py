@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
 from .footing import can_adjust, plan_foot
-from .handset import HandsetGrip, viewing_angle
+from .handset import HandsetGrip, reading_pose, viewing_angle
 from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
 from .laces import lace_clip
 from .retreat import GuardedRetreat
@@ -152,6 +152,13 @@ class MotionBank:
         self.q = np.stack(rotations)
         index = self.ranges[self.models[0], "phone"][0] + 4
         self.handset = HandsetGrip(self.rig, self.t[:, index], self.q[:, index])
+        for i, name in enumerate(self.models):
+            start, length, _ = self.ranges[name, "walk"]
+            samples = slice(start, start + length, 4)
+            walk = self.rig.world(self.t[i, samples], self.q[i, samples])
+            start, length, _ = self.ranges[name, "phone"]
+            keys = slice(start, start + length + 1)
+            reading_pose(self.rig, walk, self.t[i, keys], self.q[i, keys], self.handset.offset[i])
         # 双手触物帧按具体骨架求工作距离，衣着和身高变化时不共用一套腕部外参。
         contact = self.ranges[self.models[0], "grip"]
         mid = contact[0] + contact[1] // 2
