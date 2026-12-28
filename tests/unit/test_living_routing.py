@@ -90,6 +90,28 @@ class ReservationTests(TestCase):
         self.assertEqual(schedule.next(p, 4., Percept()).label, "waiting")
         self.check_capacity(schedule)
 
+    def test_hospital_retries_a_distant_door_after_other_meeting_points_fill(self):
+        world = district(layout="ward")
+        schedule = world.schedule
+        leader = world.people[16]
+        leader.xy = np.array([8.84, -.57])
+        leader.next_point = "door"
+        leader.start("going", 0.)
+        schedule.unattended.update(set(world.net.points) - {"door"})
+        # 放弃阻塞路线后，先让出一轮。其余会合位仍然占用时，可重试远处的门口。
+        schedule.choose(leader, 6.1)
+        self.assertEqual(schedule.next(leader, 6.2, Percept()).label, "waiting")
+        retry = schedule.next(leader, 7., Percept())
+        self.assertEqual(retry.label, "going")
+        self.assertEqual(leader.reservation, "door")
+        self.assertGreater(np.linalg.norm(leader.xy - retry.goal), 2.2)
+        # 已到达同一目的地时仍要拒绝原地反复预约。
+        leader.xy = retry.goal
+        schedule.release(leader)
+        leader.start("waiting", 9., .8)
+        self.assertEqual(schedule.next(leader, 10., Percept()).label, "waiting")
+        self.assertFalse(leader.reservation)
+
     def test_busy_rest_point_reopens_after_recovery_but_never_closes_in_control(self):
         world = district(layout="ward")
         senior, walker = world.people[6], world.people[15]

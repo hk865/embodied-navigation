@@ -124,7 +124,8 @@ class Schedule:
             fallback = []
             for q in self.net.points.values():
                 load = len(self.slots[q.name])
-                if q.name == p.next_point or q.name in self.unattended:
+                # 所有其他会合点均满或太近时，下一个等候周期允许重新评估仍在远处的原目标。
+                if q.name in self.unattended or (q.name == p.next_point and p.phase_name != "waiting"):
                     continue
                 full = load + len(group) > q.capacity
                 if full and (p.group or self.net.bank(p.xy) * self.net.bank(q.xy) == -1):
