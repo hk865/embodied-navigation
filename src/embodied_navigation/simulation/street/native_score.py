@@ -16,6 +16,7 @@ from .livo_integrity import (
     input_evidence, matching_indices, online_proof, online_receipt, source_receipt, stage_proof,
 )
 from .livo_review import bag_index, read_estimates, verified_output
+from .living.evidence import TRUTH, verify_reference
 from .rtx_audit import IMU, POST_VIO
 
 
@@ -189,7 +190,9 @@ def score(replay: Path):
     replay.relative_to(runs)
     source, ref, audit = verified_replay_source(replay, runs)
     native = source / "native"
-    stream = native / "capture/truth_scoring_stream.jsonl"
+    stream = source / TRUTH
+    original_meta = load_json(source / "manifest.json")
+    reference = verify_reference(source, original_meta, audit)
     mount = evaluation.load_imu_in_base_from_preflight(native / "observer/preflight.json")
     calibration = replay / "config/camera.json"
     if not np.array_equal(mount, load_json(calibration)["sensor_installation"]["imu_translation_in_base"]):
@@ -205,6 +208,7 @@ def score(replay: Path):
                 fast_livo_complete_scan=True, source_go2_physics=True, same_runtime=ref["same_runtime"],
                 replay=replay.name, replay_commit=ref["commit"], replay_manifest_sha256=sha256_file(replay / "manifest.json"),
                 sensors=None, ground_truth=str(stream.relative_to(runs)), truth_sha256=sha256_file(stream),
+                physical_reference=reference,
                 calibration=str(calibration.relative_to(runs)), imu_translation_in_base=mount.tolist(),
                 clock="仿真纳秒，真值按物理步线性插值位置、球面插值姿态，前五秒仅作刚体对齐",
                 frames="原始位姿在惯导原点，评分位姿为场地坐标系下的基座，米制，无尺度拟合",
@@ -238,7 +242,7 @@ def score(replay: Path):
         if matched["comparable"] and not same_input:
             matched.update(comparable=False, reason="同源配置或惯导消费不一致，分数仅供差异诊断")
         meta["matched_comparable"] = matched["comparable"]
-        online = online_receipt(source, load_json(source / "manifest.json"))
+        online = online_receipt(source, original_meta)
         if online is not None:
             meta.update(online_estimates=online, dense_status="incomplete")
             original, proof = online_proof(source, online)

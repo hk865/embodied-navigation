@@ -261,7 +261,10 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 frames=f"估计位姿使用 {source}，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
                 report="experiments/street-game-simulation/DELIVERY.md")
     if living:
-        meta.update(online_estimates_required=True, online_estimates_complete=False)
+        from .living.evidence import TRUTH, seal
+
+        meta.update(online_estimates_required=True, online_estimates_complete=False,
+                    capture_seal_required=True, ground_truth=TRUTH)
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         private = folder / "private"
@@ -345,6 +348,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     native_os1=True, depth_published=audit["stamps"].get(DEPTH, {}).get("exact", False),
                     imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
         if living and complete:
+            meta["capture_seal"] = seal(folder)
             meta["status"] = "auditing"
             atomic_write_json(manifest, meta, ensure_ascii=False)
             meta["online_estimates_complete"] = _online_complete(folder, record_env, meta)

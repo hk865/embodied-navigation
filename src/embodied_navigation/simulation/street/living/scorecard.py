@@ -15,8 +15,9 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.project import data_root, project_root
 from ..curation import outdoor_event, validate_event
 from ..launch import check_volume, git
-from ..rtx_audit import DEPTH, audit_native_bag, source_rows
+from ..rtx_audit import DEPTH, IMU, audit_native_bag, source_rows
 from .anatomy import verify_motion
+from .evidence import SCORE_INPUTS, TRUTH, physics_reference, verify_seal
 from .posture import aid_pose, prone
 from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, safety_criteria, startle_attribution
 from .progress import execution_record
@@ -445,6 +446,7 @@ def _inputs(run):
     meta = load_json(run / "manifest.json")
     if meta["status"] != "recorded" or meta.get("director") != "private/plan.json":
         raise ValueError("只评估已封存的在线人群场次")
+    verify_seal(run, meta)
     plan, director = load_json(p / "plan.json"), load_json(p / "director.json")
     if (sha256_file(run / "district.usda") != meta["scene_sha256"] or
             sha256_file(p / "facts.json") != director["geometry_sha256"] or
@@ -461,16 +463,8 @@ def _inputs(run):
     stamps = np.rint(samples["times"] * 1e9).astype("i8")
     if len(stamps) <= 1 or not (np.diff(stamps) == 5_000_000).all():
         raise ValueError("物理步缺失或不满足二百赫兹")
-    i = 0
-    for i, row in enumerate(source_rows(capture / "truth_scoring_stream.jsonl"), 1):
-        if i > len(stamps) or int(round(row["time"]*1e9)) != stamps[i-1]:
-            raise ValueError("机器人与居民物理时钟不一致")
-        pose = samples["robot"][i-1]
-        q = np.roll(row["quat_wxyz"], -1)
-        if np.linalg.norm(row["position"]-pose[:3]) > 1e-5 or abs(1.-abs(q @ pose[3:])) > 1e-5:
-            raise ValueError("机器人姿态不属于相同物理步")
-    if i != len(stamps):
-        raise ValueError("机器人与居民记录长度不一致")
+    imu = audit["stamps"][IMU]
+    physics_reference(run / TRUTH, samples, imu, imu["expected"])
     idx = np.flatnonzero(stamps % 100_000_000 == 0)
     if any(not np.array_equal(frames[k], samples[k][idx]) for k in ("times", "bodies", "props", "robot")):
         raise ValueError("十赫兹抽样与物理步不一致")
@@ -595,12 +589,11 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
         out = p / datetime.now(timezone.utc).strftime("score-%Y%m%dT%H%M%S.%fZ")
     out.mkdir(mode=0o700)
     print(out, flush=True)
-    source = ("contacts.jsonl", "events.jsonl", "motion_samples.npz", "frames.npz", "prop_surfaces.npz",
-              "plan.json", "director.json", "facts.json", "episode.json")
     receipt = dict(status="incomplete", source_commit=meta["commit"], commit=git("rev-parse", "HEAD"),
                    branch=git("branch", "--show-current"), changes=git("status", "--porcelain", "-uall"),
                    source_bag=run.name+"/sensors", files=audit["files"], calibration=meta["calibration"],
-                   inputs={name: sha256_file(p/name) for name in source}, config=plan["inputs"],
+                   capture_sealed="capture_seal" in meta, physical_truth_sha256=sha256_file(run / TRUTH),
+                   inputs={name: sha256_file(p/name) for name in SCORE_INPUTS}, config=plan["inputs"],
                    schema_sha256=sha256_file(schema), backup=None, report="experiments/street-game-simulation/LIVING.md",
                    ground_truth=run.name+"/private/", frames="舞台世界右手米制，竖直轴向上",
                    clock="仿真秒，事件按二百赫兹物理步切窗，保留原始曝光头时戳。动作切换帧归下一动作，采集截止帧保留。",

@@ -19,6 +19,7 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.project import data_root, project_root
 from embodied_navigation.simulation.dynanav.waypoint_client import cloud_to_xyz
 from embodied_navigation.simulation.street.launch import check_volume, git
+from embodied_navigation.simulation.street.living.evidence import verify_seal
 from embodied_navigation.simulation.street.native_curation import image_index
 from embodied_navigation.simulation.street.recording import exact_groups
 from embodied_navigation.simulation.street.rtx_audit import DEPTH, LIDAR, RGB, message_stamp_ns, source_rows
@@ -95,6 +96,7 @@ def _decode(frame):
 
 def _verified(run, score):
     source = load_json(run / "manifest.json")
+    verify_seal(run, source)
     audit = load_json(run / "audit.json")
     private = run / "private"
     plan = load_json(private / "plan.json")

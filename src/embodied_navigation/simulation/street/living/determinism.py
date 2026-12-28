@@ -24,6 +24,7 @@ import scipy
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from ..launch import check_volume, git
+from .evidence import physics_reference as _clock, verify_seal
 from ..rtx_audit import IMU, source_rows
 
 
@@ -73,25 +74,6 @@ def _engine_sources(runtime, root):
              if name.startswith(prefix) and getattr(module, "__file__", None)
              and Path(module.__file__).is_relative_to(root)}
     return {str(path): sha256_file(root / path) for path in sorted(paths | {RIGID})}
-
-
-def _clock(source, archive, imu, count):
-    """先核对整条物理网格和独立读回。驱动只取已完成的上一步位姿与速度。"""
-    rows = [[r["time"], *r["position"], *r["quat_wxyz"], *r["velocity"]] for r in source_rows(source)]
-    samples = np.asarray(rows, dtype=np.float64)
-    if len(rows) != count or count != imu["received"] or not count or samples.shape != (count, 11):
-        raise ValueError("物理轨迹与惯导步数或向量维度不符")
-    ticks = np.rint(samples[:, 0] * 200).astype(np.int64)
-    if (not np.isfinite(samples).all() or not np.all(np.diff(ticks) == 1)
-            or not np.allclose(samples[:, 0], ticks / 200., atol=1e-12, rtol=0.)
-            or ticks[0] != round(imu["first_ns"] / 5e6) or ticks[-1] != round(imu["last_ns"] / 5e6)):
-        raise ValueError("封存物理步缺失、错序或偏离惯导网格")
-    if not np.array_equal(samples[:, 0], archive["times"]):
-        raise ValueError("物理采样时间与实测机身不符")
-    robot = samples[:, [1, 2, 3, 5, 6, 7, 4]].astype(np.float32)
-    if not np.array_equal(archive["robot"], robot):
-        raise ValueError("机身位姿与物理读回不符")
-    return ticks, samples
 
 
 @dataclass
@@ -399,6 +381,7 @@ def audit_determinism(source: Path, *, source_commit=None, joint_window=None):
             or meta.get("director") != "private/plan.json" or not audit.get("complete")
             or len(audit["stamps"]) != 7 or not all(item["exact"] for item in audit["stamps"].values())):
         raise ValueError("需要七路完整封存的原生人群场次")
+    sealed = verify_seal(source, meta)
     check_volume(runs, 128 * 1024**2)
     folder = runs / datetime.now(timezone.utc).strftime("living-determinism-%Y%m%dT%H%M%S.%fZ")
     folder.mkdir(mode=0o700)
@@ -406,7 +389,7 @@ def audit_determinism(source: Path, *, source_commit=None, joint_window=None):
     private.mkdir(mode=0o700)
     manifest = folder / "manifest.json"
     record = dict(status="starting", branch=git("branch", "--show-current"), commit=git("rev-parse", "HEAD"),
-                  changes=git("status", "--porcelain", "-uall"), source=source.name, source_commit=meta["commit"],
+                  changes=git("status", "--porcelain", "-uall"), source=source.name, source_commit=meta["commit"], capture_sealed=sealed,
                   source_changes=meta["changes"], source_bag=None, recorded_bag=audit["files"],
                   config="源包 config/ 及 private/plan.json", calibration="原生基座位姿与动作库米制几何",
                   ground_truth="native/capture/truth_scoring_stream.jsonl、private/motion_samples.npz",

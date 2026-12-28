@@ -18,6 +18,7 @@ from ..launch import check_volume, git
 from ..native_curation import camera_views, image_index
 from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, RGB, SCAN, compare_stamps, source_rows
 from .anatomy import quantiles
+from .evidence import verify_seal
 from .mount_audit import verify_mount
 
 
@@ -256,6 +257,7 @@ def _sealed(run):
 
 def _collect(run, meta):
     private, capture = run / "private", run / "native/capture"
+    sealed = verify_seal(run, meta)
     paths = [run / "manifest.json", run / "audit.json",
              *(private / k for k in ("episode.json", "plan.json", "frames.npz")),
              *(capture / k for k in ("result.json", "camera_frames.jsonl", "camera_render_pose.jsonl"))]
@@ -296,6 +298,7 @@ def _collect(run, meta):
                    operator_resolution_m=meta.get("operator_resolution_m"), observation_only=meta.get("observation_only"),
                    decision_hz=episode["decision_hz"], skin_queue_steps=episode["skin_queue_steps"])
     result = dict(run=run.name, source_commit=meta["commit"], source_clean=not meta["changes"],
+                  capture_sealed=sealed,
                   population=episode["population"], travel_m=episode["travel_m"], profile=profile,
                   timing=timing, sensors=sensors, gpu=gpu)
     return result, hashes, audit["files"]

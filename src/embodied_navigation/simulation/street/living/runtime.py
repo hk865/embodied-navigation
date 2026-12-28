@@ -16,6 +16,7 @@ from embodied_navigation.project import data_root
 
 from .district import assemble, geometry
 from .embodiment import Embodiment, commit_skins
+from .evidence import ledger_receipt
 from .kinematics import blend
 from .motion import Drive, MotionBank, MotionGraph
 from .perception import Robot, Visibility
@@ -167,6 +168,7 @@ class Crowd:
         self.contact_file = (self.private / "contacts.jsonl").open("w", encoding="utf-8")
         self.event_file = (self.private / "events.jsonl").open("w", encoding="utf-8")
         self.log_position = 0
+        self.contact_rows = 0
 
     def attach(self, art, root, seconds):
         self.cast.attach()
@@ -190,6 +192,7 @@ class Crowd:
             row = dict(sim_time_s=seconds, paths=paths, actors=actors, contacts=len(points),
                        max_impulse=max(float(np.linalg.norm(p.impulse)) for p in points))
             self.contact_file.write(json.dumps(row, separators=(",", ":")) + "\n")
+            self.contact_rows += 1
 
     def _flush(self):
         if len(self.world.log) > self.log_position:
@@ -274,6 +277,7 @@ class Crowd:
         self._flush()
         self.contact_file.close()
         self.event_file.close()
+        self.ledgers = ledger_receipt(self.private, (self.contact_rows, self.log_position))
 
     def close(self):
         start = time.perf_counter()
@@ -291,7 +295,7 @@ class Crowd:
         result = dict(start_s=self.start_s, end_s=self.now, wall_s=wall, physical_steps=len(self.steps),
                       decision_steps=len(self.loop_cost), frames=len(self.frames), population=self.people_count,
                       decision_hz=self.spec["decision_hz"], skin_queue_steps=self.lead, physics_hz=200,
-                      process_id=os.getpid(), costs_ms=costs, close_io_s=time.perf_counter() - start,
+                      process_id=os.getpid(), ledgers=self.ledgers, costs_ms=costs, close_io_s=time.perf_counter() - start,
                       max_target_error_m=sync["max_target_error_m"],
                       max_quat_one_minus_abs_dot=sync["max_quat_one_minus_abs_dot"],
                       motion_ms_p50_p95=[costs["plan"]["p50"], costs["plan"]["p95"]],
