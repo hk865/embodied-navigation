@@ -13,6 +13,8 @@ def main():
     parser.add_argument("boundary", type=Path, help="同场白名单核验目录")
     parser.add_argument("determinism", type=Path, help="同场居民复算目录")
     parser.add_argument("localization", type=Path, help="同场定位复播评分目录")
+    parser.add_argument("--reports", type=Path, help="原场目录外单独保存的报警原件")
+    parser.add_argument("--answers", type=Path, help="原场目录外单独保存的终局作答原件")
     out, row = verify(**vars(parser.parse_args()))
     print(out)
     print("七路消息", sum(row["sensor_counts"].values()), "停车", row["parked"],

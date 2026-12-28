@@ -450,19 +450,20 @@ def verify_mail_source(name, row, capture, pose_source):
             raise ValueError("路线不属于当前采集目录")
 
 
-def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
-    """只读当前封存场次的公开目录。没有生成的通道必须在结果中单列。"""
-    forbidden = keywords(director)
-    if pose_source not in POSE_SOURCES:
-        raise ValueError("未登记的估计位姿来源")
-    mail, absent, images = {}, [], {}
+def mail_inventory(capture):
+    """封包和验收分别盘点所有公开文件，发现补写、删改、换包或整条通道替换。"""
+    if capture.resolve() != capture:
+        raise ValueError("公开输入根目录被重定向")
+    mail, absent = {}, []
     for channel in PUBLIC:
         directory = capture / channel
         if directory.is_symlink():
             raise ValueError("公开目录重定向到未知位置")
-        if not directory.is_dir():
+        if not directory.exists():
             absent.append(channel)
             continue
+        if not directory.is_dir():
+            raise ValueError("公开通道不是目录")
         for path in sorted(directory.rglob("*")):
             rel = path.relative_to(capture)
             if path.is_symlink():
@@ -472,23 +473,40 @@ def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
             if not path.is_file():
                 raise ValueError("公开目录含未登记的子目录或设备 " + str(rel))
             mail[str(rel)] = sha256_file(path)
-            if channel != "interactive":
-                continue
-            name = str(path.relative_to(directory))
-            if name == "planner_measured_map.npz":
-                _map(path, forbidden, pose_source, capture=capture)
-            elif name == ".operator-state.lock" and path.stat().st_size == 0:
-                continue
-            elif name in MAIL or re.fullmatch(r"waypoint-inbox/[0-9]+\.json", name):
-                for row in (source_rows(path) if path.suffix == ".jsonl" else [load_json(path)]):
-                    check_public(row, forbidden, pose_source)
-                    verify_mail_source(name, row, capture, pose_source)
-            else:
-                _scan_evidence(path, name, forbidden, pose_source)
-        if channel != "interactive":
-            images[channel] = _frames(directory, photos, forbidden)
+    return mail, absent
+
+
+def require_channels(mail, absent):
     if "interactive/observation.json" not in mail or "interactive_frames" in absent:
         raise ValueError("缺少原生观测或交互静帧")
+
+
+def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
+    """只读当前封存场次的公开目录。没有生成的通道必须在结果中单列。"""
+    forbidden = keywords(director)
+    if pose_source not in POSE_SOURCES:
+        raise ValueError("未登记的估计位姿来源")
+    mail, absent = mail_inventory(capture)
+    for rel in mail:
+        channel, name = rel.split("/", 1)
+        if channel != "interactive":
+            continue
+        path = capture / rel
+        if name == "planner_measured_map.npz":
+            _map(path, forbidden, pose_source, capture=capture)
+        elif name == ".operator-state.lock" and path.stat().st_size == 0:
+            continue
+        elif name in MAIL or re.fullmatch(r"waypoint-inbox/[0-9]+\.json", name):
+            for row in (source_rows(path) if path.suffix == ".jsonl" else [load_json(path)]):
+                check_public(row, forbidden, pose_source)
+                verify_mail_source(name, row, capture, pose_source)
+        else:
+            _scan_evidence(path, name, forbidden, pose_source)
+    images = {channel: _frames(capture / channel, photos, forbidden) for channel in PUBLIC
+              if channel != "interactive" and channel not in absent}
+    require_channels(mail, absent)
+    if (mail, absent) != mail_inventory(capture):
+        raise ValueError("核验期间公开输入发生变化")
     return dict(mail_files=mail, absent=absent, verified_images=images)
 
 

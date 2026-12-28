@@ -125,6 +125,15 @@ def online_receipt(run, meta):
     return receipt
 
 
+def verified_camera_ticks(native):
+    """逐条验证同步日志，返回含启动期的原生相机纳秒序列。"""
+    observer = native / "observer"
+    source = [round(row["published_time"]*1.e9) for row in source_rows(native / "capture/camera_frames.jsonl")]
+    if [row[0] for row in sync_details(observer / "runner.log")] != source[1:]:
+        raise ValueError("前端同步记录不覆盖原生图像序列")
+    return source
+
+
 def online_proof(run, receipt):
     """停机后独立只读检查旁录，直接比较前端与后端输入，不读取机器人导航所选的话题。"""
     private, native = run / "private", run / "native"
@@ -134,9 +143,7 @@ def online_proof(run, receipt):
     proof = stage_proof(observer, estimates)
     if not drained(load_json(observer / "fastlivo_debug/pipeline_v19_summary.json")):
         raise ValueError("原生前端未完整排空")
-    source = [round(row["published_time"]*1.e9) for row in source_rows(native / "capture/camera_frames.jsonl")]
-    if [row[0] for row in sync_details(observer / "runner.log")] != source[1:]:
-        raise ValueError("前端同步记录不覆盖原生图像序列")
+    verified_camera_ticks(native)
     archive = native / "map/map.json"
     keyframes = load_json(archive)["keyframes"]
     stamps = [f["stamp_ns"] for f in keyframes]

@@ -6,10 +6,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import numpy as np
+
 from embodied_navigation.common.runtime_io import sha256_file
 from embodied_navigation.simulation.street.living.verification import (
-    verify_files, read_receipt, score_directory, precision, summarize,
+    verify_files, read_receipt, score_directory, precision, summarize, verify_ports, verify_submission,
 )
+from embodied_navigation.simulation.street.living.verification_records import check_series, verify_shots
+from embodied_navigation.simulation.street.rtx_audit import RGB, DEPTH, LIDAR
 
 
 def sample(shift=.0, turn=.0, raw_shift=.0, raw_turn=.0):
@@ -113,6 +117,101 @@ class ReceiptTests(unittest.TestCase):
         self.assertIsNone(row["observations"]["false_positives"])
         self.assertFalse(row["observations"]["complete_in_order"])
         self.assertEqual(row["observations"]["coverage"], .2)
+        meta.update(changes="")
+        det.update(source_clean=True, archived=False, changes="本地修改", commit="ab")
+        self.assertFalse(summarize(*args)["fixed_input_exact"])
+        det.update(archived=True)
+        self.assertTrue(summarize(*args)["fixed_input_exact"])
+        meta.update(changes="本地修改")
+        self.assertFalse(summarize(*args)["fixed_input_exact"])
         card["safety_gate_passed"] = True
         with self.assertRaises(ValueError):
             summarize(*args)
+
+    def test_recheck_public_inventory_including_missing_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp).resolve()
+            capture = run / "native/capture"
+            files = ("interactive/observation.json", "interactive_frames/a.png")
+            for rel in files:
+                path = capture / rel
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"1")
+            public = dict(mail_files={k: sha256_file(capture / k) for k in files}, pose_source="estimate",
+                          absent=["interactive_ring"], topics={RGB: 1}, egoview=dict(enabled=False))
+            args = run, public, "estimate", {RGB: 1}
+            verify_ports(*args)
+            for change in ("link", "replace", "add", "missing"):
+                target = path if change != "add" else path.parent / "extra.png"
+                target.unlink(missing_ok=True)
+                if change == "link":
+                    target.symlink_to(capture / files[0])
+                elif change != "missing":
+                    target.write_bytes(b"2")
+                with self.assertRaises(ValueError):
+                    verify_ports(*args)
+                target.unlink(missing_ok=True)
+                path.write_bytes(b"1")
+            ring = capture / "interactive_ring"
+            ring.mkdir()
+            with self.assertRaises(ValueError):
+                verify_ports(*args)
+            ring.rmdir()
+            ego = run / "measured/egoview"
+            (ego / "samples").mkdir(parents=True)
+            names = ("summary.json", "latest.json", "samples/101.npz")
+            for key in names:
+                (ego / key).write_bytes(b"1")
+            with self.assertRaises(ValueError):
+                verify_ports(*args)
+            public["egoview"] = dict(enabled=True, files={key: sha256_file(ego / key) for key in names})
+            verify_ports(*args)
+            (ego / names[-1]).write_bytes(b"0")
+            with self.assertRaises(ValueError):
+                verify_ports(*args)
+
+    def test_submitted_bytes_must_match_no_implicit_private_or_other_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp).resolve() / "scene"
+            (run / "private").mkdir(parents=True)
+            verify_submission(run, {"reproduce": []}, False, "reports")
+            for key, content in (("reports", "[]"), ("answers", "{}")):
+                current = run / (key + ".json")
+                current.write_text(content)
+                recorded = {"reproduce": ["--" + key, str(current)], key + "_sha256": sha256_file(current)}
+                verify_submission(run, recorded, True, key)
+                with self.assertRaises(ValueError):
+                    verify_submission(run, recorded, False, key)
+                current.write_text(content + " ")
+                with self.assertRaises(ValueError):
+                    verify_submission(run, recorded, True, key)
+                for path in (run / "private" / current.name, run.parent / current.name):
+                    path.write_text(content)
+                    recorded["reproduce"][-1] = str(path)
+                    with self.assertRaises(ValueError):
+                        verify_submission(run, recorded, True, key)
+                verify_submission(run, recorded, True, key, path)
+
+
+class TimeAndErrorTests(unittest.TestCase):
+    def test_rmse_from_actual_series_and_exact_replay_indices(self):
+        ticks = np.array([10, 20])
+        values = {"d": {"rmse": 2.}, "a": {"rmse": .3}}
+        base = dict(err_3d_m=[2., 2.], aoe_deg=[.3, .3], stamp_ns=ticks, replay_index=[0, 1])
+        check_series(base, values, ("d", "a"), ticks)
+        for k, v in (("err_3d_m", [1., 3.]), ("aoe_deg", [.3]), ("aoe_deg", [-.3, .3]),
+                     ("stamp_ns", [10, 19]), ("replay_index", [1, 0])):
+            with self.assertRaises(ValueError):
+                check_series({**base, k: v}, values, ("d", "a"), ticks)
+
+    def test_film_stamp_uses_original_headers_including_nanosecond_offset(self):
+        film = dict(first_ns=10, last_ns=10, count=1, quantized_headers=1, max_header_delta_ns=1)
+        shots = [dict(index=0, physics_ns=10)]
+        row = dict(**shots[0], video_index=0, source_ns={RGB: 9, DEPTH: 9, LIDAR: 10})
+        verify_shots(film, shots, [row], [9], [10], [10])
+        for field, value in (("index", -1), ("video_index", 1), ("physics_ns", 9),
+                             ("source_ns", {RGB: 10, DEPTH: 10, LIDAR: 10})):
+            with self.assertRaises(ValueError):
+                verify_shots(film, shots, [{**row, field: value}], [9], [10], [10])
+        with self.assertRaises(ValueError):
+            verify_shots(film, shots, [], [9], [10], [10])

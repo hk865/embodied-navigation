@@ -14,8 +14,12 @@ from ..livo_review import verified_output
 from ..native_score import verified_replay_source
 from ..rtx_audit import DEPTH, IMU, RGB, SCAN
 from .evidence import TRUTH, SCORE_INPUTS, verify_reference
+from .boundary import mail_inventory, require_channels
 from .metrics import safety_criteria
+from .observer_audit import observer_inventory
+from .scorecard import read_submission
 from .performance import read_capture
+from .verification_records import TABLES, verify_film, verify_coverage, verify_tables
 
 
 def precision(scores, same_input, count):
@@ -71,7 +75,41 @@ def score_directory(run, video_inputs):
     return run / matches[0]
 
 
-def _trajectory(run, folder, meta, digest):
+def verify_ports(run, public, pose_source, channels):
+    """审计只覆盖其完成时的内容，汇总时重新核对当前留存的公开文件集合。"""
+    mail, absent = mail_inventory(run / "native/capture")
+    require_channels(mail, absent)
+    if (mail != public["mail_files"] or absent != public["absent"]
+            or pose_source != public["pose_source"] or channels != public["topics"]):
+        raise ValueError("原生邮箱、公开帧或消息源与边界审计不符")
+    observer = public["egoview"]
+    current = observer_inventory(run / "measured/egoview")
+    if current != observer.get("files", {}) or bool(current) != observer["enabled"]:
+        raise ValueError("双联图或其目录在封存后发生变化")
+
+
+def verify_submission(run, ledger, submitted, key, explicit=None):
+    """仅自动读取本场报警和答卷。原始提交独立保存时，须由调用方显式提供副本。"""
+    expected = ledger.get(key + "_sha256")
+    args = ledger["reproduce"]
+    option = "--" + key
+    if not submitted:
+        if expected is not None or option in args or explicit is not None:
+            raise ValueError("原始判分未使用该提交")
+        return
+    if not expected or args.count(option) != 1 or args[-1] == option:
+        raise ValueError("报警或作答缺少原始提交凭据")
+    source = Path(args[args.index(option) + 1])
+    if explicit is None:
+        if not source.is_relative_to(run) or source.resolve() != source:
+            raise ValueError(f"请用 {option} 指定原场单独保存的提交文件")
+        explicit = source
+    _, _, actual = read_submission(run.parent, explicit, list if key == "reports" else dict)
+    if actual != expected:
+        raise ValueError("报警或答卷与原评分使用的字节不符")
+
+
+def _trajectory(run, folder, meta, digest, stamps):
     runs = run.parent
     record = read_receipt(folder, runs, "scored", meta["commit"])
     replay = runs / record["replay"]
@@ -93,13 +131,15 @@ def _trajectory(run, folder, meta, digest):
             or "input_evidence" in ref and ref["input_evidence"] != evidence):
         raise ValueError("消费的输入与复播时不同")
     private = folder / "private"
-    verify_files(private, record["files"], digest, ("scores.json",))
+    tables = tuple("dense/" + name + ".npz" for name in TABLES) if record.get("online_estimates") else ()
+    verify_files(private, record["files"], digest, ("scores.json", *tables))
     scores = load_json(private / "scores.json")
     paired = ref["comparison"]["paired"]
-    if paired != record["paired"] or ref["comparison"]["sync_samples"] != audit["stamps"][SCAN]["received"]:
-        raise ValueError("同步序列与相应源场的扫描数量不符")
+    ticks = verify_coverage(run / "native", replay, record, ref, audit, scores, digest, stamps)
+    verify_tables(private, scores, ref["comparison"], record, ticks)
     same = (record.get("same_input_comparable") is True and record.get("dense_comparable") is True
-            and evidence["same_input_comparable"] and all(ref["same_runtime"].values()))
+            and evidence["same_input_comparable"] and ref["comparison"]["imu_log_equal"] is True
+            and all(ref["same_runtime"].values()))
     return precision(scores, same, paired), replay
 
 
@@ -128,7 +168,8 @@ def summarize(card, plan, episode, det, readings, meta):
         false_positives=reports["false_positive"] if reports["submitted"] else None,
         alarm_matches=reports["matched"] if reports["submitted"] else None)
     reproducible = (det["exact"] and det["coverage"] == episode["frames"] and det["same_commit"]
-                    and det["source_clean"] and det["engine_commit"] == meta["commit"])
+                    and det["source_clean"] and det["engine_commit"] == meta["commit"] and not meta["changes"]
+                    and (det["archived"] is True or (not det["changes"] and det["commit"] == det["engine_commit"])))
     parked = bool(meta["stop_ack"] and execution["stop_ack"] and meta["parking_confirmed"]
                   and execution["parking_confirmed"])
     return dict(episode=plan["episode"], population=plan["population"], seed=plan["seed"], observations=observations,
@@ -136,7 +177,7 @@ def summarize(card, plan, episode, det, readings, meta):
                 fixed_input_exact=bool(reproducible), replay_accuracy=readings)
 
 
-def verify(video: Path, boundary: Path, determinism: Path, localization: Path):
+def verify(video: Path, boundary: Path, determinism: Path, localization: Path, *, reports=None, answers=None):
     """从人审片反查同轮评分，拒绝拼接其他版本的答案、不同原场、过期输入或未封存的回放。"""
     runs = (data_root() / "runs/street-game-simulation").resolve()
     check_volume(runs, 16 * 1024**2)
@@ -176,21 +217,33 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path):
     if not counters["capture_sealed"]:
         verify_reference(run, meta, load_json(run / "audit.json"))
     verify_files(private, ledger["inputs"], digest, SCORE_INPUTS)
-    verify_files(score, ledger["outputs"], digest, ("scorecard.json", "events.jsonl", "qa.json", "questions.json"))
+    verify_files(score, ledger["outputs"], digest,
+                 ("scorecard.json", "events.jsonl", "qa.json", "questions.json", "sightings.npz"))
     verify_files(run, public["inputs"], digest, ("manifest.json", "audit.json"))
     verify_files(run, det["inputs"], digest, (TRUTH, "private/motion_samples.npz", "manifest.json", "audit.json"))
     verify_files(determinism, det["evidence"], digest, ("private/result.json",))
+    if det["archived"] and any(det["evidence"].get("snapshot/" + key) != value
+                               for key, value in det["engine_sources"].items()):
+        raise ValueError("复算代码与原归档来源不符")
+    repeated = load_json(determinism / "private/result.json")
     verify_files(run, film["inputs"], digest,
-            tuple((score.relative_to(run) / name).as_posix() for name in ("manifest.json", "events.jsonl", "scorecard.json")))
-    verify_files(video, film["outputs"], digest, ("review.mp4", "frames.jsonl"))
+            tuple((score.relative_to(run) / name).as_posix() for name in ("manifest.json", "events.jsonl", "scorecard.json",
+                                                                         "sightings.npz")))
+    verify_files(video, film["outputs"], digest, ("review.mp4", "frames.jsonl", "shots.json", "renderer.json"))
     card = load_json(score / "scorecard.json")
     channels = {k: row["received"] for k, row in load_json(run / "audit.json")["stamps"].items()}
     if (card["episode"] != plan["episode"] or ledger["physical_steps"] != channels[IMU]
             or ledger["depth_frames"] != channels[DEPTH] or channels[RGB] != episode["frames"]
             or film["count"] != channels[SCAN] or int(film["decoded"]["nb_read_frames"]) != film["count"]
-            or load_json(determinism / "private/result.json")["exact"] != det["exact"]):
+            or det["source_changes"] != meta["changes"] or repeated["exact"] != det["exact"]
+            or det["coverage"] != repeated["replay_summary"]["frames"]
+            or any(det[k] != plan[k] for k in ("seed", "population", "episode", "bank"))):
         raise ValueError("事件、采样或复算结论与封存统计不符")
-    readings, replay = _trajectory(run, localization, meta, digest)
+    verify_ports(run, public, meta["pose_source"], channels)
+    verify_submission(run, ledger, card["reports"]["submitted"], "reports", reports)
+    verify_submission(run, ledger, "qa_scoring" in card, "answers", answers)
+    stamps = verify_film(run, score, video, film)
+    readings, replay = _trajectory(run, localization, meta, digest, stamps)
     result = summarize(card, plan, episode, det, readings, meta)
     result.update(sensor_counts=channels, capture_sealed=counters["capture_sealed"],
                   video_frames=film["count"], boundary_verified=True)
@@ -206,5 +259,8 @@ def verify(video: Path, boundary: Path, determinism: Path, localization: Path):
                    report="experiments/street-game-simulation/LIVING.md", manifests=records,
                    reproduce=["python3", "-B", "scripts/verify_living_patrol.py", *map(str, receipts[:4])],
                    outputs={"checks.json": sha256_file(out / "checks.json")})
+    for key, file in (("reports", reports), ("answers", answers)):
+        if file is not None:
+            receipt["reproduce"].extend(["--" + key, str(file.resolve())])
     atomic_write_json(out / "manifest.json", receipt, ensure_ascii=False, indent=2)
     return out, result

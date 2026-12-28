@@ -140,7 +140,8 @@ def _bundle(raw):
     return fields
 
 
-def _inventory(folder):
+def observer_inventory(folder):
+    """逐份核对存留双联图，包含正式封存后新增或被替换的文件。"""
     if folder.resolve() != folder:
         raise ValueError("观测目录不能重定向到另一场次")
     if not folder.exists():
@@ -168,7 +169,7 @@ class ObserverAudit:
 
     def __init__(self, run, verify_png):
         self.folder = root = run / "measured/egoview"
-        self.files = _inventory(root)
+        self.files = observer_inventory(root)
         self.expected = {}
         self.required = set()
         self.rgb_count = 0
@@ -240,7 +241,7 @@ class ObserverAudit:
                 raise ValueError("重绘双联图与同戳原始前视或留存格图不一致")
 
     def finish(self):
-        if self.files != _inventory(self.folder):
+        if self.files != observer_inventory(self.folder):
             raise ValueError("核验期间双联图或其封存清单发生变化")
         if not self.files:
             return dict(status="not_sampled", enabled=False, scope=SCOPE)
