@@ -5,6 +5,7 @@ import json
 import re
 
 from embodied_navigation.common.runtime_io import sha256_file
+from .recording import matched_rows
 from .rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY
 
 
@@ -52,7 +53,7 @@ def verified_index(folder, comparison, ticks):
             or any(a >= b for a, b in zip(ticks, ticks[1:]))):
         raise ValueError("视图索引与同步记录的覆盖范围不符")
     with path.open(encoding="utf-8") as stream:
-        for stamp, line in zip(ticks[-count:], stream, strict=True):
+        for stamp, line in matched_rows(ticks[-count:], stream):
             row = json.loads(line)
             if (not isinstance(row, dict) or set(row) != {"stamp_ns", "cdr"}
                     or type(row["stamp_ns"]) is not int or row["stamp_ns"] != stamp
@@ -70,7 +71,7 @@ def verified_index(folder, comparison, ticks):
 def checked_payloads(index, samples):
     """需要恢复画面时逐条核对两份原包中的载荷，拒绝多帧、缺帧和同戳异内容。"""
     with index.open(encoding="utf-8") as stream:
-        for (stamp, wire, group, _), line in zip(samples, stream, strict=True):
+        for (stamp, wire, group, _), line in matched_rows(samples, stream):
             if json.loads(line) != fingerprint(stamp, wire):
                 raise ValueError(f"原包与视图索引的三路 CDR 不一致 {stamp}")
             yield stamp, wire, group

@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import math
+from itertools import zip_longest
 from pathlib import Path
 
 import numpy as np
+
+
+def matched_rows(*streams):
+    """同步耗尽多个观测流，兼容旧版解释器。任一尾段有多帧或缺帧都须报错。"""
+    absent = object()
+    for row in zip_longest(*streams, fillvalue=absent):
+        if any(value is absent for value in row):
+            raise ValueError("观测流长度不一致")
+        yield row
 
 
 def decode_bgra(image) -> np.ndarray:

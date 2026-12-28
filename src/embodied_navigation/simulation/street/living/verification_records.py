@@ -6,6 +6,7 @@ import numpy as np
 
 from embodied_navigation.common.runtime_io import load_json
 from ..livo_integrity import verified_camera_ticks
+from ..recording import matched_rows
 from ..rtx_audit import DEPTH, IMU, LIDAR, RGB, SCAN, source_rows
 
 STAGES = ("lio", "post_vio")
@@ -33,7 +34,7 @@ def verify_film(run, score, video, film):
 
 def verify_shots(film, shots, rows, stamps, ticks, scans):
     offsets = []
-    for n, (row, shot, scan) in enumerate(zip(rows, shots, scans, strict=True)):
+    for n, (row, shot, scan) in enumerate(matched_rows(rows, shots, scans)):
         i, headers, tick = row["index"], row["source_ns"], row["physics_ns"]
         if (row["video_index"] != n or not 0 <= i < len(stamps) or i != shot["index"]
                 or tick != film["first_ns"] + n * 100_000_000 or tick != ticks[i] or tick != shot["physics_ns"]
