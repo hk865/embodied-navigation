@@ -44,7 +44,7 @@ from embodied_navigation.simulation.dynanav.capture.imu_noise import (
     ImuNoiseConfig,
     ImuNoiseInjector,
 )
-from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper
+from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper, exposure_step
 from embodied_navigation.simulation.dynanav.capture.policy import (
     compute_torque,
     load_policy,
@@ -610,7 +610,8 @@ def run_capture(config):
                     actual_ns, measurement.pos, measurement.quat
                 )
             cancellation.check()
-            if rtx_lidar is not None and (i + 1) % 10 == 0:
+            exposure_index = exposure_step(i + 1, measurement.actual_time, crowd is not None)
+            if rtx_lidar is not None and exposure_index % 10 == 0:
                 rtx_lidar.capture()
             if update_stage_animation is not None:
                 update_stage_animation(measurement.actual_time)
@@ -685,7 +686,7 @@ def run_capture(config):
                         last_truth_vio_stamp_ns = vio_stamp_ns
             if rtx_lidar is not None and slam_sensors_enabled:
                 stream.publish_rtx_pending(measurement.actual_time)
-            if (i + 1) % 20 == 0:
+            if exposure_index % 20 == 0:
                 while rtx_lidar is None or rgbd_annotators.has_rtx_frame():
                     if slam_sensors_enabled:
                         stream.process(

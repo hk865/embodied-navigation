@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call
 
-from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper
+from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper, exposure_step
 
 
 def stepper(*, crowd=True, fabric=True, rtx=True):
@@ -14,6 +14,20 @@ def stepper(*, crowd=True, fabric=True, rtx=True):
 
 
 class LivingRenderCadence(unittest.TestCase):
+    def test_installation_phase_cannot_shift_exposure_or_readout_clock(self):
+        for startup in (0, 1, 3, 8):
+            for instance in (stepper(), stepper(crowd=False)):
+                for stride in (10, 20):
+                    stamps = []
+                    for k in range(1, 121):
+                        before = (startup + k - 1) / 200.
+                        tick = exposure_step(k, before + .005, instance.mirror_at_exposure)
+                        self.assertEqual(tick, exposure_step(k, (startup + k) / 200., instance.mirror_at_exposure))
+                        if tick % stride == 0:
+                            stamps.append(k + startup)
+                    origin = 0 if instance.mirror_at_exposure else startup
+                    self.assertEqual(stamps, list(range(stride + origin, 121 + origin, stride)))
+
     def test_synchronous_manager_owns_fetch_without_a_second_propagation(self):
         instance, manager, fabric, settings, physx = stepper(), Mock(), Mock(), Mock(), Mock()
         manager.get_physics_dt.return_value = .005

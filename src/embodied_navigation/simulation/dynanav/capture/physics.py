@@ -60,6 +60,11 @@ class Measurement:
     previous_completed_tau: np.ndarray
 
 
+def exposure_step(completed, physics_s, native_clock):
+    """对齐物理时钟上的传感器采样栅格。循环开始前 Kit 已经走了几个安装步。"""
+    return round(physics_s * 200) if native_clock else completed
+
+
 class PhysicsStepper:
     """拥有单步 0.005 s 步进及跨步保留的“上一 IMU 样本”状态。
 
@@ -173,12 +178,10 @@ class PhysicsStepper:
         )
         time_before = float(SimulationManager.get_simulation_time())
         steps_before = SimulationManager.get_num_physics_steps()
-        # Keep one 0.005 s physical step per iteration. Legacy RGB-D renders
-        # every 10 steps; tick-controlled RTX/RGB sensors render every 20,
-        # matching their real 10 Hz period instead of waiting for nonexistent
-        # camera frames at 20 Hz.
+        # 仿真每步五毫秒。原生 RTX 每二十步一帧，旧 RGB-D 保留原有二十赫兹。
         render_stride = 20 if self.sync_usd_for_camera else 10
-        render_tick = (i + 1) % render_stride == 0
+        tick = exposure_step(i + 1, time_before + .005, self.mirror_at_exposure)
+        render_tick = tick % render_stride == 0
         if render_tick and not self.sync_usd_for_camera:
             rep.orchestrator.step(
                 rt_subframes=1, delta_time=0.005, pause_timeline=False,
@@ -191,7 +194,7 @@ class PhysicsStepper:
                 import omni.physxfabric
 
                 self._advance_crowd(SimulationManager, omni.physxfabric.get_physx_fabric_interface(),
-                                    carb.settings.get_settings(), i+1, render_stride, render_tick, time_before)
+                                    carb.settings.get_settings(), tick, render_stride, render_tick, time_before)
             else:
                 SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
