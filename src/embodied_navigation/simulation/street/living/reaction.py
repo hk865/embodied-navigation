@@ -12,33 +12,69 @@ def face(xy, other):
     return math.atan2(other[1] - xy[1], other[0] - xy[0])
 
 
-def _escape(npc, dog, graph, retreat):
-    forward = bearing(dog.yaw)
-    side = left(forward)
-    if float(side @ (npc.xy - dog.xyz[:2])) < 0:
-        side *= -1.
+def _escape(npc, dog, graph, retreat, nearby=()):
+    """先试原有的侧向让路，受阻则在远离机器狗的半平面寻找可达的短步。"""
+    forward = bearing(npc.yaw)
+    side = left(bearing(dog.yaw))
     away = normalize(npc.xy - dog.xyz[:2])
-    delta = npc.traits.bubble if not retreat else 1.25
-    options = [npc.xy + normalize(v, delta) for v in (side + .4*away, -side + .4*away, away, side, -side)]
-    for goal in options:
-        if graph.free(goal) and graph.connects(npc.xy, goal[None])[0]:
-            return goal
-    return npc.xy
+    if float(side @ away) < 0:
+        side *= -1.
+    tangent = left(away)
+    options = [side + .4*away, -side + .4*away, away, side, -side, -forward]
+    for angle in (math.pi/6, math.pi/3, math.pi/2):
+        for turn in (-1., 1.):
+            options.append(math.cos(angle)*away + turn*math.sin(angle)*tangent)
+    # 只使用本人感知列表。已经挤在一起时允许相互分离，不允许继续挤近。
+    context = tuple(nearby)
+    horizon = .86 if retreat else 1.8
+    best, separation = npc.xy, 0.
+    for radius in (1.25 if retreat else npc.traits.bubble, .55):
+        for direction in options:
+            step = normalize(direction, radius)
+            if float(step @ away) < -1.e-8:
+                continue
+            # 纯前进不匹配后撤动捕。侧向受限时宁可收住脚步。
+            if retreat and float(step @ forward) > 0 and abs(float(step @ left(forward))) <= .35:
+                continue
+            goal = npc.xy + step
+            if not graph.free(goal) or not graph.connects(npc.xy, goal[None])[0]:
+                continue
+            for position, velocity, clearance in context:
+                offset = position - npc.xy
+                move = step - velocity * horizon
+                fraction = min(1., float(offset @ move) / max(float(move @ move), 1.e-9))
+                if fraction > 0. and np.linalg.norm(offset - fraction*move) < clearance:
+                    break
+            else:
+                offset = dog.xyz[:2] - npc.xy
+                move = step - dog.velocity[:2]*horizon
+                fraction = min(1., max(0., float(offset @ move) / max(float(move @ move), 1.e-9)))
+                minimum = np.linalg.norm(offset - fraction*move)
+                if minimum >= min(.84, np.linalg.norm(offset)):
+                    return goal
+                if minimum > separation:
+                    best, separation = goal, minimum
+    return best
 
 
-def reflex(p, seen, now, network, announce):
+def reflex(p, seen, now, network, announce, *, nearby=()):
     if seen.startled and p.startled_clear and now >= p.startled_until:
         p.startled_clear = False
         p.startled_until = now + 1.65
         p.cooldown = now + 8.
-        p.step_aside = _escape(p, seen.dog, network, True)
+        p.step_aside = _escape(p, seen.dog, network, True, nearby)
         signed = float(left(bearing(p.yaw)) @ (p.step_aside - p.xy))
-        p.flinch = ("left" if signed > 0 else "right") if abs(signed) > .35 else "back"
+        if math.dist(p.step_aside, p.xy) < .01:
+            p.flinch = "brace"
+        else:
+            p.flinch = ("left" if signed > 0 else "right") if abs(signed) > .35 else "back"
         announce("social_startle_penalty", p, seen.channel, seen=seen)
     if now > p.startled_until + 1.2 and seen.dog_distance > 1.9:
         p.startled_clear = True
     if now < p.startled_until:
         if now < p.startled_until - .79:
+            if p.flinch == "brace":
+                return Intent("flinch_brace", pose="watch", face=p.yaw, layer="reflex")
             return Intent("flinch_" + p.flinch, p.step_aside, 1.75, p.flinch, .86,
                           face=p.yaw, layer="reflex")
         return Intent("glare", pose="watch", face=face(p.xy, seen.dog.xyz) if seen.dog else None, layer="reflex")
@@ -135,7 +171,7 @@ def witness(p, seen, now, network, announce):
     return None
 
 
-def encounter(p, seen, now, network, announce):
+def encounter(p, seen, now, network, announce, *, nearby=()):
     # 让行承诺持续到侧步落定。恰好踩在警戒半径上的人不应每帧重新起步。
     if p.encounter == "yield":
         if now < p.yield_until and math.dist(p.xy, p.step_aside) > .18:
@@ -162,7 +198,7 @@ def encounter(p, seen, now, network, announce):
             announce("curious_approach", p, seen.channel)
         if now >= p.interest_until:
             p.cooldown, p.encounter = now + 35., "yield"
-            p.step_aside = _escape(p, dog, network, False)
+            p.step_aside = _escape(p, dog, network, False, nearby)
             p.yield_until = now + 1.8
             return Intent("yield", p.step_aside, 1.3, layer="social")
         ahead = dog.xyz[:2] + p.inspection_m * bearing(dog.yaw)
@@ -180,7 +216,7 @@ def encounter(p, seen, now, network, announce):
         if p.traits.compliance >= .5:
             if now < p.yield_after and seen.ttc > 1.8:
                 return None
-            p.step_aside = _escape(p, dog, network, False)
+            p.step_aside = _escape(p, dog, network, False, nearby)
             announce("yield", p, seen.channel)
             p.encounter, p.yield_until = "yield", now + 1.8
             return Intent("yield", p.step_aside, 1.26, focus=toward, layer="social")

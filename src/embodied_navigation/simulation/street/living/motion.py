@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
+from .footing import plan_foot
 from .handset import HandsetGrip, viewing_angle
 from .kinematics import Rig, blend, heading, rotate_xy, spin, transform_array
 from .laces import lace_clip
@@ -242,11 +243,18 @@ class MotionGraph:
         self.phases = phases
         self.gait_phase = list(phases)
         self.crossfade = {}
+        self.planted = {}
         self.tags = [(None, False, "")] * len(models)
         self.start = np.zeros(len(models))
         self.duration = transition_s
         self.previous = None
         self.rig = bank.rig
+
+    def plan_foot(self, i, before, velocity, after, intent, seen, dt, approaching_mps):
+        step = plan_foot(self.bank, self.models[i], before, velocity, after, intent, seen,
+                         dt, self.duration, approaching_mps)
+        if step is not None:
+            self.planted[i] = after.action, step
 
     def _arm(self, tag):
         arm = self.rig.arms["L"]
@@ -323,6 +331,11 @@ class MotionGraph:
             w = x * x * (3. - 2. * x)
             t = self.origins[0] * (1 - w) + t * w
             q = blend(self.origins[1], q, w)
+        for i, (action, step) in list(self.planted.items()):
+            if drives[i].action != action:
+                del self.planted[i]
+            elif seconds - self.start[i] + 1.e-9 >= self.duration:
+                step.apply(self.rig, t[i], q[i], drives[i], self.duration)
         self.tags = keys
         self.previous = t.copy(), q.copy()
         yaw = np.array([d.yaw for d in drives])

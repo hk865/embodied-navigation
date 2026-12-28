@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 from .kinematics import blend, unit
 
 
-def _swing(a, b):
+def swing(a, b):
     """将两条同侧肢段沿最短弧对齐，保留动捕扭转。"""
     a, b = unit(a), unit(b)
     return Rotation.from_quat(np.column_stack((np.cross(a, b), 1. + np.sum(a * b, axis=1))))
@@ -65,8 +65,8 @@ def lace_clip(rig, pos, quat):
         pole = elbow - shoulder + reach[:, None] * direction
         mid, end = elbow_point(shoulder, elbow, finger, aim, pole)
         joint = Rotation.from_matrix(world[:, rig.parents[upper], :3, :3])
-        a = _swing(elbow - shoulder, mid - shoulder) * Rotation.from_matrix(world[:, upper, :3, :3])
-        b = _swing(finger - elbow, end - mid) * Rotation.from_matrix(world[:, lower, :3, :3])
+        a = swing(elbow - shoulder, mid - shoulder) * Rotation.from_matrix(world[:, upper, :3, :3])
+        b = swing(finger - elbow, end - mid) * Rotation.from_matrix(world[:, lower, :3, :3])
         q[:, upper], q[:, lower] = (joint.inv() * a).as_quat(), (a.inv() * b).as_quat()
         # 臂展临界处会放大毫米级动捕扰动。相邻样本按短弧平滑进出，保留触鞋时刻。
         for _ in range(4):

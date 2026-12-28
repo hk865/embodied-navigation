@@ -15,7 +15,7 @@ from .motion import Drive, RETRIEVE_S
 from .perception import Sense, StimulusBus
 from .reaction import encounter, face, reflex, witness
 from .schedule import Schedule
-from .steering import Network, left, normalize, steer, sweep_fraction
+from .steering import Network, left, normalize, observed_clearances, steer, sweep_fraction
 
 
 class LivingWorld:
@@ -64,11 +64,12 @@ class LivingWorld:
         p.occupied_hands = any(it.holder == p.index for it in self.items.values())
         intent = None
         if not self.activities.priority(p):
-            intent = reflex(p, seen, now, self.net, self.announce)
+            nearby = observed_clearances(self.people, seen)
+            intent = reflex(p, seen, now, self.net, self.announce, nearby=nearby)
             if not intent:
                 intent = witness(p, seen, now, self.net, self.announce)
             if not intent:
-                intent = encounter(p, seen, now, self.net, self.announce)
+                intent = encounter(p, seen, now, self.net, self.announce, nearby=nearby)
         if intent:
             # 互动抢占期间暂停原有日程的计时，不把未完成的动作算作已做完。
             if p.phase_name == "pick_self":

@@ -11,6 +11,8 @@ from scipy.sparse.csgraph import shortest_path
 from .perception import intersects
 
 SLOT_SPACING_M = .87
+RESPONSE_S = .55
+EVASIVE_ACCELERATION = 4.6
 
 
 def normalize(x, limit=1.):
@@ -290,6 +292,18 @@ def _leg_offset(seated):
     return .48 * bearing(seated.yaw)
 
 
+def observed_clearances(people, seen):
+    """提供退避需要的局部占位及当前速度，未进入本人感官快照的居民不会被查询。"""
+    for index in seen.neighbors:
+        other = people[index]
+        yield other.xy, other.velocity, .64
+        if other.label == "seated":
+            yield other.xy + _leg_offset(other), np.zeros(2), .61
+    for item in seen.visible:
+        if item.kind in ("person_down", "box_down"):
+            yield item.xyz[:2], np.zeros(2), .64
+
+
 def _pull_over(person, people, seen, target, graph):
     """窄口迎面受阻时，让一方先退到可见的侧后空位。只用近身邻居，下一段仍交给速度障碍求解。"""
     if person.blocked < 3. or person.label not in ("going", "return_duty", "queue_advance"):
@@ -364,7 +378,7 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     v = person.velocity
     target = _pull_over(person, people, seen, target, graph)
     residual = target - at
-    preferred = clamp_speed(residual / .55, speed)
+    preferred = clamp_speed(residual / RESPONSE_S, speed)
     constraints = []
     hazards = [(d, np.zeros(2), .32, 1.) for d in graph.nearest(at, 1.75)]
     for p in parcels:
@@ -400,13 +414,16 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
             preferred -= left(normalize(delta, .085))
         constraints.append(half_plane(delta, v, vel, radius, 1.6, dt, share))
     desired = solve_velocity(preferred, speed, constraints)
-    acceleration = 4.6 if evasive else 2.3
+    acceleration = EVASIVE_ACCELERATION if evasive else 2.3
     velocity = v + clamp_speed(desired - v, acceleration * dt)
     # 近足制动会把朝向机器狗的整步缩到零。在接触前先保留切向速度以便侧绕。
     obstacle = near_foot(seen)
     if obstacle is not None:
         offset = obstacle - at
         distance = math.hypot(*offset)
+        if evasive and float(velocity @ offset) > 0. and float(velocity @ residual) < 0.:
+            # 狭道里的互惠速度有时会指向机器狗。先在同一加速度限制下刹车，避免反射倒退时越冲越快。
+            velocity = v + clamp_speed(-v, acceleration * dt)
         if 1.e-6 < distance < .85 + speed * dt:
             axis = offset / distance
             velocity -= axis * max(0., float(axis @ velocity) - max(0., distance - .85) / dt)

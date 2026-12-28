@@ -45,6 +45,20 @@ def interpolate(a, b, steps):
     return np.ascontiguousarray(np.concatenate([xyz, quat], axis=-1), np.float32)
 
 
+def decide_drives(world, graph, now, robot, prior, frame, vis):
+    """原生会话与离线复算共用同一感知边界和动作入口。仿真坐标只进入居民感官。"""
+    matrices, rig = frame.matrices, graph.rig
+    vis.update(matrices[:, rig.part_ids])
+    velocities = [p.velocity for p in world.people]
+    drive = world.decide(now, robot, matrices[:, rig.head, :3, 3], frame.gaze,
+                         matrices[:, rig.hip, :3, 3], vis.clear, vis.adjacent)
+    for i, (before, after) in enumerate(zip(prior, drive)):
+        if before.action != after.action and after.action in ("left", "right", "back"):
+            graph.plan_foot(i, before, velocities[i], after, world.intents[i], world.observed[i],
+                            world.dt, world.cfg["reflex"]["speed_mps"])
+    return drive
+
+
 def _surface(stage, path, *, sparse=False):
     from pxr import Usd, UsdGeom
 
@@ -174,10 +188,7 @@ class Crowd:
 
     def _plan(self):
         start = time.perf_counter()
-        matrices = self.frame.matrices
-        self.vis.update(matrices[:, self.rig.part_ids])
-        drive = self.world.decide(self.now, self.robot, matrices[:, self.rig.head, :3, 3],
-                                  self.frame.gaze, matrices[:, self.rig.hip, :3, 3], self.vis.clear, self.vis.adjacent)
+        drive = decide_drives(self.world, self.graph, self.now, self.robot, self.drive, self.frame, self.vis)
         self._flush()
         # 根据实测队列选择决策时刻。锁存下一周期的末姿态，存档时仍取同一物理步的真实姿态。
         queue = []
