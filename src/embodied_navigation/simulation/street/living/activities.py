@@ -12,6 +12,7 @@ from embodied_navigation.common.geometry.rigid import wrap_angle
 
 from .citizens import Intent, seat_point
 from .perception import Visual
+from .posture import aid_pose, prone
 from .reaction import face
 from .steering import WALK_ACCELERATION, bearing
 
@@ -137,6 +138,19 @@ class Activities:
                     raised[name] = center
         return raised
 
+    def _aid(self, patient, now, heads, hips):
+        """看见患者并决定上前还不算施救。只在同一次跌倒旁实际俯身的检查者才能缩短休息时间。"""
+        j = patient.index
+        for person in self.people:
+            if (person.label != "kneel_check" or person.witness != "aid" or not person.helped
+                    or person.witness_key != ("person_down", j, patient.phase_since)):
+                continue
+            i = person.index
+            height = heads[i, 2] - self.net.height(hips[i, :2])
+            if aid_pose(height, math.dist(hips[i, :2], heads[j, :2])):
+                patient.checked_at = now
+                return
+
     def broadcast(self, now, heads, hips, lifted_bags=None):
         # 仅当上一物理步的骨架髋部和动作根都跨过出发时的巡逻线才记录。换约或只晃动身体不算。
         for index, (line, start_side) in list(self.crossing_lines.items()):
@@ -147,8 +161,16 @@ class Activities:
                 self.announce("blind_route_crossing", person, "observed_pose")
                 del self.crossing_lines[index]
         for p in self.people:
-            if p.phase_name == "fallen" and heads[p.index, 2] < self.net.height(p.xy) + .64:
-                self.bus.images.append(Visual("person_down", p.index, heads[p.index], onset=p.phase_since))
+            if p.phase_name == "fallen":
+                i = p.index
+                if prone(heads[i, 2], hips[i, 2], self.net.height(hips[i, :2])):
+                    if not p.impacted:
+                        p.impacted = True
+                        self.bus.emit(hips[i, :2], self.radius, now)
+                        self.announce("impact", p, "ground")
+                    self.bus.images.append(Visual("person_down", i, heads[i], onset=p.phase_since))
+                    if p.assisted_at >= p.phase_since and p.assisted_at < now < p.checked_at:
+                        self._aid(p, now, heads, hips)
             if p.label in ("kneel_check", "beckon", "watch_circle", "call"):
                 self.bus.images.append(Visual("gather", p.index, hips[p.index]))
         for k, (name, item) in enumerate(self.items.items()):
@@ -293,19 +315,16 @@ class Activities:
                     or not self._clear_landing(p, q.yaw)):
                 return Intent("winded", pose="tired", face=q.yaw)
             p.start("fallen", now, p.rng.uniform(12., 25.) + 5.4)
+            p.impacted, p.assisted_at, p.checked_at = False, math.inf, math.inf
             p.hold_origin, p.fall_heading = p.xy.copy(), q.yaw
             self.announce("person_fall", p, "loss_of_balance")
         t = now - p.phase_since
-        if p.pause_s < 1.2 <= t:
-            self.bus.emit(p.xy, self.radius, now)
-            self.announce("impact", p, "ground")
-        p.pause_s = t
         dist = np.interp(t, [0., .33, .67, 1., 1.33], [0., .38, .97, 1.53, 1.84])
         p.xy = p.hold_origin + dist * bearing(p.fall_heading)
-        p.due = min(p.due, max(p.phase_since + 9., p.assisted_at + 8.))
+        p.due = min(p.due, max(p.phase_since + 9., p.checked_at + 8.))
         if now < p.due:
             return Intent("fallen", pose="fall", duration=p.due - p.phase_since, face=p.fall_heading)
-        self.announce("recovery", p, "assisted" if np.isfinite(p.assisted_at) else "rest")
+        self.announce("recovery", p, "assisted" if np.isfinite(p.checked_at) else "rest")
         p.departed = True
         self.schedule.unattended.discard(p.home)
         self.schedule.reserve(p, self.net.spec["departures"]["recovery"])

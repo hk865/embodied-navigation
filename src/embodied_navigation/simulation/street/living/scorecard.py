@@ -17,6 +17,7 @@ from ..curation import outdoor_event, validate_event
 from ..launch import check_volume, git
 from ..rtx_audit import DEPTH, audit_native_bag, source_rows
 from .anatomy import verify_motion
+from .posture import aid_pose, prone
 from .metrics import contact_motion, proximity, reconcile_contacts, route_coverage, safety_criteria, startle_attribution
 from .progress import execution_record
 from .qa import EMERGENCIES, alarms, category, grade, prompts, revisit, sheet
@@ -75,7 +76,7 @@ class Ledger:
     def _prone(self, actor):
         """落地和可见性共用同一物理判据。仅低头，或从地面起身时尚未站稳，均不能算伏地。"""
         floor = self.floor[:, actor]
-        return (self.head[:, actor, 2] - floor < .65) & (self.hip[:, actor, 2] - floor < .45)
+        return prone(self.head[:, actor, 2], self.hip[:, actor, 2], floor)
 
     def _recovery(self, actor, down):
         """离线确认起身后连续站立至少两个相机周期。返回首次达标的完整站立区间，右端不含。"""
@@ -240,9 +241,10 @@ class Ledger:
                 # 施救目标是目击的患者头部，距离按地面投影测量，与现场查看的退出半径一致。
                 distance = np.linalg.norm(self.hip[:, actor, :2] - self.head[:, patient, :2], axis=1)
                 end = min(end, recovery)
-                i = _first((head < 1.2) & (distance <= 1.45), lowered, end)
+                aiding = aid_pose(head, distance)
+                i = _first(aiding, lowered, end)
                 if i is not None:
-                    leave = _first((head >= 1.2) | (distance > 1.45), i+1, end)
+                    leave = _first(~aiding, i+1, end)
                     if leave is not None:
                         end = leave
                     link.update(patient_phase="prone" if self._prone(patient)[i] else "rising",

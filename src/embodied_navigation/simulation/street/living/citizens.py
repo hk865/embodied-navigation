@@ -114,7 +114,7 @@ class Citizen:
     search_until: float = -math.inf
     inspection_m: float = 1.5
     committed_s: float = 0.
-    pause_s: float = 0.
+    impacted: bool = False
     routine_after: float = 0.
     routine_distance: float = 0.
     photo_distance: float = 0.
@@ -122,6 +122,7 @@ class Citizen:
     hold_origin: np.ndarray | None = None
     fall_heading: float = 0.
     assisted_at: float = math.inf
+    checked_at: float = math.inf
     reservation: str = ""
     detour_until: float = -math.inf
     detour: np.ndarray | None = None
