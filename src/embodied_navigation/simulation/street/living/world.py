@@ -10,12 +10,22 @@ from embodied_navigation.common.geometry.rigid import wrap_angle
 
 from ..patrol_metrics import closest_approach
 from .activities import Activities
-from .citizens import Intent, spawn
+from .citizens import Intent, NpcArchetype, spawn
 from .motion import Drive, RETRIEVE_S
 from .perception import Sense, StimulusBus
 from .reaction import encounter, face, reflex, witness
 from .schedule import Schedule
-from .steering import Network, left, normalize, observed_clearances, steer, sweep_fraction
+from .steering import WALK_ACCELERATION, Network, left, normalize, observed_clearances, steer, sweep_fraction
+
+
+def response_speed(person, intent, target, cfg):
+    """赶往施救点时才允许短跑。转角或接近查看位置时按剩余制动距离降到快步。"""
+    if (intent.label != "approach_aid" or person.occupied_hands or person.role == NpcArchetype.ELDER
+            or person.energy < .25 or person.detour is target):
+        return intent.pace
+    remaining = max(0., math.dist(person.xy, target) - 1.)
+    safe = math.sqrt(intent.pace**2 + 2. * WALK_ACCELERATION * remaining)
+    return min(cfg.get("assistance_jog_mps", intent.pace), safe)
 
 
 class LivingWorld:
@@ -130,7 +140,7 @@ class LivingWorld:
         target = self._waypoint(p, intent.goal)
         if target is None:
             return np.zeros(2)
-        speed = intent.pace
+        speed = response_speed(p, intent, target, self.cfg)
         if any(q.state == "removed" and q.holder == p.index for q in self.items.values()):
             speed = 1.82
         objects = [s.xyz[:2] for s in seen.visible if s.kind == "box_down"]

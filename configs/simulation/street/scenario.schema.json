@@ -15,6 +15,7 @@
         "decision_hz": {"const":10},
         "skin_queue_steps": {"type":"integer","minimum":0,"maximum":19},
         "blend_s": {"type":"number","minimum":0.15,"maximum":0.3},
+        "assistance_jog_mps": {"type":"number","exclusiveMinimum":0,"maximum":2.55,"description":"仅限仍有体力的空手施救者。受社会力、转身和制动距离约束。"},
         "archetypes": {"type":"object","required":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"],"propertyNames":{"enum":["commuter_hurried","phone_distracted","stroller_tourist","shopkeeper_guard","courier_porter","elderly_tired","social_pair_group","curious_prankster","opportunist"]},"additionalProperties":{"$ref":"#/$defs/citizen"}},
         "perception": {"type":"object","required":["central","peripheral","phone_scale","sound_m","pressure_m"],"properties":{"central":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"peripheral":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"phone_scale":{"type":"number","minimum":0,"maximum":1},"sound_m":{"type":"number","exclusiveMinimum":0},"pressure_m":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false},
         "reflex": {"type":"object","required":["speed_mps","distance_m","ttc_s"],"properties":{"speed_mps":{"type":"number","exclusiveMinimum":0},"distance_m":{"type":"number","exclusiveMinimum":0},"ttc_s":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false},

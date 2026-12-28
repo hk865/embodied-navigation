@@ -4,6 +4,7 @@
   "decision_hz": 10,
   "skin_queue_steps": 19,
   "blend_s": 0.22,
+  "assistance_jog_mps": 2.35,
   "archetypes": {
     "commuter_hurried": {
       "speed_mps": [
