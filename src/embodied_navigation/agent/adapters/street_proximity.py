@@ -46,7 +46,15 @@ class Arc:
         side = GO2_WIDTH_M / 2 + .145 + extra + .12 * abs(self.requested[0])
         inside = (np.abs(a * rx + b * ry) <= fore) & (np.abs(a * ry - b * rx) <= side)
         if abs(self.requested[0]) > .12:
-            inside &= xy[:, :1] * np.sign(self.requested[0]) >= -.08
+            direction = np.sign(self.requested[0])
+            ahead = xy[:, :1] * direction >= -.08
+            primary = inside & ahead
+            if not primary.any():
+                # 仅补入从背后追过机身再横切到前半区的动点。静止后方点和既有命中不变。
+                overtaking = (velocity[:, :1] * direction > abs(self.requested[0])) & ~ahead
+                if overtaking.any():
+                    primary = inside & overtaking & ((a * rx + b * ry) * direction >= 0.)
+            inside = primary
         candidates = np.where(inside)
         if candidates[0].size:
             first = np.argmin(candidates[1])
