@@ -7,7 +7,7 @@ import numpy as np
 from embodied_navigation.common.runtime_io import load_json
 from embodied_navigation.project import project_root
 from embodied_navigation.simulation.street.living.schedule import Schedule
-from embodied_navigation.simulation.street.living.signal import _fixtures, install_signals, phase, transitions
+from embodied_navigation.simulation.street.living.signal import signal_fixtures, install_signals, phase, transitions
 from embodied_navigation.simulation.street.living.steering import Network
 
 
@@ -49,7 +49,7 @@ class FixtureTests(TestCase):
         layout = load_json(STREET / "boulevard.json")
         furniture = [dict(name=name, xyz_m=[x, y, layout["floor_m"] + (dz[0] if dz else 0.)], angle=yaw)
                      for name, x, y, yaw, *dz in layout["objects"]]
-        mounted = list(_fixtures(layout, furniture))
+        mounted = list(signal_fixtures(layout, furniture))
         self.assertEqual(len(mounted), 6)
         boxes = []
         for _, lamp in mounted:
@@ -80,8 +80,8 @@ class FixtureTests(TestCase):
         lamps = [dict(name="crosswalk_signal_01", xyz_m=[2, 4, 2.79], angle=180),
                  dict(name="crosswalk_signal_01", xyz_m=[2, -4, 2.79], angle=0)]
         poles = [dict(name="lamppost_single_01", xyz_m=[2, y, .34]) for y in (-4, 4)]
-        self.assertEqual([k for k, _ in _fixtures(spec, poles + lamps)], ["north", "south"])
+        self.assertEqual([k for k, _ in signal_fixtures(spec, poles + lamps)], ["north", "south"])
         for records in [poles + lamps[:1], poles[:1] + lamps, poles + lamps[::-1],
                         poles + [dict(lamps[0], angle=0), lamps[1]]]:
             with self.subTest(records=records), self.assertRaises(ValueError):
-                list(_fixtures(spec, records))
+                list(signal_fixtures(spec, records))

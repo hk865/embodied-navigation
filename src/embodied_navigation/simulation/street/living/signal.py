@@ -78,7 +78,7 @@ def _lenses(stage, fixture):
     return {"red": stop, "green": walk, "amber": amber}
 
 
-def _fixtures(layout, furniture):
+def signal_fixtures(layout, furniture):
     """只为真实存在且朝向对岸等待点的灯箱接线。老场次只有未通电灯箱，不能补写新信号。"""
     keys = layout["pedestrian_signals"]
     opposite = {k: v for a, b in layout["crossings"] for k, v in ((a, b), (b, a))}
@@ -104,7 +104,7 @@ def install_signals(stage, assets, layout, facts):
         return
     from pxr import Usd, UsdGeom, UsdShade
 
-    fixtures = list(_fixtures(layout, facts["furniture"]))
+    fixtures = list(signal_fixtures(layout, facts["furniture"]))
     texture = assets / "furniture/nv_content/common_assets/shared_textures/Signals_Lights01_Diff.png"
     if not texture.is_file():
         raise ValueError("缺少原街具的行人灯图集")

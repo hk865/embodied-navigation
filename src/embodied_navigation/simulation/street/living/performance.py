@@ -255,7 +255,7 @@ def _sealed(run):
     return meta
 
 
-def _mobility(archive, episode):
+def mobility_summary(archive, episode):
     """分开核算演员的平面位移、动作变化和受限视线，避免把原地挥手计作巡游。"""
     if "root" not in archive:
         return None
@@ -306,7 +306,7 @@ def _collect(run, meta):
         timing, ticks = clocks(episode, native, archive["times"])
         if archive["labels"].shape != (timing["skin_frames"], episode["population"]):
             raise ValueError("封存的演员或骨架帧数量与运行收据不符")
-        mobility = _mobility(archive, episode)
+        mobility = mobility_summary(archive, episode)
     audit = load_json(run / "audit.json")
     stamps = [round(row["published_time"]*1e9) for row in source_rows(capture / "camera_frames.jsonl")]
     views = camera_views(capture)

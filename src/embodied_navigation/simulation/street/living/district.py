@@ -92,7 +92,7 @@ def _box(cache, prim):
     return np.array([aligned.GetMin(), aligned.GetMax()])
 
 
-def _obstacle_roots(parent, facts):
+def obstacle_roots(parent, facts):
     """导航烘焙体描述通行域。只拆开含这类辅助体的容器，保留同一分组内的墙和家具。"""
     from pxr import Usd
 
@@ -128,7 +128,7 @@ def geometry(stage, layout, facts, city):
     floor = layout["floor_m"]
     low, high = np.array(layout["bounds"]).reshape(2, 2)
     parent = stage.GetPrimAtPath("/World/envs/env_0" if city else "/Root")
-    for prim in _obstacle_roots(parent, facts):
+    for prim in obstacle_roots(parent, facts):
         region = cache.ComputeWorldBound(prim).ComputeAlignedRange()
         if region.IsEmpty():
             continue

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from embodied_navigation.common.runtime_io import sha256_file
 from embodied_navigation.simulation.street import launch, native
 from embodied_navigation.simulation.street.living import launch as living_launch, telemetry
+from embodied_navigation.simulation.street.living.evidence import FILES, ledger_receipt, verify_seal
 
 
 class EstimateLifecycleTests(unittest.TestCase):
@@ -77,6 +78,13 @@ class EstimateLifecycleTests(unittest.TestCase):
                 (path / "metadata.yaml").write_text("index")
             if result == "中断":
                 raise KeyboardInterrupt
+            # 旁录失败时七路主录与私卷仍可独立封存。提供原生采集端关闭时的最小文件集。
+            for name in FILES:
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            ledgers = ledger_receipt(folder / "private", (0, 0))
+            (folder / "private/episode.json").write_text(json.dumps(dict(ledgers=ledgers)))
 
         def run(command, **kwargs):
             if any("import audit_online" in word for word in command):
@@ -107,6 +115,10 @@ class EstimateLifecycleTests(unittest.TestCase):
                 returned = native.run_go2(domain=7, seconds=20, speed=.4, scan_prefix=root, lio_prefix=root,
                                           living="control", bank=root)
         receipt = json.loads((holders[0]/"manifest.json").read_text())
+        if result != "中断":
+            self.assertTrue(verify_seal(holders[0], receipt))
+        else:
+            self.assertNotIn("capture_seal", receipt)
         if result != "没有分片":
             expected = sha256_file(holders[0]/"private/online/sample.mcap")
             self.assertEqual(receipt["online_estimates"]["files"], {"online/sample.mcap": expected})

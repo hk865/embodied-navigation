@@ -63,7 +63,7 @@ def sampled(i, frame_ns, interval_ns):
 def _scan(bag, out, frame_ns, interval_ns):
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import Image
-    from ..livo_review import _images
+    from ..livo_review import recorded_images
     from ..rtx_audit import payload_problem, RGB
 
     root = data_root()
@@ -77,7 +77,7 @@ def _scan(bag, out, frame_ns, interval_ns):
                               env=env, cwd=project_root(), stdin=subprocess.PIPE, stdout=log,
                               stderr=subprocess.STDOUT) as process:
             with (out / "frames.jsonl").open("w", encoding="utf-8") as journal:
-                for i, (stamp, serialized) in enumerate(_images(bag)):
+                for i, (stamp, serialized) in enumerate(recorded_images(bag)):
                     msg = deserialize_message(serialized, Image)
                     if ((msg.height, msg.width, msg.encoding, msg.step) != (512, 512, "rgb8", 1536)
                             or msg.header.frame_id != "go2_camera_optical" or payload_problem(RGB, msg)):

@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from embodied_navigation.simulation.street.living.performance import _mobility
+from embodied_navigation.simulation.street.living.performance import mobility_summary
 
 
 class MobilityTests(unittest.TestCase):
@@ -13,7 +13,7 @@ class MobilityTests(unittest.TestCase):
         root[1, 0] = [0., -1., .38]
         root[1, 1, 2] = 1.2
         labels = np.array([["walk", "wave"], ["turn", "idle"], ["walk", "sit"]])
-        m = _mobility(dict(root=root, labels=labels), dict(acquisitions=[3, 0]))
+        m = mobility_summary(dict(root=root, labels=labels), dict(acquisitions=[3, 0]))
         self.assertFalse(m["all_fixed"])
         self.assertEqual(m["saw_robot"], 1)
         self.assertEqual(m["sight_entries"], 3)
@@ -24,11 +24,11 @@ class MobilityTests(unittest.TestCase):
 
     def test_fixed_unknown_and_incomplete_evidence_are_distinct(self):
         labels = np.array([["idle"], ["wave"]])
-        self.assertIsNone(_mobility(dict(labels=labels), {}))
+        self.assertIsNone(mobility_summary(dict(labels=labels), {}))
         rows = dict(root=np.zeros((2, 1, 3)), labels=labels)
-        self.assertTrue(_mobility(rows, {})["all_fixed"])
+        self.assertTrue(mobility_summary(rows, {})["all_fixed"])
         with self.assertRaises(ValueError):
-            _mobility(rows, dict(acquisitions=[]))
+            mobility_summary(rows, dict(acquisitions=[]))
         rows["root"][0, 0, 0] = np.nan
         with self.assertRaises(ValueError):
-            _mobility(rows, {})
+            mobility_summary(rows, {})

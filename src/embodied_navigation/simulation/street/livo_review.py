@@ -43,7 +43,7 @@ def _stamp(name, msg):
     return pose_status(msg)["image_stamp_ns"] if name == POST_STATUS else message_stamp_ns(msg)
 
 
-def _images(bag):
+def recorded_images(bag):
     """MCAP 中只解码前视图，不向视图侧转发其他传感器。"""
     import rosbag2_py
     from rclpy.serialization import deserialize_message
@@ -152,7 +152,7 @@ def _make_views(source, folder, ticks, count):
     from sensor_msgs.msg import Image, PointCloud2
 
     groups = estimate_groups(folder)
-    images = _images(source / "sensors")
+    images = recorded_images(source / "sensors")
     target = folder / "paired"
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=str(target), storage_id="mcap",
