@@ -9,6 +9,22 @@
 | [社区](community.json) | `community` 四公顷实景风格街区的标定机位巡逻 | 同时校验 [步道折线](sidewalk.json) 和运行时跨表约束。 |
 | [室内外委托](errands.json) | `errands` 外卖和药房密封件 | 引用社区停靠点和 [室内](indoor.json) 服务区，独立审查到达与交接。 |
 | [骨骼门店](storefront.json) | `storefront` 街角跌倒、取包及留存 | 角色、道具、取景和动作衔接只进场景，复用 [已核验出生位](frontage_go2.json)。 |
+| [在线居民](living.json) | `living` 原生同场巡查、避碰与日常负对照 | 使用[街区](boulevard.json)或[医院](ward.json)的语义点和通行连线，另核[私有事件](living_event.schema.json)。 |
+
+## 在线居民
+
+[复现与实测](../../../experiments/street-game-simulation/LIVING.md)使用同一份启动器的 `--living`，不能和离线 `--storefront` 混用。每次启动重新冻结配置与种子，不在运行中改表。
+
+| 剧本名 | 缺省人数、仿真时长 | 条件 |
+| --- | --- | --- |
+| `living_patrol_full_loop` | 18 人，225 秒 | 途经指定片区且实走足够远才会触发失衡与离席，取走还要等旁人感知并接近。 |
+| `gauntlet_crowd_reactivity` | 24 人，175 秒 | 对流、盲区横穿、试探和掉箱。到达区域只允许松手，触地时间取自物理读回。 |
+| `calm_bustling_negative_control` | 18 人，190 秒 | 至少 15 人，异常列表必须为空。保留正常放包取回、系带、看店和交谈。 |
+
+- `--seed` 覆盖关卡种子，`--population` 覆盖总人数，12–100 人。前排任务角色不能随人数丢失。具体角色目标、特质均值与步速区间见 `archetypes`。
+- `layouts` 引用的布局按统一契约内 `district_layout` 校验。点位为平面米制，朝向显式标度，`crossings` 两端引用候行点，`gates` 同时限制行程和到访。它们只给导演与 NPC 使用。
+- [角色和片段](living_motion.json)描述十套服饰、动作源与关键岗位。[街具清单](furniture.json)固定依赖的相对文件名、长度和摘要。动作、文字、物品归属、碰撞与事件都不得写入 Agent 的公开邮箱。
+- `private/events.jsonl` 是导演的行为记录。评分后的 `private/score*/events.jsonl` 才含物理及可见证据，可见时间为空表示本次没有充分证据，不可用指令秒数代填。
 
 ## 街角与目标街区
 
