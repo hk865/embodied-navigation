@@ -199,10 +199,16 @@ def spawn(config, district, motion, count, seed, network):
             role = kinds[rng.integers(len(kinds))]
             group, assignment, angle = "", "ambient", rng.uniform(-180, 180)
             home = str(rng.choice(list(network.points)))
+            # 额外客流先落在人行岸上，再由路口放行。找空位的次数不应改变性格与日程抽样。
+            locations = np.random.default_rng([seed, i, 1])
             for _ in range(1000):
-                position = network.nodes[rng.integers(len(network.nodes))] + rng.uniform(-1.85, 1.85, 2)
+                position = network.nodes[locations.integers(len(network.nodes))] + locations.uniform(-1.85, 1.85, 2)
+                bank = network.bank(position, -network.radius)
+                if network.opposite and not bank:
+                    continue
                 if (network.free(position, .39) and all(math.dist(position, p.xy) > .88 for p in actors)
-                        and math.dist(position, district["route"][0]) > 2.):
+                        and math.dist(position, district["route"][0]) > 2.
+                        and network.connects(position, network.graphs[bank][0]).any()):
                     break
             else:
                 raise ValueError("密度超出步道可放置范围")

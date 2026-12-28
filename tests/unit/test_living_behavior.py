@@ -59,6 +59,19 @@ class ProfilesAndScenarios(unittest.TestCase):
         self.assertTrue(.7 <= first.people[6].speed <= .95)
         self.assertTrue(all(.6 <= p.traits.bubble <= 2. for p in extra.people))
 
+    def test_extra_population_starts_on_connected_sidewalks(self):
+        dense = world(n=100)
+        placed = len(dense.layout["cast"])
+        small = world(n=40)
+        for person in dense.people[placed:]:
+            side = dense.net.bank(person.xy, -dense.net.radius)
+            self.assertNotEqual(side, 0)
+            self.assertTrue(dense.net.connects(person.xy, dense.net.graphs[side][0]).any())
+            if person.index < len(small.people):
+                previous = small.people[person.index]
+                np.testing.assert_array_equal(previous.xy, person.xy)
+                self.assertEqual(previous.traits, person.traits)
+
     def test_gates_require_motion_and_arrival(self):
         env = world()
         a = env.activities
