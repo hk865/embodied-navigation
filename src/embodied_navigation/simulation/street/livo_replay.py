@@ -12,6 +12,7 @@ import traceback
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root
 from .launch import check_volume, freeze, interrupt, managed_child
+from .livo_affinity import record_affinity, require_cpu
 from .native import require_free_domain, recorder_environment
 from .livo_integrity import input_evidence, online_receipt, runtime_checks, source_receipt
 from .livo_review import bag_index, review
@@ -53,6 +54,8 @@ def _play(source, folder, domain, prefix, meta):
                 "--config-dir", str(folder / "config"), "--capture-result", str(folder / "config/camera.json"),
                 "--observer-namespace", NAMESPACE, "--output-dir", str(observer), "--lidar-topic", LIDAR,
                 "--parameter-override", str(folder / "config/handoff.yaml")]
+    if meta.get("lio_cpu") is not None:
+        frontend.extend(["--mapper-cpu", str(meta["lio_cpu"])])
     record = ["ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "134217728",
               "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
               "-o", str(folder / "estimates"), "--topics", *OUTPUTS]
@@ -67,6 +70,8 @@ def _play(source, folder, domain, prefix, meta):
                 raise RuntimeError("原生前端未就绪")
             time.sleep(0.1)
         launch = load_json(observer / "launch.json")
+        if meta.get("lio_cpu") is not None:
+            record_affinity(observer, meta["lio_cpu"])
         if (launch["ground_truth_input"] or launch["navigation_command_output"]
                 or {launch["clock_input"], *launch["sensor_inputs"]} != set(INPUTS)):
             raise ValueError("原生前端订阅与只读回放不符")
@@ -114,6 +119,10 @@ def replay(source: Path, domain: int, prefix: Path):
     source.relative_to(runs)
     require_free_domain(domain)
     ref = load_json(source / "manifest.json")
+    require_cpu(ref.get("lio_cpu"))
+    if ref.get("lio_cpu") is not None:
+        if sha256_file(source / "native/observer/affinity.json") != ref["mapper_affinity_sha256"]:
+            raise ValueError("在线前端亲和性收据被改动")
     audit = load_json(source / "audit.json")
     if (ref["status"] != "recorded" or not ref.get("native_os1") or not audit["complete"]
             or not all(t in audit["stamps"] for t in INPUTS)):
@@ -132,7 +141,7 @@ def replay(source: Path, domain: int, prefix: Path):
     meta.update(source_bag=source.name + "/sensors", source_commit=ref["commit"], files=files,
                 source_receipt=source_receipt(source), sensor_metadata_sha256=source_index,
                 calibration="config/camera.json", ground_truth=None, ros_domain_id=domain, sensors=INPUTS,
-                estimates="estimates/", lio_threads=ref.get("lio_threads"),
+                estimates="estimates/", lio_threads=ref.get("lio_threads"), lio_cpu=ref.get("lio_cpu"),
                 clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
                 frames="原生 LIO 同戳云和位姿，后视觉位姿与状态只作独立核查")
     atomic_write_json(manifest, meta, ensure_ascii=False)

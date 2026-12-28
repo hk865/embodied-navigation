@@ -14,6 +14,7 @@ import traceback
 from embodied_navigation.common.runtime_io import atomic_write_json, bounded_shutdown_signals, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt, managed_child
+from .livo_affinity import record_affinity, require_cpu
 from .native_review import confirmed_observation, patrol_termination, review_native_motion
 from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH, LIO_ODOMETRY, POST_VIO, POST_STATUS
 from .urbanverse import source_files
@@ -43,8 +44,10 @@ def require_free_domain(domain):
             raise RuntimeError("本机该域的端口已占用，请选择空闲域")
 
 
-def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth):
+def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth, lio_cpu=None):
     request = None
+    pending = lio_cpu is not None
+    observer = folder / "native/observer"
     capture = folder / "native/capture"
     recorder_cmd = [
         "ros2", "bag", "record", "--disable-keyboard-controls", "--max-cache-size", "268435456",
@@ -59,6 +62,9 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth)
         while native.poll() is None:
             if recorder.poll() is not None:
                 raise RuntimeError("录包进程提前退出，检查 recorder.log")
+            if pending and (observer / "ready.json").is_file():
+                record_affinity(observer, lio_cpu)
+                pending = False
             if request_stop and request is None and (capture / "interactive/observation.json").is_file():
                 request = request_stop(capture)
             try:
@@ -67,6 +73,8 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth)
                 continue
     if native.returncode or recorder.returncode:
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
+    if pending:
+        raise RuntimeError("没有取得前端就绪时的逻辑核约束")
     return request
 
 
@@ -218,9 +226,10 @@ def freeze_imu(folder, profile):
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
             living=None, bank=None, population=None, seed=None, backend_pose=False,
-            operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None):
+            operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None, lio_cpu=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
+    require_cpu(lio_cpu)
     root = data_root()
     depth = storefront is not None or living is not None
     check_volume(root, 2 * 1024**3 + seconds * (50 if depth else 40) * 1024**2)
@@ -243,7 +252,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     source = "backend_corrected" if backend_pose else "livo_post_vio"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
                 stage=kind, observation_only=request_stop is not None and patrol_until is None,
-                patrol_until_s=patrol_until,
+                patrol_until_s=patrol_until, lio_cpu=lio_cpu,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
@@ -296,6 +305,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             launch.extend(["--operator-resolution-m", str(operator_resolution_m)])
         if lio_threads is not None:
             launch.extend(["--lio-threads", str(lio_threads)])
+        if lio_cpu is not None:
+            launch.extend(["--lio-cpu", str(lio_cpu)])
         if imu_profile is not None:
             path, meta["imu_profile"] = freeze_imu(folder, imu_profile)
             launch.extend(["--livo-config", str(path)])
@@ -304,7 +315,10 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
 
         with _record_estimates(folder, record_env, meta) if living else nullcontext():
             with memory_samples(private) if living else nullcontext():
-                request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
+                request = _run_pair(folder, launch, launch_env, record_env, request_stop,
+                                    depth=depth, lio_cpu=lio_cpu)
+                if lio_cpu is not None:
+                    meta["mapper_affinity_sha256"] = sha256_file(native / "observer/affinity.json")
         if imu_profile is not None:
             effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
             if effective != meta["imu_profile"]["frozen_sha256"]:

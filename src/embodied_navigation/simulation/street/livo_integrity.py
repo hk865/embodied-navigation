@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
+from .livo_affinity import affinity_evidence
 from .livo_review import drained, read_estimates, sync_details, verified_output
 from .rtx_audit import POST_VIO, POST_STATUS, SCAN, source_rows
 
@@ -32,6 +33,7 @@ def input_evidence(native, replay):
     runs = [load_json(f / "launch.json") for f in folders]
     configs = [load_json(f / "preflight.json") for f in folders]
     checks = runtime_checks(*runs)
+    checks.update(affinity_evidence(folders, runs))
     checks["scan_handoff"] = all(c.get("rtx_handoff_requested") is True
                                  and c.get("complete_scan_watermark_requested") is True
                                  and c.get("subscribed_lidar_topic") == SCAN for c in configs)
@@ -45,6 +47,8 @@ def input_evidence(native, replay):
         evidence[name] = {f.relative_to(folder).as_posix(): sha256_file(f) for f in (
             folder / "launch.json", folder / "preflight.json", folder / "runner.log",
             debug / "mat_out.txt", debug / "imu.txt", debug / "pipeline_v19_summary.json")}
+        if (folder / "affinity.json").is_file():
+            evidence[name]["affinity.json"] = sha256_file(folder / "affinity.json")
     imu = "fastlivo_debug/imu.txt"
     checks["imu_log_equal"] = evidence["online"][imu] == evidence["replay"][imu]
     return dict(checks=checks, files=evidence, same_input_comparable=all(checks.values()))

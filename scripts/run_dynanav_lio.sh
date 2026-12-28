@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: run_dynanav_lio.sh --output-dir NEW_DIRECTORY [--binary-prefix PREFIX] [--parameter-override FILE]
+Usage: run_dynanav_lio.sh --output-dir NEW_DIRECTORY [--binary-prefix PREFIX] [--parameter-override FILE] [--mapper-cpu CPU]
        run_dynanav_lio.sh --mode livo --capture-result RESULT_JSON --output-dir NEW_DIRECTORY
        run_dynanav_lio.sh --check [--mode lio|livo] [--capture-result RESULT_JSON]
        Optional: --observer-namespace /dynanav/lio_observer   # default
@@ -57,6 +57,7 @@ observer_transport=${DYNANAV_OBSERVER_TRANSPORT:-auto}
 observer_transport_source=default
 [[ -z ${DYNANAV_OBSERVER_TRANSPORT:-} ]] || observer_transport_source=environment
 check_only=false
+mapper_task=()
 while (($#)); do
     case "$1" in
         --binary-prefix|--dependency-prefix|--output-dir|--parameter-override|--config-dir|--mode|--capture-result|--camera-blackboard|--observer-namespace|--lidar-topic|--observer-transport)
@@ -75,15 +76,16 @@ while (($#)); do
                 --camera-blackboard) camera_blackboard=$2 ;;
             esac
             shift 2 ;;
+        --mapper-cpu)
+            [[ ${2:-} =~ ^(0|[1-9][0-9]*)$ ]] || { echo "前端逻辑核须为非负整数" >&2; exit 2; }
+            mapper_task=(taskset --cpu-list "$2"); shift 2 ;;
         --check) check_only=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
 done
 [[ $observer_namespace =~ ^(/[a-zA-Z_][a-zA-Z0-9_]*)+$ ]] || { printf 'Observer namespace must be an absolute non-root ROS namespace without trailing slash.\n' >&2; exit 2; }
-# /dynanav/lidar_filtered is the online depth-derived static cloud published by the
-# capture (IMU frame, no ground-truth geometry). /dynanav/lidar_rtx is a distinct
-# rotating sensor with native per-return timing; never alias it to a depth cloud.
+# 深度派生云使用惯导系，不含真值。独立的旋转雷达有逐束时戳，两者不能互换。
 [[ $lidar_topic == /dynanav/lidar_static || $lidar_topic == /dynanav/lidar_perception_filtered || $lidar_topic == /dynanav/lidar_filtered || $lidar_topic == /dynanav/lidar_rtx ]] || { printf 'Unsupported explicit lidar input topic.\n' >&2; exit 2; }
 [[ $mode == lio || $mode == livo ]] || { printf 'Mode must be lio or livo.\n' >&2; exit 2; }
 if [[ $mode == livo ]]; then
@@ -391,15 +393,14 @@ if [[ -n $selected_profile ]]; then
 fi
 export DEMO_RUN_DIR="$output_dir"
 export ROS_LOG_DIR="$output_dir/ros_logs"
-# The native per-point binary has no total disk bound. Normal launches retain
-# ROS/status logs without enabling this unbounded diagnostic stream.
+# 逐点诊断没有容量上界。正式采集只留日志和状态。
 unset FASTLIVO_DIAGNOSTIC_DIR
 export FASTLIVO_PIPELINE_MODE=serial
 export FASTLIVO_SERIAL_IMU_PRIORITY=0
 mkdir -- "$ROS_LOG_DIR"
 printf '%s\n' "$preflight_json" >"$output_dir/preflight.json"
 
-command=("$runner" --ros-args --params-file "$parameters")
+command=("${mapper_task[@]}" "$runner" --ros-args --params-file "$parameters")
 calibration_file=""
 if [[ $mode == livo ]]; then
     calibration_file="$output_dir/capture_calibration.yaml"
@@ -600,9 +601,7 @@ fi
 printf 'Starting mapper and verifying sensor subscriptions.\n' >&2
 "${command[@]}" >"$output_dir/runner.log" 2>&1 &
 mapper_pid=$!
-# A provenance receipt is deliberately written before startup. Only this
-# atomic handshake, after the owned mapper exposes its input subscriptions,
-# allows the supervisor to start capture. No sensor frames are needed here.
+# 溯源记录写在启动前，必须再等实际订阅就绪的原子回执，不能要求先有传感器帧。
 python3 - "$output_dir" "$preflight_json" "$mapper_pid" "$blackboard_pid" <<'PYREADY'
 import json
 import os
