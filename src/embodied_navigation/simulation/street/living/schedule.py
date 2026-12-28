@@ -15,12 +15,21 @@ from .signal import phase
 from .steering import SLOT_SPACING_M, bearing, left, near_foot
 
 
+def _lateral_offsets(capacity):
+    """从中心向两侧试探，奇偶大小相邻的编队中心可相差半格。"""
+    yield 0.
+    for step in range(1, 2 * capacity + 1):
+        yield step / 2
+        yield -step / 2
+
+
 class Schedule:
     def __init__(self, network, people, announce, dt=.1):
         self.net, self.people, self.announce = network, people, announce
         self.dt = dt
         self.unattended = set()
         self.slots = defaultdict(list)
+        self.meeting_blocks = defaultdict(dict)
         self.in_transit = defaultdict(list)
         self.groups = defaultdict(list)
         self.opposite = network.opposite
@@ -46,7 +55,11 @@ class Schedule:
         if p.reservation:
             transit = self.in_transit[p.reservation]
             (transit if p.index in transit else self.slots[p.reservation]).remove(p.index)
-            p.reservation = ""
+            key, p.reservation = p.reservation, ""
+            party = self.groups[p.group] if p.group else [p]
+            if not any(peer.reservation == key for peer in party):
+                for side in (-1, 0, 1):
+                    self.meeting_blocks.get((key, side), {}).pop(party[0].index, None)
 
     def _side(self, p):
         # 被抢占后可能正站在路缘外，仍从最近所处的人行道出发。
@@ -300,6 +313,40 @@ class Schedule:
         self.reserve(p, target)
         p.start("going", now)
 
+    def _meeting(self, p, q, side, rank):
+        """各队在同岸共用落脚区。只读取预约信息与静态空间，不读取队友或其他到场者的位置。"""
+        party = self.groups[p.group] if p.group else [p]
+        leader = party[0].index
+        blocks = self.meeting_blocks[q.name, side]
+        if leader not in blocks:
+            size = len(party)
+            # 单队保持中心对称，先到的整队不因新预约而平移。独行者沿用原有的预约序号。
+            offset = 0. if p.group else rank
+            direction = np.array([1., 0.]) if side else left(bearing(q.yaw))
+            center = (self.net.walkway_point(q.name, side, offset, size) if side else
+                      q.xy + direction * (offset * SLOT_SPACING_M))
+            if center is None:
+                return None
+            bank = side or self.net.bank(q.xy)
+            delta = direction * SLOT_SPACING_M
+            offsets = np.arange(size) - (size - 1) / 2
+            # 只整体平移，不把个别成员退回已占用的中心，也不跨隔墙寻找空位。
+            anchor = center if side else q.xy
+            for shift in _lateral_offsets(q.capacity):
+                points = center + (offsets + shift)[:, None] * delta
+                if any(math.dist(a, b) < SLOT_SPACING_M - 1.e-8
+                       for block in blocks.values() for a in block for b in points):
+                    continue
+                if not all(self.net.bank(x) == bank and self.net.free(x) for x in points):
+                    continue
+                if not self.net.connects(anchor, points).all():
+                    continue
+                blocks[leader] = points
+                break
+            else:
+                return None
+        return blocks[leader][party.index(p)].copy()
+
     def _goal(self, p, q):
         forward = bearing(q.yaw)
         if p.index in self.in_transit[q.name]:
@@ -314,22 +361,13 @@ class Schedule:
             return q.xy - .94 * rank * forward
         if q.kind == "bench":
             return seat_point(q, 0.) + .75 * forward
-        party_size = 1
-        if p.group:
-            group = self.groups[p.group]
-            party_size = len(group)
-            rank = group.index(p) - (party_size - 1) / 2
-        goal = q.xy + left(forward) * (rank * SLOT_SPACING_M)
         # 路中间的导向点描述沿街方向。已在人行道的行人走对应一侧，避免为触点踏入车道。
         side = self._side(p)
         if not side and q.kind == "transit" and self.opposite:
             # 出生在车道中的行人也要离开斑马线后再停步，不能在人流中等下一次预约。
             side = self.side[p.index] = 1 if p.xy[1] >= (self.net.bottom + self.net.top) / 2 else -1
-        if side and not self.net.bank(q.xy):
-            return self.net.walkway_point(q.name, side, rank, party_size)
-        if self.net.bank(goal) != self.net.bank(q.xy):
-            return q.xy
-        return goal if self.net.free(goal) else q.xy
+        projected = side if not self.net.bank(q.xy) else 0
+        return self._meeting(p, q, projected, rank)
 
     def _can_enter(self, now, seen):
         # 绿灯最后几个物理步内开步，落脚时可能已切黄。检查整个决策周期的通行许可。

@@ -106,16 +106,36 @@ def _glance(p, seen, now, announce):
     return Intent("rubberneck", pose="watch", face=face(p.xy, p.glance_target), layer="social")
 
 
+def _incident(p, seen, now):
+    """只用本人的视野和短时记忆。看得见当前患者时，不按广播列表顺序切换同类目标。"""
+    for kind in ("person_down", "box_down", "taking_bag"):
+        candidate = None
+        for stim in seen.visible:
+            if stim.kind != kind:
+                continue
+            key = (kind, stim.source, stim.onset)
+            if now >= p.incident_deadlines.get(key, math.inf):
+                continue
+            if key == p.witness_key:
+                return stim
+            if p.helped and now - p.last_witness <= 3.:
+                # 开始查看后，保留短时遮挡前的目标。新患者可以抢占，旧目标不来回打断下蹲。
+                if kind != "person_down" or (p.witness == "aid" and key in p.inspected_incidents):
+                    continue
+            if candidate is None:
+                candidate = stim
+        if candidate is not None:
+            return candidate
+    return None
+
+
 def witness(p, seen, now, network, announce):
     if p.witness and now >= p.respond_until:
-        p.spent_incidents.add(p.witness_key)
         p.witness = ""
         p.helped = False
-    direct = next((s for kind in ("person_down", "box_down", "taking_bag")
-                   for s in seen.visible if s.kind == kind and
-                   (s.kind, s.source, s.onset) not in p.spent_incidents), None)
+    direct = _incident(p, seen, now)
     if p.witness and direct is None and now - p.last_witness > 3.:
-        p.spent_incidents.add(p.witness_key)
+        p.incident_deadlines[p.witness_key] = now
         p.witness = ""
         p.helped = False
     if direct:
@@ -137,9 +157,12 @@ def witness(p, seen, now, network, announce):
                 p.witness = "bypass"
             # 物体可以长时间留在路面。注意力会衰减，走路时仍把可见物纳入局部避碰。
             span = {"aid": 26., "check": 12., "spectate": 4. + 5. * p.traits.curiosity, "bypass": 4.}
-            p.respond_until = now + span[p.witness]
+            # 短暂切换后回来，只恢复原来的注意期限。重见同一事件不续期，也不重复报到。
+            if p.witness_key not in p.incident_deadlines:
+                p.incident_deadlines[p.witness_key] = now + span[p.witness]
+                announce("witness_" + p.witness, p, "sight", direct.source)
+            p.respond_until = p.incident_deadlines[p.witness_key]
             p.glance_after = p.respond_until + 4.
-            announce("witness_" + p.witness, p, "sight", direct.source)
     if not p.witness:
         return _glance(p, seen, now, announce)
     toward = face(p.xy, p.incident)
@@ -160,7 +183,9 @@ def witness(p, seen, now, network, announce):
             p.helped = True
             if p.label == "kneel_check":
                 p.label_since = now
-            announce("assistance" if p.witness == "aid" else "inspect_object", p, "sight", p.victim)
+            if p.witness_key not in p.inspected_incidents:
+                p.inspected_incidents.add(p.witness_key)
+                announce("assistance" if p.witness == "aid" else "inspect_object", p, "sight", p.victim)
         elif (p.label == "kneel_check" and now - p.label_since >= 3.6) or p.label == "beckon":
             heading = face(p.xy, seen.dog.xyz) if seen.dog else toward + math.pi / 2
             return Intent("beckon", pose="wave", face=heading, layer="social")

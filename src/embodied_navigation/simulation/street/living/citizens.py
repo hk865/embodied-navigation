@@ -98,7 +98,8 @@ class Citizen:
     yield_after: float = -math.inf
     witness: str = ""
     witness_key: tuple = ()
-    spent_incidents: set = field(default_factory=set)
+    incident_deadlines: dict = field(default_factory=dict)
+    inspected_incidents: set = field(default_factory=set)
     respond_until: float = -math.inf
     glance_target: np.ndarray | None = None
     glance_until: float = -math.inf
