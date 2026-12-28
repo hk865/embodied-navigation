@@ -1,0 +1,37 @@
+{
+  "models": {
+    "F_Business_02": "通勤装",
+    "male_adult_construction_03": "工装",
+    "F_Medical_01": "女式医护服",
+    "M_Medical_01": "男式医护服",
+    "female_adult_police_02": "女式制服",
+    "male_adult_construction_01_new": "施工服",
+    "male_adult_police_04": "男式制服",
+    "female_adult_police_01_new": "安保制服",
+    "male_adult_construction_05_new": "作业服",
+    "female_adult_police_03_new": "执勤装"
+  },
+  "motions": {
+    "idle": "Animations/stand_idle_loop.skelanim.usd",
+    "look": "Animations/LookAround.skelanim.usd",
+    "walk": "Animations/stand_walk_loop.skelanim.usd",
+    "wave": "Animations/stand_idle_wave_loop.skelanim.usd",
+    "watch": "MotionLibrary/BuiltinActions/Idle/IdleCautious.usd",
+    "tired": "MotionLibrary/BuiltinActions/Idle/IdleTired.usd",
+    "slow": "MotionLibrary/BuiltinActions/MoveWalkSlow/WalkSlowForward.usd",
+    "brisk": "MotionLibrary/BuiltinActions/MoveWalk/WalkForward.usd",
+    "run": "MotionLibrary/BuiltinActions/MoveJog/JogForward.usd",
+    "turn": "MotionLibrary/BuiltinActions/MoveWalk/WalkTurnInPlace.usd",
+    "left": "MotionLibrary/BuiltinActions/Dodge/DodgeLeft.usd",
+    "right": "MotionLibrary/BuiltinActions/Dodge/DodgeRight.usd",
+    "back": "MotionLibrary/BuiltinActions/Dodge/DodgeBackward.usd",
+    "bend": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectShinHeightBothHands.usd",
+    "grip": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectKneeHeightBothHands.usd",
+    "lift": "MotionLibrary/BuiltinActions/MoveCarryObject/CarryObjectIdleBothHands.usd",
+    "carry": "MotionLibrary/BuiltinActions/MoveCarryObject/CarryObjectForwardBothHands.usd",
+    "sit": "MotionLibrary/BuiltinActions/Sit/SitAndStandChair.usd",
+    "kneel": "MotionLibrary/BuiltinActions/Sit/SitAndStandGround.usd",
+    "fall": "MotionLibrary/BuiltinActions/Fall/FallForward.usd",
+    "phone": "MotionLibrary/BuiltinActions/PickupPlaceObject/PickupPlaceObjectChestHeightLeftHand.usd"
+  }
+}
