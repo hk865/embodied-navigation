@@ -9,7 +9,7 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json
 from .curation import outdoor_event, validate_event
 
 
-def surface_matches(points, world_to_camera, camera, depth):
+def surface_matches(points, world_to_camera, camera, depth, *, include_projection=False):
     """返回与实测深度相差不超过两厘米的像素序号和模型深度。保留重合点供多物体遮挡复核。"""
     xyz = points @ world_to_camera[:3, :3] + world_to_camera[3, :3]
     xyz *= [1, -1, -1]
@@ -20,7 +20,10 @@ def surface_matches(points, world_to_camera, camera, depth):
     u, v = u[ok], v[ok]
     z = xyz[ok, 2]
     match = np.abs(depth[v, u] - z) <= 0.02
-    return v[match] * width + u[match], z[match]
+    pixels = v * width + u
+    if include_projection:
+        return pixels, match
+    return pixels[match], z[match]
 
 
 def observed_surface(points, world_to_camera, camera, depth):

@@ -18,6 +18,7 @@ import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
+from .reading_boxes import depth_boxes, match_boxes
 
 
 def _write(stream, row):
@@ -123,33 +124,6 @@ def assign_boxes(boxes, signs, view, camera):
     return assignment
 
 
-def _compact(text):
-    return "".join(text.casefold().split())
-
-
-def match_boxes(boxes, indices, sign):
-    """独立文本框才可配对。保留前导零和标点，不拼接相邻文字，不从合框截取子串。"""
-    name, number = sign["text"], str(sign["number"])
-
-    def distinct(i, j):
-        # 同一块区域重复检测出两串字符时，不可充作两块相互独立的标牌文字。
-        a, b = (np.asarray(boxes[k]["quad"], dtype=float) for k in (i, j))
-        return any(np.any((p.mean(axis=0) < q.min(axis=0)) | (p.mean(axis=0) > q.max(axis=0)))
-                   for p, q in ((a, b), (b, a)))
-
-    def hits(convert):
-        words = [i for i in indices if convert(boxes[i]["text"]) == convert(name)]
-        digits = [i for i in indices if convert(boxes[i]["text"]) == convert(number)]
-        both = any(i != j and distinct(i, j) for i in words for j in digits)
-        return dict(name=bool(words), number=bool(digits), pair=both, name_boxes=words, number_boxes=digits)
-
-    strict, folded = hits(str), hits(_compact)
-    merged = [_compact(name + number), _compact(number + name)]
-    joined = [i for i in indices if _compact(boxes[i]["text"]) in merged]
-    wrong = sorted(set(indices) - set(folded["name_boxes"] + folded["number_boxes"] + joined))
-    return dict(strict=strict, folded=folded, merged_boxes=joined, other_boxes=wrong)
-
-
 def _stats(hits, key):
     values = {item: sum(h[key][item] for h in hits) for item in ("name", "number", "pair")}
     values["pair_rate"] = values["pair"] / len(hits) if hits else None
@@ -171,7 +145,7 @@ def verify_exposures(frames, stamps, views, raw, expected):
 
 def _judge(run, score, out, audit, frames, observations):
     from embodied_navigation.common.geometry.camera import PinholeCamera
-    from ..native_curation import camera_views
+    from ..native_curation import camera_views, native_depth_pairs
     from ..rtx_audit import source_rows, RGB
     from .visibility import MIN_PIXELS
 
@@ -197,18 +171,32 @@ def _judge(run, score, out, audit, frames, observations):
     if pixels.shape != (len(stamps), len(signs)):
         raise ValueError("招牌列与封存几何不一致")
     valid = verify_exposures(frames, stamps, views, raw, audit["stamps"][RGB]["received"])
-    summary = compare(frames, observations, signs, pixels[valid], views, camera, out, MIN_PIXELS)
+    summary = compare(frames, observations, signs, pixels[valid], views, camera, out, MIN_PIXELS,
+                      depth_pairs=native_depth_pairs(run / "sensors"))
+    summary["depth_definition"] = ("原严格得分不变。新增逐框证据要求原牌面投影的独立采样像素在框内过半"
+                                   "与实测深度相差至多两厘米，且最邻近框中心的投影点获支持。"
+                                   "争用像素按最坏归属扣除。不替代字符分割，不推断智能体已识别。")
     return summary, refs, config
 
 
-def compare(frames, observations, signs, pixels, views, camera, out, minimum):
+def compare(frames, observations, signs, pixels, views, camera, out, minimum, *, depth_pairs=None):
     """逐个封存的曝光归还给对应的原始彩色帧；每个店牌分别记录分母和误读。"""
+    from .visibility import sign_surfaces
+
     scored = [[] for _ in signs]
+    if depth_pairs is not None:
+        depth_pairs = iter(depth_pairs)
+        surfaces = list(sign_surfaces(dict(signs=signs)))
     sampled_pixels = [[] for _ in signs]
     text_counts = Counter()
     n = 0
     with (out / "matches.jsonl").open("w", encoding="utf-8") as journal:
         for i, frame in enumerate(frames):
+            if depth_pairs is not None:
+                item = next(depth_pairs, None)
+                if item is None or item[0] != frame["stamp_ns"] or item[1] != camera:
+                    raise ValueError("文字框的深度、标定与本次彩色曝光不同步")
+                depth = item[2]
             if frame["index"] is None:
                 continue
             if (n >= len(observations) or frame["index"] != n or observations[n]["index"] != n
@@ -224,9 +212,14 @@ def compare(frames, observations, signs, pixels, views, camera, out, minimum):
                            eligible=support >= minimum)
                 if row["eligible"]:
                     row.update(match_boxes(boxes, assignment[j], sign))
+                    if depth_pairs is not None:
+                        row["depth_support"] = depth_boxes(boxes, assignment[j], sign, surfaces[j], views[stamp],
+                                                           camera, depth, support)
                     scored[j].append(row)
                 _write(journal, row)
             n += 1
+    if depth_pairs is not None and next(depth_pairs, None) is not None:
+        raise ValueError("文字框深度流多出无对应彩色曝光的记录")
     if n != len(observations):
         raise ValueError("整帧识字流多出无法归属的检测记录")
     entries = []
@@ -238,6 +231,9 @@ def compare(frames, observations, signs, pixels, views, camera, out, minimum):
                             eligible=len(hits), strict=_stats(hits, "strict"), folded=_stats(hits, "folded"),
                             no_box=sum(not h["boxes"] for h in hits),
                             merged=sum(bool(h["merged_boxes"]) for h in hits), other_text=dict(other)))
+        if depth_pairs is not None:
+            confirmation = [dict(stamp_ns=h["stamp_ns"], strict=h["depth_support"]["strict"]) for h in hits]
+            entries[-1]["depth_strict"] = _stats(confirmation, "strict")
     return dict(exposures=len(frames), sampled=n, detected_boxes=sum(text_counts.values()),
                 frames_with_text=sum(bool(r["boxes"]) for r in observations), detected_text=dict(text_counts),
                 min_pixels=minimum, signs=entries,
@@ -278,7 +274,8 @@ def audit_signs(run: Path, interval_s=.5, score=None):
     print(out, flush=True)
     receipt = out / "manifest.json"
     scripts = [repo / "scripts/audit_living_signs.py", Path(__file__).resolve(),
-               Path(__file__).with_name("reading_qa.py").resolve()]
+               Path(__file__).with_name("reading_qa.py").resolve(), Path(__file__).with_name("reading_boxes.py"),
+               Path(__file__).with_name("visibility.py"), Path(__file__).parent.parent / "storefront_review.py"]
     command = ["python3", "-B", "scripts/audit_living_signs.py", str(run), "--score", str(score)]
     command.extend(["--all"] if interval_s is None else ["--interval-s", str(interval_s)])
     record = dict(status="incomplete", branch=git("branch", "--show-current"), commit=git("rev-parse", "HEAD"),

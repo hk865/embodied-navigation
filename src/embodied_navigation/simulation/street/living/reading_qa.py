@@ -11,6 +11,7 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from ..native_curation import image_index
 from ..rtx_audit import source_rows
 from .visibility import MIN_PIXELS
+from .reading_boxes import confirmed_boxes, match_boxes
 
 
 RESULTS = ("strict_pair", "misread", "merged", "no_text", "unsampled", "not_visible")
@@ -82,21 +83,35 @@ def _exposures(out, signs, stamps, pixels, physical, ticks):
         for j, sign in enumerate(signs):
             support = int(pixels[i, j])
             visible = support >= MIN_PIXELS
-            result, detail, assigned = "not_visible", None, []
+            result, detail, assigned, extra = "not_visible", None, [], {}
             if index is not None:
                 match = next(matches, None)
                 if (match is None or match["index"] != index or match["stamp_ns"] != stamp
                         or match["sign"] != j or match["sign_pixels"] != support or match["eligible"] != visible):
                     raise ValueError("招牌判卷归属、时戳或深度像素数不一致")
-                assigned = [words["boxes"][k]["text"] for k in match["boxes"]]
+                indices = match["boxes"]
+                if (any(type(k) is not int or not 0 <= k < len(words["boxes"]) for k in indices)
+                        or sorted(set(indices)) != indices):
+                    raise ValueError("招牌文字框索引越界、重复或错序")
+                assigned = [words["boxes"][k]["text"] for k in indices]
                 if visible:
+                    calculated = match_boxes(words["boxes"], indices, sign)
+                    if any(match[k] != value for k, value in calculated.items()):
+                        raise ValueError("文字框与原始识别结果不能复现同帧判卷")
+                    if "depth_support" in match:
+                        proof = match["depth_support"]
+                        checks = proof["evidence"]
+                        if ([c["index"] for c in checks] != indices
+                                or confirmed_boxes(words["boxes"], checks, sign) != proof):
+                            raise ValueError("文字框深度支持与配对复算不一致")
+                        extra["depth_strict_pair"] = proof["strict"]["pair"]
                     result, detail = recognition(match, assigned)
             elif visible:
                 result = "unsampled"
             yield dict(sign=j, name=sign["text"], number=str(sign["number"]), stamp_ns=stamp,
                        physical_step_ns=int(physical[i]), sign_pixels=support, visible=visible,
                        rgb_sha256=frame["rgb_sha256"], index=index, assigned_text=assigned,
-                       result=result, misread_reason=detail)
+                       result=result, misread_reason=detail, **extra)
     if any(next(stream, None) is not None for stream in (frames, readings, matches)):
         raise ValueError("补录出现无对应曝光的图像、识字结果或判卷行")
 
@@ -182,6 +197,7 @@ def _appendix(run, score, out, receipt, summary):
         physical = np.rint(data["times"] * 1e9).astype("i8")
     labels = [Counter() for _ in signs]
     first_seen, first_read = {}, {}
+    depth_tested, depth_hits = Counter(), [[] for _ in signs]
     ledger = out / "qa_sign_frames.jsonl"
     with ledger.open("x", encoding="utf-8") as stream:
         for row in _exposures(out, signs, stamps, pixels, physical, ticks):
@@ -191,8 +207,20 @@ def _appendix(run, score, out, receipt, summary):
                 first_seen.setdefault(j, row["stamp_ns"])
             if row["result"] == "strict_pair":
                 first_read.setdefault(j, row["stamp_ns"])
+            if "depth_strict_pair" in row:
+                depth_tested[j] += 1
+                if row["depth_strict_pair"]:
+                    depth_hits[j].append(row["stamp_ns"])
             print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=stream)
     result = _reconcile(load_json(score / "qa.json"), signs, summary, labels, first_seen, first_read, routes)
+    for j, info in enumerate(summary["signs"]):
+        if "depth_strict" in info or depth_tested[j]:
+            value = info["depth_strict"]
+            first = depth_hits[j][0] if depth_hits[j] else None
+            if (depth_tested[j] != info["eligible"] or value["pair"] != len(depth_hits[j])
+                    or value["first_pair_stamp_ns"] != first):
+                raise ValueError("逐框深度复核缺少有效曝光或与原始配对汇总不一致")
+            result["targets"][j]["depth_strict"] = value
     evidence = {key: receipt["outputs"][key] for key in ("frames.jsonl", "ocr.jsonl", "matches.jsonl", "summary.json")}
     if any(sha256_file(out / k) != digest for k, digest in evidence.items()):
         raise ValueError("招牌补录期间原始识字或判卷文件发生变化")

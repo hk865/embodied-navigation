@@ -89,7 +89,7 @@ def cleared_pixels(points, view, camera, depth):
     return int(np.count_nonzero(np.isfinite(z) & (z > back + .08)))
 
 
-def _signs(director):
+def sign_surfaces(director):
     for spec in director["signs"]:
         w, h = spec["size_m"]
         x, z = np.meshgrid(np.linspace(-w/2, w/2, 301), np.linspace(-h/2, h/2, 26))
@@ -129,7 +129,7 @@ def review_depth(run, frames, motion, director, surfaces):
     models = [actor["model"] for actor in director["actors"]]
     hip, head = [director["parts"].index(name) for name in ("Hip", "Head")]
     heads = motion["bodies"][:, :, head]
-    targets = list(_signs(director))
+    targets = list(sign_surfaces(director))
     prop_specs = director["props"]
     with np.load(run / "private/prop_surfaces.npz", allow_pickle=False) as data:
         objects = [data[str(i)] for i in range(len(prop_specs))]
