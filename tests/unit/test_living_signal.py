@@ -2,6 +2,8 @@
 
 from unittest import TestCase
 
+import numpy as np
+
 from embodied_navigation.common.runtime_io import load_json
 from embodied_navigation.project import project_root
 from embodied_navigation.simulation.street.living.schedule import Schedule
@@ -43,6 +45,27 @@ class PedestrianClockTests(TestCase):
 
 
 class FixtureTests(TestCase):
+    def test_boulevard_poles_leave_crossings_queues_and_stops_clear(self):
+        layout = load_json(STREET / "boulevard.json")
+        furniture = [dict(name=name, xyz_m=[x, y, layout["floor_m"] + (dz[0] if dz else 0.)], angle=yaw)
+                     for name, x, y, yaw, *dz in layout["objects"]]
+        mounted = list(_fixtures(layout, furniture))
+        self.assertEqual(len(mounted), 6)
+        boxes = []
+        for _, lamp in mounted:
+            x, y, z = lamp["xyz_m"]
+            self.assertGreater(z - layout["floor_m"], 2.)
+            boxes.append([[x - .15, y - .15, layout["floor_m"]], [x + .15, y + .15, z]])
+        before, after = Network(layout, []), Network(layout, boxes)
+        self.assertEqual(after.lanes, before.lanes)
+        for key in after.opposite:
+            for i in range(after.points[key].capacity):
+                np.testing.assert_allclose(after.crosswalk_goal(key, rank=i), before.crosswalk_goal(key, rank=i))
+        self.assertTrue(all(after.free(point.xy) for point in after.points.values()))
+        self.assertTrue(all(after.free(np.asarray(actor[1:3])) for actor in layout["cast"]))
+        route = np.asarray(layout["route"])
+        self.assertTrue(all(after.connects(a, b[None])[0] for a, b in zip(route, route[1:])))
+
     def test_old_recording_and_hospital_do_not_install_new_signals(self):
         old = load_json(STREET / "boulevard.json")
         old.pop("pedestrian_signals", None)
