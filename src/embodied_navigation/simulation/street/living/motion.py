@@ -293,7 +293,14 @@ class MotionGraph:
                 self.crossfade.pop(i, None)
                 if tag in GAITS and old in GAITS:
                     previous = self.bank.ranges[model, old]
-                    self.crossfade[i] = (old, previous, self.gait_phase[i])
+                    residual = None
+                    if seconds - self.start[i] < self.duration:
+                        # 上次变速还未混合完，保留上一姿态相对源片的偏差，不能瞬间跳回干净源片。
+                        shift = self.previous[0][i] - self.samples[0][i]
+                        spin_delta = (Rotation.from_quat(self.previous[1][i])
+                                      * Rotation.from_quat(self.samples[1][i]).inv())
+                        residual = shift, spin_delta
+                    self.crossfade[i] = old, previous, self.gait_phase[i], residual
                     self.gait_phase[i] = transfer_phase(old, tag, d.distance, self.gait_phase[i], previous, info)
             frame = key_frame(tag, d, *info, self.gait_phase[i] if tag in GAITS else self.phases[i])
             frames.append(2 * info[0] + info[1] - frame if reverse else frame)
@@ -327,21 +334,27 @@ class MotionGraph:
             q[np.ix_(devices, grip.indices)] = grip.fingers[self.ids[devices]]
         if self.previous is None:
             self.origins = t.copy(), q.copy()
+            self.samples = self.origins
             self.start.fill(seconds - self.duration)
         else:
             for i, (key, old) in enumerate(zip(keys, self.tags)):
                 # 同一片段可被两段日程接力复用，动作时钟归零时也要从上一姿态混合。
                 # 跨步由里程驱动。反放、循环及停帧均不按采样帧序号判断。
                 restarted = key[0] not in GAITS and drives[i].elapsed + 1.e-8 < self.elapsed[i]
+                # 原地转身动捕首尾脚位不同，反复转身接缝按本人的混合时长衔接。
+                if key[0].startswith("turn_"):
+                    n = self.bank.ranges[self.models[i], key[0]][1]
+                    restarted |= int(30 * drives[i].elapsed / n) != int(30 * self.elapsed[i] / n)
                 if key != old or restarted:
                     self.start[i] = seconds
                     self.origins[0][i] = self.previous[0][i]
                     self.origins[1][i] = self.previous[1][i]
             x = np.minimum(1., (seconds - self.start) / self.duration).astype(np.float32)[:, None, None]
+            self.samples = t, q
             if self.crossfade:
                 # 两个步态同时按当前里程推进。把旧步态冻在原地会让支撑足跟着机体向前滑。
                 old_frames = {}
-                for i, (tag, info, phase) in list(self.crossfade.items()):
+                for i, (tag, info, phase, _) in list(self.crossfade.items()):
                     if x[i, 0, 0] >= 1.:
                         del self.crossfade[i]
                     else:
@@ -350,6 +363,11 @@ class MotionGraph:
                     rows = list(old_frames)
                     a, b = self.bank.sample(self.ids[rows], np.array(list(old_frames.values())))
                     for j, i in enumerate(rows):
+                        residual = self.crossfade[i][3]
+                        if residual is not None:
+                            shift, spin_delta = residual
+                            a[j] += shift
+                            b[j] = (spin_delta * Rotation.from_quat(b[j])).as_quat()
                         if drives[i].overlay and drives[i].overlay == self.tags[i][2]:
                             arm = self._arm(drives[i].overlay)
                             a[j, arm], b[j, arm] = t[i, arm], q[i, arm]
