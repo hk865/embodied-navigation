@@ -9,7 +9,7 @@ import numpy as np
 from embodied_navigation.common.geometry.rigid import wrap_angle
 
 from ..patrol_metrics import closest_approach
-from .activities import Activities
+from .activities import Activities, fall_velocity
 from .citizens import Intent, NpcArchetype, spawn
 from .bottle import PersonalBottle
 from .motion import Drive, RETRIEVE_S
@@ -155,6 +155,8 @@ class LivingWorld:
         return goal
 
     def _policy(self, p, intent, seen):
+        if intent.label == "fallen":
+            return fall_velocity(p, self.time, self.dt)
         if intent.goal is None:
             return np.zeros(2)
         target = self._waypoint(p, intent.goal)
@@ -197,7 +199,7 @@ class LivingWorld:
             velocity = velocity * max(.0, math.cos(change))
         p.velocity = velocity
         p.xy = p.xy + velocity * dt
-        step = math.hypot(*velocity) * dt
+        step = 0. if intent.label == "fallen" else math.hypot(*velocity) * dt
         p.covered += step
         p.energy = max(0., min(1., p.energy - step * (.027 - .019 * p.traits.stamina)
                                + (.082 * dt if intent.label == "seated" else 0.)))
@@ -252,6 +254,10 @@ class LivingWorld:
         for p, d in zip(self.people, self.intents):
             p.anchored = d.goal is None
         velocities = [self._policy(p, d, s) for p, d, s in zip(self.people, self.intents, seen)]
+        # 以下是接触约束，不改变任何意图。倒地根和步行根一起扫掠，不能先移到落点再判断相交。
+        for p, d in zip(self.people, self.intents):
+            if d.label == "fallen":
+                velocities[p.index] = limit_footstep(velocities[p.index], robot.xyz[:2] - p.xy, self.dt)
         fractions = sweep_fraction(np.array([p.xy for p in self.people]), np.array(velocities) * self.dt)
         for p, d, v, s, ratio in zip(self.people, self.intents, velocities, seen, fractions):
             self._integrate(p, d, v * ratio, s)

@@ -4,11 +4,55 @@ import unittest
 
 import numpy as np
 
-from embodied_navigation.simulation.street.living.perception import Sense, StimulusBus, Visual
+from embodied_navigation.simulation.street.living.activities import fall_velocity
+from embodied_navigation.simulation.street.living.perception import Percept, Sense, StimulusBus, Visual
+from embodied_navigation.simulation.street.living.steering import bearing
 from living_fixtures import dog, world
 
 
 class ResponseTests(unittest.TestCase):
+    def test_dog_that_can_accelerate_into_landing_delays_onset(self):
+        scene = world()
+        a, p = scene.activities, scene.people[6]
+        a.gates.add("fall")
+        forward = bearing(scene.net.points[p.home].yaw)
+        side = np.array([-forward[1], forward[0]])
+        initial = p.xy.copy()
+        for step in range(16):
+            now = .1 * step
+            speed = min(.9, 2.*now)
+            y = 1.1 - (now**2 if now < .45 else .2025 + .9*(now-.45))
+            a.advance(dog(initial + 1.72*forward + y*side, -speed*side))
+            self.assertEqual(a.next(p, now, Percept()).label, "winded")
+        np.testing.assert_array_equal(initial, p.xy)
+        self.assertNotIn("person_fall", {e["kind"] for e in scene.log})
+        a.advance(dog(initial + 8.*side))
+        self.assertEqual(a.next(p, 2., Percept()).label, "fallen")
+        self.assertEqual(a.next(p, 2.8, Percept()).label, "fallen")
+        np.testing.assert_array_equal(initial, p.xy)
+        increments = np.array([fall_velocity(p, 2.+i*.1, .1)*.1 for i in range(20)])
+        np.testing.assert_allclose(increments.sum(axis=0), forward*1.84, atol=1e-10)
+        self.assertLess(np.max(np.linalg.norm(increments, axis=1)), .18)
+        self.assertAlmostEqual(np.linalg.norm(increments[14:]), 0.)
+
+    def test_late_blocker_limits_actual_fall_increment_not_the_animation_clock(self):
+        scene = world()
+        p = scene.people[6]
+        p.start("fallen", 0., 23.)
+        p.fall_heading = p.yaw
+        forward = bearing(p.yaw)
+        origin = p.xy.copy()
+        blocker = dog(origin + .94*forward)
+        for i in range(16):
+            hips = np.array([np.r_[q.xy, .9] for q in scene.people])
+            drives = scene.decide(i/10, blocker, hips + [0, 0, .66], np.tile([1., 0., 0.], (len(hips), 1)),
+                                  hips, lambda *_: False)
+            self.assertGreaterEqual(np.linalg.norm(p.xy - blocker.xyz[:2]), .84 - 1.e-8)
+        self.assertAlmostEqual(drives[6].elapsed, 1.6)
+        self.assertEqual(drives[6].action, "fall")
+        self.assertEqual(p.covered, 0.)
+        self.assertAlmostEqual(np.linalg.norm(p.xy - origin), .1)
+
     def test_sound_does_not_identify_the_patient_or_remove_phone_latency(self):
         env = world()
         p = env.people[1]

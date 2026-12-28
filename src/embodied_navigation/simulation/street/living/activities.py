@@ -17,6 +17,18 @@ from .reaction import face
 from .steering import WALK_ACCELERATION, bearing
 
 
+# 失衡动捕的根向前位移。骨架驱动只保留局部姿势，平移先过每步机械限幅。
+FALL_TIME_S = (0., .33, .67, 1., 1.33)
+FALL_TRAVEL_M = (0., .38, .97, 1.53, 1.84)
+
+
+def fall_velocity(person, now, dt):
+    """按同一动作时钟提取本步增量。遇实体后不在下一拍补做被截断的位移。"""
+    t = now - person.phase_since
+    before, after = np.interp((t, t+dt), FALL_TIME_S, FALL_TRAVEL_M)
+    return bearing(person.fall_heading) * ((after - before) / dt)
+
+
 @dataclass
 class Item:
     kind: str
@@ -288,20 +300,26 @@ class Activities:
         """导演只在身体扫掠段可用时释放失衡动作。预测来人时只延后开场，不给角色提供隐蔽目标。"""
         start = person.xy
         axis = bearing(yaw)
-        end = start + 1.84 * axis
+        length, span = FALL_TRAVEL_M[-1], FALL_TIME_S[-1]
+        end = start + length * axis
         if not self.net.free(end) or not self.net.connects(start, end[None])[0]:
             return False
         others = [(p.xy, p.velocity, .68) for p in self.people if p is not person]
         if self.carrier_state is not None:
             robot = self.carrier_state
-            others.append((robot.xyz[:2], robot.velocity[:2], .92))
+            # 启动前机器狗可能原地静止，随后加速切入。按受限前进上限给落区留出一段可达距离。
+            # 该检查只延后失衡，不给本人或目击者发送视野外的位姿。
+            delta = robot.xyz[:2] - start
+            projection = min(length, max(0., float(delta @ axis)))
+            if math.hypot(*(delta - projection * axis)) < .92 + span * max(1., robot.speed):
+                return False
         for origin, v, clearance in others:
             delta = origin - start
-            projection = min(1.84, max(0., float(delta @ axis)))
+            projection = min(length, max(0., float(delta @ axis)))
             if math.hypot(*(delta - projection * axis)) < clearance:
                 return False
-            relative = v - axis * (1.84 / 1.33)
-            t = min(1.33, max(0., -float(relative @ delta) / max(float(relative @ relative), 1.e-8)))
+            relative = v - axis * (length / span)
+            t = min(span, max(0., -float(relative @ delta) / max(float(relative @ relative), 1.e-8)))
             if math.hypot(*(delta + t * relative)) < clearance + .14:
                 return False
         return True
@@ -316,11 +334,8 @@ class Activities:
                 return Intent("winded", pose="tired", face=q.yaw)
             p.start("fallen", now, p.rng.uniform(12., 25.) + 5.4)
             p.impacted, p.assisted_at, p.checked_at = False, math.inf, math.inf
-            p.hold_origin, p.fall_heading = p.xy.copy(), q.yaw
+            p.fall_heading = q.yaw
             self.announce("person_fall", p, "loss_of_balance")
-        t = now - p.phase_since
-        dist = np.interp(t, [0., .33, .67, 1., 1.33], [0., .38, .97, 1.53, 1.84])
-        p.xy = p.hold_origin + dist * bearing(p.fall_heading)
         p.due = min(p.due, max(p.phase_since + 9., p.checked_at + 8.))
         if now < p.due:
             return Intent("fallen", pose="fall", duration=p.due - p.phase_since, face=p.fall_heading)
