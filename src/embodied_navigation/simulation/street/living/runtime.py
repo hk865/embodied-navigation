@@ -135,9 +135,10 @@ class Crowd:
     def finish(self, stage):
         self.stage = stage
         obstacles, sight = geometry(stage, self.layout, self.facts, self.city)
-        atomic_write_json(self.private / "facts.json", self.facts, ensure_ascii=False)
         self.world = LivingWorld(self.spec, self.layout, self.motion, self.plan["episode"],
                                  self.plan["population"], self.plan["seed"], obstacles)
+        self.facts["walkways"] = self.world.net.measure_connectivity()
+        atomic_write_json(self.private / "facts.json", self.facts, ensure_ascii=False)
         people = self.world.people
         models = [p.model for p in people]
         bank = MotionBank(data_root() / self.plan["bank"], models)

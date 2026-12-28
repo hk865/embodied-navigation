@@ -75,6 +75,16 @@ class Network:
             for side in (1, -1):
                 self.graphs[side] = self._graph(nodes[[self.bank(p, .48) == side for p in nodes]])
 
+    def measure_connectivity(self):
+        """按原始路网节点统计通达性，拦截辅助体或坐标单位错误导致的全场冻结。"""
+        n = len(self.nodes)
+        distance = self.graphs[0][1][:n, :n]
+        reachable = np.isfinite(distance) & (distance > 0.)
+        if not reachable.any():
+            raise ValueError("舞台障碍阻断了全部人行线路，请检查导航辅助体、楼层和模型单位")
+        return dict(nodes=n, connected_nodes=int(reachable.any(axis=1).sum()),
+                    connected_pairs=int(np.count_nonzero(np.triu(reachable))))
+
     def _graph(self, nodes):
         edges = np.zeros((len(nodes), len(nodes)))
         for i, point in enumerate(nodes):

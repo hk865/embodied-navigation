@@ -92,6 +92,32 @@ def _box(cache, prim):
     return np.array([aligned.GetMin(), aligned.GetMax()])
 
 
+def _obstacle_roots(parent, facts):
+    """导航烘焙体描述通行域。只拆开含这类辅助体的容器，保留同一分组内的墙和家具。"""
+    from pxr import Usd
+
+    containers = set()
+    volumes = []
+    for prim in Usd.PrimRange(parent):
+        if prim.GetTypeName() != "NavMeshVolume":
+            continue
+        volumes.append(str(prim.GetPath()))
+        group = prim.GetParent()
+        while group != parent and group not in containers:
+            containers.add(group)
+            group = group.GetParent()
+    facts["navigation_volumes"] = volumes
+
+    def solids(group):
+        for prim in group.GetChildren():
+            if prim in containers:
+                yield from solids(prim)
+            elif prim.GetTypeName() != "NavMeshVolume":
+                yield prim
+
+    yield from solids(parent)
+
+
 def geometry(stage, layout, facts, city):
     """避碰取全尺寸足迹。长椅背和座面分开挡视线，避免把座面上的物品藏于实心盒。"""
     from pxr import Usd, UsdGeom, UsdPhysics
@@ -102,7 +128,7 @@ def geometry(stage, layout, facts, city):
     floor = layout["floor_m"]
     low, high = np.array(layout["bounds"]).reshape(2, 2)
     parent = stage.GetPrimAtPath("/World/envs/env_0" if city else "/Root")
-    for prim in parent.GetChildren():
+    for prim in _obstacle_roots(parent, facts):
         region = cache.ComputeWorldBound(prim).ComputeAlignedRange()
         if region.IsEmpty():
             continue
