@@ -583,6 +583,11 @@ def read_submission(runs, path, expected):
 
 
 def review(run: Path, reports: Path | None = None, answers: Path | None = None):
+    """原调用方只取评分内容。"""
+    return review_receipt(run, reports, answers)[1]
+
+
+def review_receipt(run: Path, reports: Path | None = None, answers: Path | None = None):
     """原生模式只读采集和报警。评分输出不能覆盖运行数据、历史评分或智能体收件箱。"""
     root = data_root()
     check_volume(root, 32*1024**2)
@@ -643,4 +648,4 @@ def review(run: Path, reports: Path | None = None, answers: Path | None = None):
                    physical_steps=len(motion["times"]), depth_frames=checks["observations"], rows=len(rows),
                    outputs={v.name: sha256_file(v) for v in out.iterdir() if v.name != "manifest.json"})
     atomic_write_json(out / "manifest.json", receipt, ensure_ascii=False, indent=2, allow_nan=False)
-    return checks
+    return out, checks
