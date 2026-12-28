@@ -238,6 +238,10 @@ def build_request(
     return payload
 
 
+class LegSuperseded(RuntimeError):
+    """避险协作者观察到的目标已被操作者撤销、替换或排队覆盖。"""
+
+
 def submit(
     mailbox: str | Path,
     *,
@@ -247,8 +251,9 @@ def submit(
     pose_source: str | None = None,
     run_id: str | None = None,
     extra: dict[str, Any] | None = None,
+    cancel_if_last: int | None = None,
 ) -> dict[str, Any]:
-    """Serialize seq allocation and write both the ordered inbox entry and request.json."""
+    """在同一把写锁内分配序号并投递。指定目标的取消不能误清除后来排队的新指令。"""
     mailbox_path = Path(mailbox)
     if not mailbox_path.is_dir():
         raise FileNotFoundError(f"mailbox does not exist: {mailbox_path}")
@@ -263,6 +268,18 @@ def submit(
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
             seq = _next_sequence_unlocked(mailbox_path)
+            if cancel_if_last is not None:
+                if action != "cancel" or type(cancel_if_last) is not int or cancel_if_last <= 0:
+                    raise ValueError("定向撤销仅接受一个正整数航点序号")
+                current = read_observation(mailbox_path) or {}
+                active = current.get("waypoints", {})
+                if (seq != cancel_if_last + 1 or run_id != run_id_for(mailbox_path) or current.get("run_id") != run_id
+                        or current.get("pose_source") != pose_source or current.get("no_gt_pose_used") is not True
+                        or (mailbox_path / "observation.json").is_symlink()
+                        or active.get("active_action") != "goto" or active.get("queued") != 0
+                        or type(active.get("active_seq")) is not int or active["active_seq"] != cancel_if_last
+                        or active.get("active_action_epoch") != resolved_extra.get("action_epoch")):
+                    raise LegSuperseded("已结算或出现后续动作，不撤销")
             payload = build_request(
                 seq=seq,
                 action=action,

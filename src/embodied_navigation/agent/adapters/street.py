@@ -42,8 +42,11 @@ class _StreetSession(DynaNavAdapter):
         source, self._frame = ("backend_corrected", "map") if backend_pose else ("livo_post_vio", "dynanav_lio_map")
         super().__init__(capture.resolve(), pose_source=source)
         self._last_stamp = None
+        self.leg = None
+        self.cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
 
     def read_observation(self) -> dict[str, Any] | None:
+        self.leg = None
         if self.mailbox.is_symlink() or (self.mailbox / "observation.json").is_symlink():
             raise ValueError("观测邮箱不能重定向")
         obs = waypoint_mailbox.read_observation(self.mailbox)
@@ -91,6 +94,17 @@ class _StreetSession(DynaNavAdapter):
             raise ValueError("原生位姿必须给出有限三维坐标及航向")
         self._sync_epoch_from_obs(obs)
         self._last_stamp = stamp
+        # 单段避险只消费已生效的请求，不向普通观测增加控制器状态或外部字段。
+        w = obs.get("waypoints") or {}
+        if (obs.get("protocol_version") == waypoint_mailbox.PROTOCOL_VERSION and pose.get("fresh") is True
+                and isinstance(w, dict) and w.get("active_action") == "goto" and type(w.get("active_seq")) is int
+                and w.get("queued") == 0 and w.get("active_action_epoch") == self.action_epoch):
+            command = obs.get("command")
+            values = command.get("last_request") if isinstance(command, dict) else None
+            if (isinstance(values, list) and len(values) == 3
+                    and all(type(n) in (int, float) and np.isfinite(n) for n in values)
+                    and all(abs(v) <= cap for v, cap in zip(values, (1., .05, .15)))):
+                self.leg = dict(seq=w["active_seq"], stamp_ns=stamp, requested=tuple(values))
         return dict(pose=dict(position_xyz_m=position.tolist(), yaw_rad=float(yaw), fresh=pose.get("fresh") is True,
                               source=self.pose_source, map_frame=self._frame, sensor_frame="go2_imu",
                               stamp_ns=stamp), action_epoch=self.action_epoch)
@@ -121,6 +135,54 @@ class StreetGo2:
 
     def submit_cancel(self):
         return self._native.submit_cancel()
+
+    def leg_status(self, seq: int):
+        """只给出指定航点的执行状态和本体运动请求，不暴露回执原文。"""
+        if type(seq) is not int or seq <= 0:
+            raise ValueError("需要已接收的正整数航点序号")
+        session = self._native
+        session.read_observation()
+        if session.cursor.path.is_symlink():
+            raise ValueError("回执不能重定向")
+        rows = session.cursor.poll()
+        outcome = waypoint_mailbox.match_action_result(rows, seq, session.run_id)
+        if outcome:
+            return outcome["status"], None
+        if not any(r.get("event") == "waypoint_accepted" and r.get("run_id") == session.run_id
+                   and type(r.get("seq")) is int and r["seq"] == seq
+                   and r.get("action_epoch") == session.action_epoch
+                   and r.get("pose_source") == session.pose_source for r in rows):
+            return "unconfirmed", None
+        if session.leg is None or session.leg["seq"] != seq:
+            return "inactive", None
+        return "tracking", session.leg
+
+    def cancel_leg(self, seq: int, *, timeout_s: float = 12.):
+        """只撤销仍独占邮箱的本段，沿用操作者动作代次。投递、撤销旧段、接收新请求分开核实。"""
+        session = self._native
+        status, leg = self.leg_status(seq)
+        if leg is None:
+            return dict(status=status)
+        try:
+            sent = waypoint_mailbox.submit(session.mailbox, action="cancel", run_id=session.run_id,
+                                           pose_source=session.pose_source, cancel_if_last=seq,
+                                           extra={"action_epoch": session.action_epoch})
+        except waypoint_mailbox.LegSuperseded:
+            return dict(status="superseded")
+        answer = waypoint_mailbox.wait_for_action(session.mailbox, sent["seq"], timeout_s)
+        rows = session.cursor.poll()
+
+        def matches(row, number):
+            return (row.get("run_id") == session.run_id and type(row.get("seq")) is int and row["seq"] == number
+                    and row.get("action_epoch") == session.action_epoch)
+
+        closed = any(r.get("event") == "action_cancelled" and matches(r, seq)
+                     and r.get("cancelled_by_seq") == sent["seq"] and r.get("action") == "goto" for r in rows)
+        accepted = (answer.get("event") == "cancel_accepted" and answer["success"] and
+                    any(r.get("event") == "cancel_accepted" and matches(r, sent["seq"]) for r in rows))
+        confirmed = accepted and closed
+        return dict(status="cancelled" if confirmed else "unconfirmed", cancel_seq=sent["seq"],
+                    stamp_ns=leg["stamp_ns"], accepted=accepted, closed=closed)
 
     def submit_stop(self):
         return self._native.submit_stop()
