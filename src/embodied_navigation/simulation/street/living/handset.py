@@ -32,15 +32,16 @@ def reading_pose(rig, walk, t, q, offset):
     basis = frame * torso.mean().inv()
     # 读屏时的自然持距短于举机取景。仰角和视线分别给定，避免将前臂与机背法线强行对齐。
     screen = world[:, chest, :3, 3] + frame.apply(relative)
-    screen += basis.apply(Rotation.from_euler("ZY", [.24, .53]).apply([.445, 0., 0.]))
+    screen += basis.apply(Rotation.from_euler("ZY", [.33, .53]).apply([.49, 0., 0.]))
     wrist = rig.names.index("L_Hand")
     arm = rig.names.index("L_Upperarm")
-    aim = basis * Rotation.from_euler("ZYZ", [.24, .065, -np.pi/2])
+    # 让持机一侧的肘、腕与掌根更接近直线，留出拇指活动所需的斜视角。
+    aim = basis * Rotation.from_euler("ZYZ", [.10, .07, -np.pi/2])
     held = Rotation.from_matrix(world[:, wrist, :3, :3])
     target = Rotation.from_quat(blend(held.as_quat(), aim.as_quat(), .92))
     reach = world[:, wrist, :3, 3] - world[:, arm, :3, 3]
     goal = screen - target.apply(offset) + .17 * (reach - reach.mean(axis=0))
-    parent = reach_arm(rig, world, q, "L", wrist, goal, basis.apply([.03, .43, -1.]))
+    parent = reach_arm(rig, world, q, "L", wrist, goal, basis.apply([.03, .23, -1.]))
     q[:, wrist] = (parent.inv() * target).as_quat()
 
 

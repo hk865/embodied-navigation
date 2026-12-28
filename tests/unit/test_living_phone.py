@@ -34,6 +34,17 @@ def reach(arm, yaw):
 
 
 class ReadingPoseTest(unittest.TestCase):
+    def test_screen_is_readable_without_turning_palm_away_from_forearm(self):
+        # 三种臂长用相同的掌心坐标系。指根方向取十款原骨架的局部单位均值。
+        finger = np.array([-.053, .982, .179])
+        for length in (.24, .27, .30):
+            _, pose, line = reach(length, .72)
+            forearm = pose[0, 6, :3, 3] - pose[0, 5, :3, 3]
+            wrist = pose[0, 6, :3, :3]
+            self.assertGreater((forearm @ wrist @ finger) / (np.linalg.norm(forearm) * np.linalg.norm(finger)),
+                               np.cos(np.deg2rad(35.)))
+            self.assertGreater(line[0] @ wrist[:, 1] / np.linalg.norm(line[0]), np.cos(np.deg2rad(35.)))
+
     def test_wrist_comes_in_without_moving_eyes_or_shortening_bones(self):
         for arm in (.24, .30):
             before, after, line = reach(arm, 0.)
