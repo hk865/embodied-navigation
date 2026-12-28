@@ -23,7 +23,7 @@ done
 python3 -B scripts/prepare_living_crowd.py --isaac-root "$K"
 ```
 
-资产按哈希复核，已有完整副本会复用。本机可取 `U="$R/urbanverse-ready-20261227T092734.427898Z"` 和 `BK="$R/living-bank-20261228T044646.363404Z"`。动作库按 `living_motion.json` 指纹约束，跨角色模型或动作修订须重建。许可范围沿用[人物资产核查](PEOPLE.md#资产与动作机制)与[官方条款](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/common/licenses-isaac-sim.html)。Rivermark 街具取自 Isaac 6.0 的 Outdoor 环境，保存依赖清单和散列，收据 `assets-20261228T033713.281858Z`。自拟招牌、编号、配色和编排用于研究，未打包分发源角色、游戏地图或动作文件。
+资产按哈希复核，已有完整副本会复用。本机可取 `U="$R/urbanverse-ready-20261227T092734.427898Z"` 和 `BK="$R/living-bank-20261228T060518.145765Z"`。动作库按 `living_motion.json` 指纹约束，跨角色模型或动作修订须重建。许可范围沿用[人物资产核查](PEOPLE.md#资产与动作机制)与[官方条款](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/common/licenses-isaac-sim.html)。Rivermark 街具取自 Isaac 6.0 的 Outdoor 环境，保存依赖清单和散列，收据 `assets-20261228T033713.281858Z`。自拟招牌、编号、配色和编排用于研究，未打包分发源角色、游戏地图或动作文件。
 
 ```bash
 python3 -B scripts/run_street_go2.py --domain "$DOMAIN" --isaac-root "$K" \
@@ -34,7 +34,7 @@ python3 -B scripts/run_street_go2.py --domain "$DOMAIN" --isaac-root "$K" \
 ```
 
 - 选择未占用的 ROS 域，保留启动器的独占检查。去掉 `--urbanverse "$U"` 进入室内。驻足只检验交互、采集、停车与负对照。未发出运动指令时不会从钟表时间生成巡逻进度。
-- 移动时去掉 `--observe-until`，修改 `--living`，取关卡默认时长或显式传 `--seconds 240`。对 `T` 即启动器打印的目录，使用[当前代观测和航点接口](../../.agents/skills/dynanav-explore/references/native-interface.md)，请求路径为 `$T/native/capture`。必须收到同序号回执。终止须另核停车和进程清理。默认 PCT 与 SCAN，既有 `NAVIGATION_BACKEND=native_route` 指定原生路线跟随，后者需要独立观察与抢占。速度参数为命令上限。
+- 移动时去掉 `--observe-until`，修改 `--living`，取关卡默认时长或显式传 `--seconds 240 --patrol-until 232`。在巡查模式下，启动器按本轮新鲜估计的源时戳申请终止。操作者可以提前结束，主动终止、按时申请和超时分开核验。对 `T` 即启动器打印的目录，使用[当前代观测和航点接口](../../.agents/skills/dynanav-explore/references/native-interface.md)，请求路径为 `$T/native/capture`。必须收到同序号回执。终止须另核停车和进程清理。默认 PCT 与 SCAN，既有 `NAVIGATION_BACKEND=native_route` 指定原生路线跟随，后者需要独立观察与抢占。速度参数为命令上限。
 - 决策只能读本轮传感器、实测估计与受限回执。默认 `livo_post_vio`，可显式选 `--backend-pose`。点云仅用同源同戳 LIO 位姿。禁止把估计来源混用或把后端校正误当作点云自动回写。运动开始前的地图、布景坐标、私人录像与地图真值均不得参与选点。
 - 为 Agent 单独挂载白名单输入。模型人格、出生位置、锚点、事件、接触、全身姿态与评分都在仿真进程或私卷。主机同一用户可读的整个运行目录不构成权限沙箱。不得把配置、日志、私卷、原生命令行、仿真位姿和人审结果挂入决策容器。
 
@@ -46,13 +46,17 @@ python3 -B scripts/run_street_go2.py --domain "$DOMAIN" --isaac-root "$K" \
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTDDS_BUILTIN_TRANSPORTS=UDPv4
 python3 -B scripts/observe_street_sensors.py --output "$T/measured/egoview" \
   --domain "$DOMAIN" --imu-mount 0.020153064280748367 0 -0.005108955316245556 \
-  --max-hz 3 --archive-count 35 --archive-every-s 1.75
+  --max-hz 6 --stale-s 2 --archive-count 168 --archive-every-s 1.75
 ```
 
 - [只读端](../../src/embodied_navigation/perception/street_observer.py) 的输入为 `/dynanav/camera`、`/dynanav/rtx_livo/cloud_registered_full` 和 `/dynanav/rtx_livo/aft_mapped_to_init`。要求实测消息头纳秒相等。没有深度补洞，没有标签和任何上帝视角。缺帧时丢弃不可能配齐的组，积压时只渲染最新组合。
 - 上述传输组合且未预设其他 DDS 配置时，只读进程自动沿用[既有选择器](../../scripts/dynanav_observer_transport.py)请求 4 MiB 接收缓冲。控制器、录包进程和系统网络设置不受影响。已预设的 XML 优先级更高。实际送达率仍须读 `summary.json`，不能用成功加载配置代替测量。
 - 调用 `read_latest`，固定启动时 `summary.json` 的 `started_monotonic_ns`。过期、停机和正在原子替换时不提供旧观测。左为前向 RGB、右为自车朝上的 360° 栅格，三态为未知、地面回波和障碍回波。未知区域不能当作可通行空间。该图不替代膨胀扫掠证明。
 - 这里提供受限运动、抢占和感知契约。S0 动作集、S1 的信号与异步推理、S2 的报告和 S3 的跨任务决策由调用方实现。本分支没有复制另一工作树的大脑。人审与传感器引导航点验证不计为端到端自主任务成绩。
+
+- 可由操作者调用 `visualization.street_bev.near_field_view` 将同一张原始切片的中心 6.4 米正方形放大三倍。箭头和米圈只画在未知格上。这个人审视图不改变双联图或原格。
+- 接受单个独占航点后执行 `python3 -B scripts/watch_street_leg.py "$T" --seq "$SEQ" --wall-s 260`。按当前速度请求外推 1.4 秒机身扫掠，另以连续三帧互为近邻的回波簇估计横穿。在同场同代且没有后续请求时可申请定向撤销。短暂停顿不复用旧速度。连续丢观测两墙钟秒也申请撤销。保持人员值守，核实旧航点关闭与撤销双回执。它不授予通行许可，也不在冲突后重发。
+- 监听端在 `interactive/observation.json` 首次出现后启动。停机前需给终止请求留余量。用 `--patrol-until` 时仍应核查 `patrol_stop_confirmed`、原生退出码和清理。七路齐全可以与巡查失败同时发生。
 
 ### 封包后独立执行
 
@@ -103,3 +107,15 @@ source "$K/setup_python_env.sh"
 - [UsdSkel](https://openusd.org/25.11/api/_usd_skel__schemas.html) 写入与出生层相同的匿名会话层，每秒 200 时间码。头部驱动感知，10 Hz 决策只使用已经完成的物理步。每轮求解 5 组姿态，刚体位置和四元数插值到 200 Hz，用 [PhysX 张量](https://docs.omniverse.nvidia.com/kit/docs/omni_physics/107.0/extensions/runtime/source/omni.physics.tensors/docs/api/python.html) 同步目标并逐步读回。
 - 父变换与蒙皮在当前渲染器上生效不同步。每轮第 19 步基于当前状态确定下 100 毫秒的动作，父平移取下一曝光，变形取该轮末姿态。原始时戳、IMU、RGB-D 和逐束回波保持原值。更换 Kit、渲染时钟或模型后须重新做实际表面相位扫描。
 - `private/motion_samples.npz` 为 5 毫秒实测刚体与机器人姿态，`private/frames.npz` 为逐曝光骨架和动作。人审第三视角从封存姿态重建，与原始第一视角按曝光戳对齐，无第二次控制或重演决定。显存按整卡采样，实速按仿真秒与墙钟秒比值报告。
+
+## 原生实测
+
+下表为 RTX 5070 Ti 的独立同条件驻足对照。均使用 `f4cfce3`、同一室外场地、种子 41027、前端一线程、观察至第 23 估计秒。启动器继续采集至停车。下文室外短号均指 `$R/go2-urbanverse-20261228T<短号>Z`，时间为仿真秒。显存是约一秒采样的峰值，进程与整卡分别列出，无法排除采样间瞬态。
+
+| 短号 | 同台人数 | 物理秒 / 墙钟秒 | 仿真倍率 | 彩色帧每墙钟秒 | 渲染进程 / 整卡 MiB | IMU / 彩深对 / 整圈 |
+|---|---:|---:|---:|---:|---:|---:|
+| 061243 | 12 | 28.1 / 58.153 | 0.4832 | 4.832 | 3593 / 5725 | 5620 / 281 / 280 |
+| 061428 | 24 | 28.2 / 73.550 | 0.3834 | 3.834 | 3788 / 5931 | 5640 / 282 / 281 |
+| 061615 | 100 | 28.2 / 137.241 | 0.2055 | 2.055 | 4291 / 6425 | 5640 / 282 / 281 |
+
+三场 `audit.json` 均七路完整、逐项精确，启动首帧尚无上一整圈。各场 `private/performance-20261228T061907.926144Z/REPORT.md` 按整个采集循环统计。仿真内 200 Hz 物理、10 Hz 彩深与骨架，墙钟达不到实时。三场均零非地面接触、零惊扰、零应急事件。用实际基座逐步复算时，Kit Python 下分别有 9、23、83 条导演记录，逐帧姿态、角色与事件全等。只证明固定输入下的复算。
