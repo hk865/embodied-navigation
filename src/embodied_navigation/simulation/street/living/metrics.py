@@ -338,24 +338,68 @@ def callback_span(summary, tail, executed_steps, required):
     return dict(result, status="active" if active.size else "silent")
 
 
+def _pair_totals(pairs):
+    headers, points = Counter(), Counter()
+    for row in pairs:
+        key = tuple(sorted(zip(row["colliders"], row["actors"])))
+        headers[key] += row["header_count"]
+        points[key] += row["contact_point_count"]
+    return headers, points
+
+
+def _counted_rows(rows, headers, points):
+    for row in rows:
+        key = tuple(sorted(zip(row["paths"], row["actors"])))
+        headers[key] += 1
+        points[key] += row["contacts"]
+        yield row
+
+
+def _prefix_matches(summary, prefix, start, observed):
+    """按碰撞体和刚体配对守恒，既不凭首末跨窗猜测次数，也不允许相同总数下的错配。"""
+    counts = summary.get("callback_counts")
+    if (not counts or counts[0] != prefix["callback_count"] or prefix["pair_evictions"]
+            or abs(prefix["end_s"]+.005-start) > 1e-8
+            or any(row["last_physics_s"] > prefix["end_s"]+1e-8 for row in prefix["pairs"])):
+        return False
+    before = _pair_totals(prefix["pairs"])
+    total = _pair_totals(summary["pairs"])
+    for name, full, prior, current in zip(("robot_contact_headers", "robot_contact_points"), total, before, observed):
+        if (sum(full.values()) != summary[name] or sum(prior.values()) != prefix[name]
+                or full != prior + current):
+            return False
+    return True
+
+
 def reconcile_contacts(rows, summary, start, end, *, callback_rows=(), executed_steps=None, require_span=False):
     """把原生全时段接触与本次逐步账本按同一物理窗复核，不把启动期落地算成采样丢失。"""
-    report = contacts(rows, start, end)
+    prefix = summary.get("recording_prefix")
+    observed = Counter(), Counter()
+    report = contacts(rows if prefix is None else _counted_rows(rows, *observed), start, end)
     before = [r for r in summary["pairs"] if r["last_physics_s"] < start - 1e-8]
     after = [r for r in summary["pairs"] if r["first_physics_s"] > end + 1e-8]
     pre = sum(r["header_count"] for r in before)
     tail = sum(r["header_count"] for r in after)
     delta = summary["robot_contact_headers"] - report["headers"]
-    outside = contacts_without_floor(dict(pairs=before + after))
+    if prefix is None:
+        startup = pre
+        outside = contacts_without_floor(dict(pairs=before + after))
+        accounted = pre+tail
+        verified = None
+    else:
+        # 新场逐项核对。前缀之外的任何接触头都应有原始逐步证据，不能用尾部时间猜测补差。
+        startup = accounted = prefix["robot_contact_headers"]
+        outside = contacts_without_floor(prefix)
+        verified = _prefix_matches(summary, prefix, start, observed)
     external = contacts_without_floor(summary)
     expected = sum(r["headers"] for r in external.values()) - sum(r["headers"] for r in outside.values())
-    # 成对汇总可能在启动边界两侧都有接触，遇到这种情况只报无法完全解释的差额。
     report.update(including_startup_headers=summary["robot_contact_headers"],
                   source_summary_evictions=summary["pair_evictions"],
                   source_minus_journal_headers=delta, pairs_wholly_before_headers=pre,
                   pairs_wholly_after_headers=tail, out_of_window_non_ground=outside,
-                  full_span_non_ground=external, unexplained_difference=delta-pre-tail,
-                  consistent=not summary["pair_evictions"] and delta == pre+tail and
+                  startup_headers=startup, paired_prefix_verified=verified,
+                  full_span_non_ground=external, unexplained_difference=delta-accounted,
+                  consistent=not summary["pair_evictions"] and delta == accounted and verified is not False and
                   expected == report["non_ground_headers"])
     # 两份账本共用一个回调。静默时二者仍会相符，不能据此宣布零碰撞。
     tail_check = callback_evidence(callback_rows, start, end)

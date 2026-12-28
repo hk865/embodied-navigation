@@ -381,6 +381,15 @@ class ContactMonitor:
     def begin_step(self):
         self.contact_state[:] = [0, 0, 0, 0, 0]
 
+    def mark_recording_start(self, seconds):
+        """冻结采集前已触发的接触。启动落地和正常行走可能报告同一个足端与地面配对。"""
+        src = self.contact_pair_summary
+        src["recording_prefix"] = dict(end_s=seconds, callback_count=self.callback_count,
+                                       pair_evictions=src["pair_evictions"],
+                                       robot_contact_headers=src["robot_contact_headers"],
+                                       robot_contact_points=src["robot_contact_points"],
+                                       pairs=[pair.copy() for pair in src["pairs"]])
+
     def on_contact(self, headers, data, anchors=None):
         from pxr import PhysicsSchemaTools, UsdGeom
         from isaacsim.core.simulation_manager import SimulationManager

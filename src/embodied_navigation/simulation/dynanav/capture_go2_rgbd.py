@@ -523,7 +523,9 @@ def run_capture(config):
             )
         last_truth_vio_stamp_ns = None
         if crowd is not None:
-            crowd.attach(art, roots[0], float(SimulationManager.get_simulation_time()))
+            epoch = float(SimulationManager.get_simulation_time())
+            contact_monitor.mark_recording_start(epoch)
+            crowd.attach(art, roots[0], epoch)
             # 保留每个物理步回调的累计量，便于区分零撞击和订阅静默，不参与运动决策。
             contact_counts = [contact_monitor.callback_count]
 
