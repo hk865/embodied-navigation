@@ -3,7 +3,7 @@
   "floor_m": 0,
   "road": {"y":[0,0],"floor_m":0},
   "points": {
-    "west": {"kind":"transit","xy":[-10.3,-1],"yaw_deg":0,"capacity":5},
+    "west": {"kind":"transit","xy":[-9.9,0.08],"yaw_deg":0,"capacity":5},
     "east": {"kind":"transit","xy":[9.1,-0.29],"yaw_deg":180,"capacity":5},
     "door": {"kind":"transit","xy":[-3.4,-1.52],"yaw_deg":90,"capacity":4},
     "desk": {"kind":"queue","xy":[2.44,1.33],"yaw_deg":90,"capacity":3},
@@ -68,7 +68,7 @@
     ["social_pair_group",1,0.89,180,"west","chat","friends"],
     ["shopkeeper_guard",-0.93,1.38,-70,"post","guard"],
     ["elderly_tired",-5.32,-1.35,180,"fall_site","senior"],
-    ["shopkeeper_guard",-9.67,-0.78,-10,"staff","first_aid"],
+    ["shopkeeper_guard",-9.21,-0.36,-10,"staff","first_aid"],
     ["stroller_tourist",-8.61,-1.62,5,"lounge","witness"],
     ["courier_porter",-0.77,-1.05,-90,"visitor","return_bag"],
     ["opportunist",9.19,-0.24,142,"register","watch_bag"],

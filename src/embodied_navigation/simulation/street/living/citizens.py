@@ -93,6 +93,7 @@ class Citizen:
     flinch: str = "back"
     encounter: str = ""
     witness: str = ""
+    witness_key: tuple = ()
     last_witness: float = -math.inf
     incident: np.ndarray | None = None
     victim: int | None = None

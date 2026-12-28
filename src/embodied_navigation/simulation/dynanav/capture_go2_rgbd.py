@@ -266,14 +266,22 @@ def run_capture(config):
         cancellation.check()
         spawn, spawn_yaw, sim_rtf = resolve_spawn(config.experiment)
         cancellation.check()
-        stage = open_stage(
-            config.scene, config.experiment, receipts.result, receipts.save
-        )
+        session = {}
+        crowd = None
+        if pathlib.Path(config.scene).name == "district.usda" and (
+            pathlib.Path(config.scene).parent / "private/plan.json"
+        ).is_file():
+            from embodied_navigation.simulation.street.living.runtime import Crowd
+
+            crowd = session["session_actor"] = Crowd(config.scene)
+        stage = open_stage(config.scene, config.experiment, receipts.result, receipts.save, **session)
         cancellation.check()
         roots = spawn_articulation_asset(
             stage, spawn, config.experiment, receipts.result, receipts.save
         )
         contact_monitor = ContactMonitor()
+        if crowd is not None:
+            contact_monitor.contact_observer = crowd.on_contact
         receipts.result["contact_pair_summary"] = contact_monitor.install(stage)
         context.dynamic_contact_events = contact_monitor.dynamic_contact_events
 
@@ -507,6 +515,8 @@ def run_capture(config):
                 init_r.numpy()[0],
             )
         last_truth_vio_stamp_ns = None
+        if crowd is not None:
+            crowd.attach(art, roots[0], float(SimulationManager.get_simulation_time()))
 
         def pause_counters():
             return {
@@ -574,6 +584,8 @@ def run_capture(config):
                 result=receipts.result,
                 read_physics_time_s=SimulationManager.get_simulation_time,
             )
+            if crowd is not None:
+                crowd.before(i)
             measurement = stepper.step(
                 iteration=i,
                 tau=tau,
@@ -582,6 +594,8 @@ def run_capture(config):
                 contact_state=contact_monitor.contact_state,
                 sensor_rows=sensor_rows,
             )
+            if crowd is not None:
+                crowd.after(i, measurement)
             if truth_pose_buffer is not None:
                 actual_ns = round(measurement.actual_time * 1e9)
                 truth_pos_wi, truth_quat_wi_wxyz = truth_pose_buffer.record(
@@ -743,6 +757,8 @@ def run_capture(config):
             ):
                 break
 
+        if crowd is not None:
+            crowd.close()
         if rtx_lidar is not None:
             # Flush completed native RGB/scan queues at the final frozen pose.
             # Rendering does not advance physics, clock, IMU or truth timestamps.

@@ -159,11 +159,12 @@ def add_cast(root, folder, street, take, seconds, *, kit=None):
 
 
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
-            urbanverse=None, storefront=None, request_stop=None, isaac_root=None):
+            urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
+            living=None, bank=None, population=None, seed=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
-    depth = storefront is not None
+    depth = storefront is not None or living is not None
     check_volume(root, 2 * 1024**3 + seconds * (50 if depth else 40) * 1024**2)
     require_free_domain(domain)
     kind, scene = select_stage(root, urbanverse)
@@ -193,6 +194,13 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     try:
         private = folder / "private"
         private.mkdir(mode=0o700)
+        if living:
+            from .living.launch import prepare
+
+            scene = prepare(root, folder, scene, kind, living, bank, seed, population, seconds)
+            meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene),
+                        report="experiments/street-game-simulation/LIVING.md", director="private/plan.json")
+            launch_env["SIMULATION_SCENE"] = str(scene)
         if storefront:
             isaac_root = isaac_root or Path(os.environ.get("ISAAC_SIM_ROOT", Path.home() / "isaacsim"))
             scene, meta["actors"] = add_cast(root, folder, scene, storefront, seconds, kit=isaac_root.resolve())
@@ -210,9 +218,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             if sha256_file(folder / profile) != expected:
                 raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
         if depth:
-            # 出生位配置保持原样，只给门店采集派生一个带光学深度的冻结配置。
+            # 出生位配置保持原样，单独派生带光学深度的冻结配置。
             experiment = load_json(folder / profile)
-            profile = meta["profile"] = "config/storefront_go2.json"
+            profile = meta["profile"] = "config/district_go2.json" if living else "config/storefront_go2.json"
             atomic_write_json(folder / profile, dict(experiment, rtx_camera_depth=True), ensure_ascii=False)
             atomic_write_json(manifest, meta, ensure_ascii=False)
         launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),

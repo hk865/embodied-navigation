@@ -43,7 +43,7 @@ class LivingWorld:
     def announce(self, kind, person, cause, subject=None):
         self.log.append(dict(kind=kind, index=person.index, sim_time_s=round(self.time, 5), cause=cause,
                              subject=subject, xyz_m=[*map(float, person.xy), self.net.height(person.xy)]))
-        if kind == "assistance":
+        if kind == "assistance" and subject is not None and subject >= 0:
             target = self.people[subject]
             target.assisted_at = min(target.assisted_at, self.time)
 

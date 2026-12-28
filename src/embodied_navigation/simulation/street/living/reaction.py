@@ -46,11 +46,14 @@ def reflex(p, seen, now, network, announce):
 
 
 def witness(p, seen, now, network, announce):
-    direct = next((s for s in seen.visible if s.kind in ("person_down", "box_down", "taking_bag")), None)
+    direct = next((s for kind in ("person_down", "box_down", "taking_bag")
+                   for s in seen.visible if s.kind == kind), None)
     if direct:
         p.incident = direct.xyz[:2].copy()
         p.last_witness, p.victim = now, direct.source
-        if not p.witness:
+        if not p.witness or p.witness_key != (direct.kind, direct.source):
+            p.witness_key = (direct.kind, direct.source)
+            p.helped = False
             if direct.kind == "person_down" and p.traits.altruism > .6:
                 p.witness = "aid"
             elif direct.kind != "person_down" and p.role == NpcArchetype.GUARD:

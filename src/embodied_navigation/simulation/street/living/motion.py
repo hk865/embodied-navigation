@@ -91,6 +91,7 @@ class MotionBank:
         self.ranges = {}
         self.surfaces = {}
         self.geometry = {}
+        self.skeletons = {}
         for i, name in enumerate(self.models):
             path = directory / "private" / (name + ".npz")
             if sha256_file(path) != receipt["models"][name]:
@@ -99,6 +100,7 @@ class MotionBank:
                 if i == 0:
                     self.rig = Rig(source)
                 self.errors[name] = self.rig.validate(source)
+                self.skeletons[name] = str(source["skeleton"])
                 self.surfaces[name] = {p: source["surface_" + p] for p in self.rig.parts}
                 self.geometry[name] = {p: (source["vertices_" + p], source["faces_" + p])
                                        for p in self.rig.parts}
@@ -222,6 +224,6 @@ class MotionGraph:
         q[:, 0] = spin(q[:, 0], yaw)
         self.rig.direct_gaze(t, q, np.array([d.look for d in drives]), np.array([d.pitch for d in drives]))
         world = self.rig.world(t, q)
-        hands = world[:, self.rig.hands, :3, 3]
+        hands = world[:, :, :3, 3][:, self.rig.hands]
         gaze = world[:, self.rig.head, :3, 2]
         return Frame(t, q, world, transform_array(world[:, self.rig.part_ids]), hands, gaze)

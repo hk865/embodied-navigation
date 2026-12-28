@@ -1,0 +1,179 @@
+"""在同一舞台在线写入骨骼姿态、凸包刚体和握持道具。"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from ..body_collision import create_hull
+from ..rigging import bind
+from ..storefront_cast import create_parcel
+from .citizens import NpcArchetype
+from .kinematics import transform_array
+
+
+def author_skins(stage, assets, bank, models):
+    from pxr import UsdGeom, UsdSkel, Vt
+
+    root = assets / "people/Isaac/People/Characters"
+    scales = Vt.Vec3hArray.FromNumpy(np.ones((len(bank.rig.joints), 3), np.float16))
+    UsdGeom.Xform.Define(stage, "/Residents")
+    attributes = []
+    for i, name in enumerate(models):
+        path = f"/Residents/A{i:03d}"
+        UsdGeom.Xform.Define(stage, path)
+        stage.DefinePrim(path + "/Rig").GetReferences().AddReference(str(root / name / (name + ".usd")))
+        skeleton = stage.GetPrimAtPath(path + bank.skeletons[name])
+        animation = UsdSkel.Animation.Define(stage, path + "/Motion")
+        animation.CreateJointsAttr(bank.rig.joints.tolist())
+        animation.CreateScalesAttr(scales)
+        attributes.append((animation.CreateTranslationsAttr(), animation.CreateRotationsAttr()))
+        bind(skeleton, animation)
+    return attributes
+
+
+def commit_skins(attrs, frame):
+    from pxr import Sdf, Vt
+
+    positions = np.ascontiguousarray(frame.t, np.float32)
+    rotations = np.ascontiguousarray(frame.q, np.float32)
+    with Sdf.ChangeBlock():
+        for i, (pos, rot) in enumerate(attrs):
+            pos.Set(Vt.Vec3fArray.FromNumpy(positions[i]))
+            rot.Set(Vt.QuatfArray.FromNumpy(rotations[i]))
+
+
+def _handset(stage, path):
+    """按米制作圆角手持设备。机身与亮屏分别着色，轮廓同时用于接触。"""
+    from pxr import UsdGeom, UsdPhysics
+
+    device = UsdGeom.Xform.Define(stage, path)
+    outline = []
+    for i, (x, z) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1))):
+        for theta in np.linspace(i * np.pi / 2, (i + 1) * np.pi / 2, 6):
+            outline.append((.028*x + .009*np.cos(theta), .068*z + .009*np.sin(theta)))
+    n = len(outline)
+    for k, (name, scale, color) in enumerate((("Case", 1., (.012, .016, .02)), ("Screen", .91, (.31, .58, .75)))):
+        part = UsdGeom.Mesh.Define(stage, path + "/" + name)
+        vertices = [(x * scale, y, z * scale) for y in (-.005 - .0005*k, .005 + .0005*k) for x, z in outline]
+        ids = list(range(n)) + list(reversed(range(n, 2*n)))
+        for j in range(n):
+            m = (j+1) % n
+            ids.extend([m, j, j+n, m+n])
+        part.CreateSubdivisionSchemeAttr("none")
+        part.CreatePointsAttr(vertices)
+        part.CreateFaceVertexCountsAttr([n, n] + [4]*n)
+        part.CreateFaceVertexIndicesAttr(ids)
+        part.CreateDisplayColorAttr([color])
+        if not k:
+            UsdPhysics.CollisionAPI.Apply(part.GetPrim())
+            UsdPhysics.MeshCollisionAPI.Apply(part.GetPrim()).CreateApproximationAttr("convexHull")
+    UsdPhysics.RigidBodyAPI.Apply(device.GetPrim()).CreateKinematicEnabledAttr(True)
+    return device, np.array([.074, .011, .154])
+
+
+def _pose(ops, value):
+    from pxr import Gf
+
+    xyz, rotation = ops
+    xyz.Set(Gf.Vec3d(*map(float, value[:3])))
+    rotation.Set(Gf.Quatd(float(value[6]), *map(float, value[3:6])))
+
+
+class Embodiment:
+    def __init__(self, stage, assets, world, bank, frame):
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        self.root = "/LiveBodies"
+        UsdGeom.Xform.Define(stage, self.root)
+        self.paths, self.devices, self.extents = [], [], []
+        self.world = world
+        self.rig = bank.rig
+        self.models = [p.model for p in world.people]
+        self.skins = author_skins(stage, assets, bank, self.models)
+        commit_skins(self.skins, frame)
+        lo, hi = [], []
+        for i, name in enumerate(self.models):
+            for j, part in enumerate(bank.rig.parts):
+                path = self.root + f"/A{i:03d}_{part}"
+                points, faces = bank.geometry[name][part]
+                ops = create_hull(stage, path, points, faces)
+                _pose(ops, frame.hulls[i, j])
+                self.paths.append(path)
+                lo.append(points.min(axis=0))
+                hi.append(points.max(axis=0))
+        lo, hi = [np.array(x).reshape(len(self.models), -1, 3) for x in (lo, hi)]
+        self.centers, self.half = (lo + hi) / 2, (hi - lo) / 2
+        self.nhulls = len(self.paths)
+        self.box_body = None
+        self.box_index = None
+        prop_root = assets / "indoor/Isaac/Environments/Hospital/Props"
+        ops = []
+        for key, item in world.items.items():
+            path = self.root + f"/P{len(ops):02d}"
+            name, scale = ("SM_MedicalBag_01a.usd", .334) if item.kind == "bag" else ("SM_MedicalBox_01g.usd", .58)
+            prop, size = create_parcel(stage, path, prop_root / name, scale)
+            for mesh in Usd.PrimRange(prop.GetPrim()):
+                if mesh.IsA(UsdGeom.Mesh) and mesh.HasAPI(UsdPhysics.CollisionAPI):
+                    UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr("convexHull")
+            if item.kind == "box":
+                self.box_body = UsdPhysics.RigidBodyAPI(prop.GetPrim())
+                self.box_index = len(self.paths)
+                UsdPhysics.MassAPI.Apply(prop.GetPrim()).CreateMassAttr(1.65)
+            else:
+                item.xyz[2] = world.net.height(item.xyz) + .35 + size[2]/2
+            self.extents.append(size.tolist())
+            self.paths.append(path)
+            ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
+        for p in world.people:
+            if p.role == NpcArchetype.PHONE or p.assignment == "photo":
+                path = self.root + f"/T{p.index:03d}"
+                prop, size = _handset(stage, path)
+                self.paths.append(path)
+                self.devices.append(p.index)
+                self.extents.append(size.tolist())
+                ops.append((prop.AddTranslateOp(), prop.AddOrientOp(precision=UsdGeom.XformOp.PrecisionDouble)))
+        self.initial = self.transforms(frame)
+        for pair, value in zip(ops, self.initial[self.nhulls:]):
+            _pose(pair, value)
+
+    def transforms(self, frame):
+        objects = []
+        for item in self.world.items.values():
+            if item.holder is not None:
+                pair = frame.palms[item.holder]
+                delta = pair[0] - pair[1]
+                yaw = math.atan2(delta[1], delta[0])
+                center = pair.mean(axis=0)
+            else:
+                center, yaw = item.xyz, item.yaw + math.pi / 2
+            objects.append([*center, 0., 0., math.sin(yaw/2), math.cos(yaw/2)])
+        if self.devices:
+            matrices = frame.matrices[self.devices, self.rig.hands[0]].copy()
+            matrices[:, :3, 3] += .043 * matrices[:, :3, 1]
+            objects.extend(transform_array(matrices))
+        return np.vstack([frame.hulls.reshape(-1, 7), np.asarray(objects, np.float32)])
+
+    def attach(self):
+        import omni.physics.tensors as tensors
+
+        self.sim = tensors.create_simulation_view("numpy")
+        self.view = self.sim.create_rigid_body_view(self.root + "/*")
+        names = list(self.view.prim_paths)
+        if set(names) != set(self.paths) or len(names) != len(self.paths):
+            raise ValueError(f"人物刚体视图不完整 {len(names)}/{len(self.paths)}")
+        self.order = np.array([names.index(p) for p in self.paths])
+        self.in_view = np.argsort(self.order)
+        self.active = np.arange(len(self.paths), dtype=np.uint32)
+        self.released = False
+
+    def send(self, values):
+        if self.box_body is not None and not self.released and self.world.items["box"].state == "released":
+            self.active = self.active[self.active != self.order[self.box_index]]
+            self.box_body.GetKinematicEnabledAttr().Set(False)
+            self.released = True
+        self.view.set_kinematic_targets(values[self.in_view], self.active)
+
+    def measured(self):
+        return self.view.get_transforms()[self.order]
