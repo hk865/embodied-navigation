@@ -37,6 +37,15 @@ class LivingReviewTests(unittest.TestCase):
         make.assert_not_called()
         self.assertNotIn("--domain", execute.call_args.args[1])
 
+    def test_receipt_reuses_verified_bag_with_original_message_support(self):
+        ref = {"reproduce": ["replay", "--domain", "27", "--lio-prefix", "prefix"]}
+        args = ["review", "current", "--replay", "previous", "--isaac-root", "kit"]
+        recipe = review._recipe(ref, args)
+        self.assertEqual(recipe[2:], args + ["--lio-prefix", "prefix"])
+        self.assertNotIn("--domain", recipe)
+        self.assertEqual(review._recipe(ref, recipe[2:]), recipe)
+        self.assertEqual(review._recipe({}, args)[2:], args)
+
     def test_cross_run_or_external_replay_stops_before_evaluation(self):
         with patch.object(review, "data_root", return_value=self.root), \
                 patch.object(review, "verified_replay_source", return_value=(self.base / "other", {}, {})), \

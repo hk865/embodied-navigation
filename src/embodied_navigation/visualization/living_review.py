@@ -49,6 +49,15 @@ def _resimulate(run, kit, revision, log):
     return Path(messages[0]["receipt"])
 
 
+def _recipe(ref, args):
+    """复用已验证的回放。进程重启后仍须记录下一次注册完整扫描消息所需的构建前缀。"""
+    recipe = [sys.executable, "-B", *args]
+    source = ref.get("reproduce", [])
+    if "--lio-prefix" in source and "--lio-prefix" not in args:
+        recipe.extend(["--lio-prefix", source[source.index("--lio-prefix") + 1]])
+    return recipe
+
+
 def _summary(folder, folders, result):
     """仅引用本次核验过的相对路径，分开显示缺证、未通过和已通过。"""
     def link(title, stage, file):
@@ -113,7 +122,7 @@ def review_patrol(run: Path, previous: Path, kit: Path, *, reports=None, answers
     receipt = {k: info[k] for k in ("branch", "commit", "changes", "source_commit", "source_bag", "clock",
                                    "frames", "calibration", "config", "backup")}
     receipt.update(ground_truth="原场私卷和物理轨迹，仅用于封存后对照", status="incomplete", report="REPORT.md",
-                   reproduce=[sys.executable, "-B", *sys.argv], receipts={})
+                   reproduce=_recipe(ref, sys.argv), receipts={})
     folders = {}
 
     def save():
