@@ -230,8 +230,11 @@ def _pickup_roles(visible):
 
 def _in_window(sight, event):
     ticks = np.rint(sight["times"]*1e9).astype("i8")
-    return ((sight["stamp_ns"] >= 0) & (ticks >= round(event["physical_onset_s"]*1e9))
+    mask = ((sight["stamp_ns"] >= 0) & (ticks >= round(event["physical_onset_s"]*1e9))
             & (ticks < round(event["end_s"]*1e9)+int(not event["end_exclusive"])))
+    if event["kind"] == "person_fall":
+        mask &= np.isin(sight["stamp_ns"], event["prone_evidence"]["exposure_stamps_ns"])
+    return mask
 
 
 def _clothing(sight, event):
@@ -250,7 +253,8 @@ def _helpers(sight, visible, emergencies):
         if helper["kind"] != "assistance":
             continue
         for patient in emergencies:
-            if patient["kind"] != "person_fall" or patient["index"] != helper["subject"]:
+            if (patient["kind"] != "person_fall" or patient["index"] != helper["subject"]
+                    or patient["event_id"] != helper["patient_fall_event_id"]):
                 continue
             both = _clothing(sight, helper) & _in_window(sight, patient)
             hits = np.flatnonzero(both & (sight["actor_pixels"][:, patient["index"]] >= MIN_PIXELS))
@@ -312,7 +316,9 @@ def sheet(events, signs, sight, revisit_checks, motion, director):
     return dict(questions=questions, signs=passed, observed_routine_counts=dict(processed),
                 pickup_associations=proved, unresolved_pickups=unresolved,
                 definitions="目标入镜要求同帧深度至少二十五个独立像素，人物可用任一身体表面。"
-                            "严格判据对跌倒、系鞋带、捡拾要求头部达标。取放包须人和包分别达标，落箱以箱体为准。"
+                            "倒地只采信伏地时的曝光，身体首见计入目标，头部首见计入严格判据。"
+                            "查看者衣着与患者身体需在同一次跌倒的伏地曝光中同帧达标。"
+                            "系鞋带、捡拾要求头部达标。取放包须人和包分别达标，落箱以箱体为准。"
                             "几何可见与报警口径保持不变。问答区分看到携包、看到取包和有证据判断归属。"
                             "重访只考察原位前后深度，不要求看到取包。未证实的题不计分。"
                             "几何证据不保证语义可识别。招牌平面可见不等于文字识别成功。",

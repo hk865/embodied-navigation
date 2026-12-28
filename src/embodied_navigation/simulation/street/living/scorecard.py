@@ -68,6 +68,13 @@ class Ledger:
         self.floor = np.where((y_min < self.hip[..., 1]) & (self.hip[..., 1] < y_max),
                               layout["road"]["floor_m"], layout["floor_m"])
         self.unconfirmed, self.interruptions = [], []
+        self.falls = {}
+        self.frame_steps = np.searchsorted(self.ns, self.frame_ns)
+
+    def _prone(self, actor):
+        """落地和可见性共用同一物理判据。仅低头，或从地面起身时尚未站稳，均不能算伏地。"""
+        floor = self.floor[:, actor]
+        return (self.head[:, actor, 2] - floor < .65) & (self.hip[:, actor, 2] - floor < .45)
 
     def _bag_index(self, owner):
         return next(j for j, p in enumerate(self.props) if p["kind"] == "bag" and p["owner"] == owner)
@@ -190,6 +197,55 @@ class Ledger:
                 proof = lowered, None, None, stop, "动作结束" if end < len(times) else "采集截止", end < len(times)
         return proof
 
+    def _assistance(self, command, timeline, seq):
+        """按同一患者本次跌倒取证。允许暂时挪步后重蹲，不把挪步或换人后的低头记在旧事件上。"""
+        actor, patient = command["index"], command.get("subject")
+        fall = self.falls.get(patient)
+        if fall is None or actor == patient:
+            return None, dict(reason="no_patient_fall")
+        link = dict(patient_fall_event_id=fall["event_id"])
+        begin = int(np.searchsorted(self.ns, round(command["sim_time_s"]*1e9), side="right"))
+        # 指令发生后的下一物理步才允许转移对象。过往身份不能借用另一患者的查看动作。
+        changes = (r for r in timeline[seq+1:] if r["index"] == actor and
+                   (r["kind"].startswith("witness_") or r["kind"] in ("assistance", "inspect_object")))
+        change = next(changes, None)
+        limit = len(self.t) if change is None else int(np.searchsorted(
+            self.ns, round(change["sim_time_s"]*1e9), side="right"))
+        recovery = (len(self.t) if not fall["end_exclusive"] else
+                    int(np.searchsorted(self.ns, round(fall["end_s"]*1e9))))
+        head = self.head[:, actor, 2] - self.floor[:, actor]
+        labels = self.frames["labels"][:, actor]
+        k = int(np.searchsorted(self.frame_steps, begin))
+        # 单段静止记录仍按实测姿态核验。跨段只承认蹲下、挪步、继续蹲下的连续序列。
+        while k < len(labels) and self.frame_steps[k] < limit and labels[k] in ("kneel_check", "idle"):
+            stop = _first(labels != labels[k], k+1, len(labels))
+            end = min(limit, int(self.frame_steps[stop])) if stop is not None else limit
+            lowered = _first(head < 1.2, max(begin, fall["frame_index"]), end)
+            if lowered is not None:
+                if lowered >= recovery:
+                    return None, dict(link, reason="after_recovery", lowered_s=float(self.t[lowered]),
+                                      recovered_s=fall["end_s"])
+                # 施救目标是目击的患者头部，距离按地面投影测量，与现场查看的退出半径一致。
+                distance = np.linalg.norm(self.hip[:, actor, :2] - self.head[:, patient, :2], axis=1)
+                end = min(end, recovery)
+                i = _first((head < 1.2) & (distance <= 1.45), lowered, end)
+                if i is not None:
+                    leave = _first((head >= 1.2) | (distance > 1.45), i+1, end)
+                    if leave is not None:
+                        end = leave
+                    link.update(patient_phase="prone" if self._prone(patient)[i] else "rising",
+                                patient_distance_m=float(distance[i]))
+                    exclusive = end < len(self.t)
+                    return (i, None, None, float(self.t[end] if exclusive else self.t[-1]),
+                            "近身查看结束" if exclusive else "采集截止", exclusive), link
+            if stop is None or labels[k] != "kneel_check" or labels[stop] != "approach_aid":
+                break
+            resume = _first(labels != "approach_aid", stop+1, len(labels))
+            if resume is None or labels[resume] != "kneel_check":
+                break
+            k, begin = resume, int(self.frame_steps[resume])
+        return None, dict(link, reason="no_near_kneel")
+
     def _physical(self, command):
         kind, actor = command["kind"], command["index"]
         t, n = self.t, len(self.t)
@@ -204,7 +260,7 @@ class Ledger:
         head = self.head[:, actor, 2] - self.floor[:, actor]
         hip = self.hip[:, actor, 2] - self.floor[:, actor]
         if kind == "person_fall":
-            down = _first((head < .65) & (hip < .45), i, min(n, i+600))
+            down = _first(self._prone(actor), i, min(n, i+600))
             if down is None or not np.any(head[max(0, i-400):down] > 1.35):
                 return None
             up = _first((head > 1.35) & (hip > .78), down+1, n)
@@ -213,7 +269,7 @@ class Ledger:
         end, exclusive = _label_end(self.frames, actor, t[i], t[-1])
         if kind in ("shoe", "pick_self"):
             return self._micro(command, i, head)
-        if kind in ("rest", "assistance"):
+        if kind == "rest":
             lowered = _first(head < 1.2, i, int(np.searchsorted(t, end)) if exclusive else n)
             if lowered is None:
                 return None
@@ -239,13 +295,20 @@ class Ledger:
 
     def events(self, commands):
         result = []
-        for seq, cmd in enumerate(_commands(commands, self.frames)):
+        timeline = _commands(commands, self.frames)
+        for seq, cmd in enumerate(timeline):
             kind, actor, subject = cmd["kind"], int(cmd["index"]), cmd.get("subject")
             if kind in ("impact", "recovery"):
                 continue
-            measured = self._physical(cmd)
+            detail = {}
+            if kind == "person_fall":
+                self.falls.pop(actor, None)
+            if kind == "assistance":
+                measured, detail = self._assistance(cmd, timeline, seq)
+            else:
+                measured = self._physical(cmd)
             if measured is None:
-                self.unconfirmed.append(cmd)
+                self.unconfirmed.append(dict(cmd, **detail))
                 continue
             i, prop, depart, end, outcome, exclusive = measured
             xyz = self.hip[i, actor] if prop is None else self.motion["props"][i, prop, :3]
@@ -286,6 +349,17 @@ class Ledger:
             # 深度消息头可能因浮点秒转换而早一纳秒。只在已按原戳配对过的物理帧上切窗，原戳另存。
             before_end = self.frame_ns < round(end*1e9) + int(not exclusive)
             window = (self.frame_ns >= self.ns[i]) & before_end & (stamp >= 0)
+            event.update(detail)
+            if kind == "person_fall":
+                # 站起过渡期可能首次露出头部。该曝光不能证明智能体见过倒地者。
+                window &= self._prone(actor)[self.frame_steps]
+                event["prone_evidence"] = dict(
+                    exposure_stamps_ns=stamp[window].tolist(),
+                    body_frames=int(np.count_nonzero(window & (target >= MIN_PIXELS))),
+                    head_frames=int(np.count_nonzero(window & (pixels >= MIN_PIXELS))),
+                    body_peak_pixels=int(np.max(target[window], initial=0)),
+                    head_peak_pixels=int(np.max(pixels[window], initial=0)))
+                self.falls[actor] = event
             in_view = np.flatnonzero(window & (target >= MIN_PIXELS))
             if in_view.size:
                 j = in_view[0]
@@ -310,6 +384,9 @@ class Ledger:
                     if present.any():
                         event.update(outcome_first_visible_s=int(self.frame_ns[present][0])/1e9,
                                      outcome_source_stamp_ns=int(stamp[present][0]), outcome_observed=True)
+            if kind == "person_fall":
+                event["prone_evidence"].update(first_body_visible_s=event["first_target_visible_s"],
+                                                first_head_visible_s=event["first_diagnostic_visible_s"])
             result.append(event)
         return sorted(result, key=lambda event: (event["physical_onset_s"], event["event_id"]))
 
@@ -397,6 +474,18 @@ def validate_visibility(row):
     if (onset != row["physical_effect_s"] or end < onset or row["first_unoccluded_visible_s"] != diagnosed
             or row["first_visible_s"] != diagnosed or diagnosed is not None and (target is None or target > diagnosed)):
         raise ValueError("物理生效、目标入镜或严格判据时刻不相容")
+    if row["kind"] == "person_fall":
+        prone = row["prone_evidence"]
+        stamps = prone["exposure_stamps_ns"]
+        if not 0 <= prone["head_frames"] <= prone["body_frames"] <= len(stamps):
+            raise ValueError("伏地头部及身体支持帧数与实际曝光总数不相容")
+        for region, moment, stamp in (("body", target, row["target_source_stamp_ns"]),
+                                      ("head", diagnosed, row["visible_source_stamp_ns"])):
+            if (prone["first_"+region+"_visible_s"] != moment
+                    or bool(prone[region+"_frames"]) != (moment is not None)
+                    or (prone[region+"_peak_pixels"] >= MIN_PIXELS) != (moment is not None)
+                    or moment is not None and stamp not in stamps):
+                raise ValueError("倒地目标首见与伏地期间同帧支持不相容")
     for moment, stamp in ((target, row["target_source_stamp_ns"]), (diagnosed, row["visible_source_stamp_ns"])):
         if moment is not None and (not onset <= moment <= end or row["end_exclusive"] and moment == end
                                    or stamp is None or abs(round(moment*1e9)-stamp) > 1):

@@ -21,6 +21,23 @@
     "event_id": {"$ref":"#/$defs/word"},
     "kind": {"$ref":"#/$defs/word"},
     "index": {"$ref":"#/$defs/integer"},
+    "patient_fall_event_id": {"$ref":"#/$defs/word","description":"本次近身查看所对应的具体跌倒事件。"},
+    "patient_phase": {"enum":["prone","rising"],"description":"开始近身查看时患者正在伏地或已经脱离伏地姿态但尚未站稳。"},
+    "patient_distance_m": {"type":"number","minimum":0,"maximum":1.45,"description":"开始近身查看时施助者髋部至患者头部的水平距离。"},
+    "prone_evidence": {
+      "type":"object","additionalProperties":false,
+      "description":"仅计入患者头部低于零点六五米且髋部低于零点四五米的同帧曝光。身体包含头部，不重复累加像素。",
+      "required":["exposure_stamps_ns","first_body_visible_s","first_head_visible_s","body_frames","head_frames","body_peak_pixels","head_peak_pixels"],
+      "properties":{
+        "exposure_stamps_ns":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/integer"},"description":"全部伏地时刻匹配的深度原始戳，含被遮挡的曝光。"},
+        "first_body_visible_s":{"$ref":"#/$defs/time_nullable","description":"身体表面首见，等于 first_target_visible_s。"},
+        "first_head_visible_s":{"$ref":"#/$defs/time_nullable","description":"头部表面首见，等于 first_diagnostic_visible_s。"},
+        "body_frames":{"$ref":"#/$defs/integer","description":"身体至少二十五像素的曝光数。"},
+        "head_frames":{"$ref":"#/$defs/integer","description":"头部至少二十五像素的曝光数。"},
+        "body_peak_pixels":{"$ref":"#/$defs/integer"},
+        "head_peak_pixels":{"$ref":"#/$defs/integer"}
+      }
+    },
     "subject": {"$ref":"#/$defs/number_nullable"},
     "description": {"$ref":"#/$defs/word"},
     "subject_description": {"$ref":"#/$defs/word_nullable"},
@@ -71,6 +88,15 @@
     "support_pixels": {"$ref":"#/$defs/integer"}
   },
   "allOf": [{
+    "if": {"properties":{"kind":{"const":"person_fall"}}},
+    "then": {"required":["prone_evidence"]},
+    "else": {"properties":{"prone_evidence":false}}
+  }, {
+    "if": {"properties":{"kind":{"const":"assistance"}}},
+    "then": {"required":["patient_fall_event_id","patient_phase","patient_distance_m"],
+             "properties":{"subject":{"$ref":"#/$defs/integer"}}},
+    "else": {"properties":{"patient_fall_event_id":false,"patient_phase":false,"patient_distance_m":false}}
+  }, {
     "if": {"properties":{"first_target_visible_s":{"type":"number"}}},
     "then": {"properties":{
       "target_source_stamp_ns":{"type":"integer"}, "target_visible_evidence_ref":{"type":"string"},
