@@ -54,6 +54,7 @@ class Network:
         self.opposite = {x: y for pair in spec.get("crossings", []) for x, y in (pair, pair[::-1])}
         self.bottom, self.top = spec.get("road", {}).get("y", (0., 0.))
         self.lanes = self._lanes()
+        self.walkways = {}
         # 只扩充寻路图，不改变按原始布点抽样的出生序列。狭窄拐角需要贴墙的可见折点。
         turns = []
         for lo, hi in zip(self.lo, self.hi):
@@ -116,6 +117,25 @@ class Network:
             if self.free(xy + offset):
                 return xy + offset
         return xy
+
+    def walkway_point(self, key, side, rank):
+        """沿街方向点可能在路中。提前寻找本侧行人空间，不能穿过停靠车辆去触碰原点。"""
+        token = (key, side, rank)
+        if token not in self.walkways:
+            point = self.points[key].xy
+            edge = self.top if side > 0 else self.bottom
+            x = point[0] + rank * .87
+            options = []
+            for dx in (0., .8, -.8, 1.6, -1.6):
+                for back in (.54, 1.34, 2.14, 2.94, 3.74):
+                    candidate = np.array([x + dx, edge + side * back])
+                    if back < 1.4 and any(abs(candidate[0] - self.points[k].xy[0]) < 1.1 for k in self.lanes):
+                        continue
+                    if self.free(candidate):
+                        options.append((math.hypot(dx, back), candidate))
+                        break
+            self.walkways[token] = min(options, key=lambda v: v[0])[1] if options else None
+        return self.walkways[token]
 
     def duty_origin(self, xy):
         """只有岗位被两侧障碍同时夹住时才退到同一局部空间的宽处，避免封住唯一通道。"""
@@ -249,6 +269,49 @@ def sweep_fraction(start, displacement, radius=.60):
     return weight
 
 
+def near_foot(seen):
+    """只返回已感知的近足位置，不将匿名近足提升成社交对象。"""
+    return seen.dog.xyz[:2] if seen.dog is not None else seen.leg_obstacle
+
+
+def _pull_over(person, people, seen, target, graph):
+    """窄口迎面受阻时，让一方先退到可见的侧后空位。只用近身邻居，下一段仍交给速度障碍求解。"""
+    if person.blocked < 3. or person.label not in ("going", "return_duty", "queue_advance"):
+        return target
+    now = person.last_progress + person.blocked
+    if now < person.detour_until + .45:
+        return target
+    at = person.xy
+    neighbors = [people[j] for j in seen.neighbors if math.dist(people[j].xy, at) <= 1.8]
+    waiting = [q for q in neighbors if (q.anchored or person.index > q.index) and math.dist(q.xy, at) < .9]
+    if not waiting:
+        return target
+    axis = normalize(min(waiting, key=lambda q: math.dist(q.xy, at)).xy - at)
+    tangent = left(axis)
+    away = np.array([p.xy - at for p in neighbors])
+    side = graph.bank(at, .48)
+    best, selected = -math.inf, None
+    for radius in (.85, .56):
+        for d in (tangent, -tangent, tangent-axis, -tangent-axis, -axis):
+            step = normalize(d, radius)
+            xy = at + step
+            if side and graph.bank(xy, .48) != side:
+                continue
+            if not graph.free(xy) or not graph.connects(at, xy[None])[0]:
+                continue
+            t = np.clip((away @ step) / (radius * radius), 0., 1.)
+            if np.min(np.linalg.norm(away - t[:, None]*step, axis=1)) < .60:
+                continue
+            clearance = np.min(np.linalg.norm(away - step, axis=1))
+            score = min(clearance, 1.2) + .3 * graph.free(xy, .55) - .3 * math.dist(xy, target)
+            if score > best:
+                best, selected = score, xy
+    if selected is None:
+        return target
+    person.detour, person.detour_until = selected, now + 1.5
+    return selected
+
+
 def _pedestrian_lane(person, velocity, graph, dt):
     """约束日常行走的下一小步，不能因避障切向运动或局部绕路直接穿越另一岸。"""
     if not graph.opposite:
@@ -261,7 +324,8 @@ def _pedestrian_lane(person, velocity, graph, dt):
         velocity[0] = min(right_edge / dt, max(left_edge / dt, velocity[0]))
     elif person.label in ("going", "queue_advance", "form_circle"):
         side = graph.bank(person.xy, .48)
-        if side:
+        on_path = person.target is not None and graph.bank(person.target, .48) == side
+        if side and (person.label == "form_circle" or on_path):
             edge = graph.top if side == 1 else graph.bottom
             available = .48 + side * (person.xy[1] - edge)
             if velocity[1] * side * dt < -available:
@@ -272,6 +336,7 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     """决策器给目标，社会力给偏好，互惠约束给速度。静态结构和机器狗不承担互惠义务。"""
     at = person.xy
     v = person.velocity
+    target = _pull_over(person, people, seen, target, graph)
     residual = target - at
     preferred = clamp_speed(residual / .55, speed)
     constraints = []
@@ -286,6 +351,9 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
         other = people[idx]
         delta = other.xy - at
         hazards.append((delta, other.velocity, .64, 1. if other.anchored else .5))
+        if other.label == "seated":
+            # 座前有伸出的腿。仅依据本人近距看到或感受到的坐姿和朝向让出落脚区。
+            hazards.append((delta + .48 * bearing(other.yaw), np.zeros(2), .61, 1.))
         if person.group and person.group == other.group:
             dist = math.hypot(*delta)
             if dist > 1.12:
@@ -308,6 +376,14 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     desired = solve_velocity(preferred, speed, constraints)
     acceleration = 4.6 if evasive else 2.3
     velocity = v + clamp_speed(desired - v, acceleration * dt)
+    # 近足制动会把朝向机器狗的整步缩到零。在接触前先保留切向速度以便侧绕。
+    obstacle = near_foot(seen)
+    if obstacle is not None:
+        offset = obstacle - at
+        distance = math.hypot(*offset)
+        if 1.e-6 < distance < .85 + speed * dt:
+            axis = offset / distance
+            velocity -= axis * max(0., float(axis @ velocity) - max(0., distance - .85) / dt)
     _pedestrian_lane(person, velocity, graph, dt)
     # 限加速度可能使已求出的速度重新进入障碍物。检验整个平移段并保留可行的切向分量。
     for trial in (velocity, velocity * [1, 0], velocity * [0, 1]):

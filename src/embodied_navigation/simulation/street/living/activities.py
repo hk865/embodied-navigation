@@ -121,7 +121,7 @@ class Activities:
             p.start("going", now)
         return None
 
-    def _bench(self, p, now, q):
+    def _bench(self, p, now, q, seen):
         item = self.items[p.home]
         if p.phase_name in ("new", "place"):
             intent = self._handling(p, now, q, item, False)
@@ -136,7 +136,7 @@ class Activities:
         if p.phase_name == "seated":
             if p.assignment == "owner" and "removal" in self.incidents and "removal" in self.gates:
                 p.due = min(p.due, now + 1.75)
-            intent = self.schedule.chair(p, q, now, side=-.30)
+            intent = self.schedule.chair(p, q, now, side=-.30, seen=seen)
             if now < p.due:
                 return intent
             if p.assignment == "owner" and "removal" in self.incidents:
@@ -258,7 +258,7 @@ class Activities:
         if p.departed:
             return None
         if task in ("owner", "return_bag"):
-            return self._bench(p, now, q)
+            return self._bench(p, now, q, seen)
         if task == "watch_bag" and "removal" in self.incidents:
             return self._observe_bag(p, seen, q, now)
         if task == "carrier" and "drop" in self.incidents:

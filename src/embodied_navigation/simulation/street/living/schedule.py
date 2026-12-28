@@ -7,10 +7,11 @@ import math
 
 import numpy as np
 
+from embodied_navigation.common.geometry.rigid import point_to_segment_dist_2d
 from .citizens import Intent, NpcArchetype, seat_point
 from .reaction import face
 from .signal import phase
-from .steering import bearing, left
+from .steering import bearing, left, near_foot
 
 
 class Schedule:
@@ -64,7 +65,7 @@ class Schedule:
                     and self.net.bank(self.net.points[lead.reservation].xy) == side):
                 return lead.reservation
         candidates = []
-        for source, dest in self.opposite.items():
+        for source in self.opposite:
             if source not in self.net.lanes or self.net.bank(self.net.points[source].xy) != side:
                 continue
             entering = self.net.crosswalk_goal(source)
@@ -174,10 +175,19 @@ class Schedule:
             rank = group.index(p) - (len(group) - 1) / 2
         goal = q.xy + left(forward) * (rank * .87)
         # 路中间的导向点描述沿街方向。已在人行道的行人走对应一侧，避免为触点踏入车道。
-        side = self.net.bank(q.xy) or self._side(p)
-        if side and self.net.bank(goal) != side:
-            goal[1] = self.net.top + .5 if side == 1 else self.net.bottom - .5
+        side = self._side(p)
+        if not side and q.kind == "transit" and self.opposite:
+            # 出生在车道中的行人也要离开斑马线后再停步，不能在人流中等下一次预约。
+            side = self.side[p.index] = 1 if p.xy[1] >= (self.net.bottom + self.net.top) / 2 else -1
+        if side and not self.net.bank(q.xy):
+            return self.net.walkway_point(q.name, side, rank)
+        if self.net.bank(goal) != self.net.bank(q.xy):
+            return q.xy
         return goal if self.net.free(goal) else q.xy
+
+    def _can_enter(self, now, seen):
+        # 绿灯最后几个物理步内开步，落脚时可能已切黄。检查整个决策周期的通行许可。
+        return self.green(now) and self.green(now + self.dt) and seen.ttc >= 3.
 
     def _signal(self, p, q, now, seen):
         dest = self.opposite[q.name]
@@ -188,7 +198,7 @@ class Schedule:
                 self.choose(p, now)
                 return None
             return Intent("going", goal, min(.90, p.speed))
-        if (self.slots[q.name][0] != p.index or now < p.due or not self.green(now) or seen.ttc < 3.
+        if (self.slots[q.name][0] != p.index or now < p.due or not self._can_enter(now, seen)
                 or len(self.in_transit[dest]) >= self.net.points[dest].capacity):
             return Intent("check_traffic", pose="look", face=q.yaw, focus=q.yaw + .95 * math.sin(2.4 * now))
         # 两岸都排满时照样能进过街通道，离开本侧腾出等候位，出口不抢对向等候位。
@@ -203,7 +213,12 @@ class Schedule:
         source = self.opposite[q.name]
         leaving = self.net.bank(self.net.points[source].xy)
         side = self.net.bank(p.xy)
-        if side == leaving and (not self.green(now) or seen.ttc < 3.):
+        if side == leaving and abs(p.xy[0] - q.xy[0]) > .94:
+            # 避让或受惊退回到入口以外，重新接入本侧队列，不能从灯柱背后斜穿。
+            self.reserve(p, p.next_point)
+            p.start("going", now)
+            return None
+        if side == leaving and not self._can_enter(now, seen):
             # 刚获准却被对向行人堵在路缘或中途退回原岸时，再查一次信号。已进入路面则优先清空通道。
             return Intent("check_traffic", pose="look", face=self.net.points[source].yaw)
         goal = self._goal(p, q)
@@ -239,12 +254,30 @@ class Schedule:
             self.release(p)
             self.choose(p, now)
 
-    def chair(self, p, q, now, side=0.):
-        """入座背移，起身向前离开。坐定时根节点对准座面，不能穿过椅背去寻路。"""
+    def chair(self, p, q, now, side=0., seen=None):
+        """入座背移或起身前移。局部扫掠被占时同步推迟动作，绝不把人直接挪到落脚点。"""
         elapsed, remaining = now - p.phase_since, p.due - now
         anchor = seat_point(q, side)
         ratio = max(0., min(1., min(elapsed, remaining) / 1.32))
-        p.xy = p.hold_origin + (anchor - p.hold_origin) * ratio
+        target = p.hold_origin + (anchor - p.hold_origin) * ratio
+        # 末段起立开始前先检查整个落脚区。已进入动作则每步复检，不把接触对象传给行为层。
+        end = p.hold_origin if remaining <= 1.6 else target
+        delta = end - p.xy
+        distance = math.hypot(*delta)
+        if distance > 1.e-8:
+            def blocked(point, radius):
+                return (math.dist(point, p.xy) < radius + distance and float((point - p.xy) @ delta) > 0
+                        and point_to_segment_dist_2d(*point, *p.xy, *end) < radius)
+
+            foot = near_foot(seen) if seen is not None else None
+            if ((foot is not None and blocked(foot, .85))
+                    or any(blocked(other.xy, .60) for other in self.people if other is not p)):
+                p.due += self.dt
+                if elapsed < 1.32:
+                    p.phase_since += self.dt
+                    p.label_since += self.dt
+            else:
+                p.xy = target
         return Intent("seated", pose="chair", duration=p.due - p.phase_since, face=q.yaw)
 
     def next(self, p, now, seen):
@@ -279,6 +312,10 @@ class Schedule:
                     self.reserve(p, p.next_point)
                     continue
                 goal = self._goal(p, q)
+                if goal is None:
+                    self.release(p)
+                    self.choose(p, now)
+                    continue
                 if math.dist(p.xy, goal) < (.19 if q.kind == "bench" else .34):
                     self._arrived(p, q, now)
                     continue
@@ -309,7 +346,7 @@ class Schedule:
                 continue
 
             if state == "seated":
-                result = self.chair(p, q, now)
+                result = self.chair(p, q, now, seen=seen)
                 if now < p.due:
                     return result
                 p.energy = 1.
