@@ -96,6 +96,7 @@ class Citizen:
     inspect_yaw: float = 0.
     yield_until: float = -math.inf
     yield_after: float = -math.inf
+    yield_seen: float = -math.inf
     witness: str = ""
     witness_key: tuple = ()
     incident_deadlines: dict = field(default_factory=dict)

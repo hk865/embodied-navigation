@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from ..patrol_metrics import closest_approach
 from .citizens import Intent, NpcArchetype
 from .steering import bearing, left, normalize
 
@@ -12,7 +13,7 @@ def face(xy, other):
     return math.atan2(other[1] - xy[1], other[0] - xy[0])
 
 
-def _escape(npc, seen, graph, retreat, nearby=()):
+def _escape(npc, seen, graph, retreat, nearby=(), *, keep_side=False):
     """先试原有的侧向让路，受阻则在远离机器狗的半平面寻找可达的短步。"""
     dog = seen.dog
     forward = bearing(npc.yaw)
@@ -32,6 +33,7 @@ def _escape(npc, seen, graph, retreat, nearby=()):
     # 只使用本人感知列表。已经挤在一起时允许相互分离，不允许继续挤近。
     context = tuple(nearby)
     horizon = .86 if retreat else 1.8
+    crossing = None
     best, separation = npc.xy, 0.
     for radius in (1.25 if retreat else npc.traits.bubble, .55):
         for direction in options:
@@ -56,9 +58,16 @@ def _escape(npc, seen, graph, retreat, nearby=()):
                 fraction = min(1., max(0., float(offset @ move) / max(float(move @ move), 1.e-9)))
                 minimum = np.linalg.norm(offset - fraction*move)
                 if minimum >= min(.84, np.linalg.norm(offset)):
+                    # 先在原侧寻找合格的短步。只有原侧没有可行解，才考虑切过来者的行进方向。
+                    if keep_side and float((goal - dog.xyz[:2]) @ side) < 0.:
+                        if crossing is None:
+                            crossing = goal
+                        continue
                     return goal
                 if minimum > separation:
                     best, separation = goal, minimum
+    if crossing is not None:
+        return crossing
     return best
 
 
@@ -206,6 +215,12 @@ def witness(p, seen, now, network, announce):
 
 
 def encounter(p, seen, now, network, announce, *, nearby=()):
+    radius = max(2., p.traits.bubble + 1.)
+    if seen.dog is not None and math.isfinite(p.yield_seen):
+        if seen.dog_distance > radius + .45 or now - p.yield_seen > 3.:
+            p.yield_seen = -math.inf
+        else:
+            p.yield_seen = now
     # 让行承诺持续到侧步落定。恰好踩在警戒半径上的人不应每帧重新起步。
     if p.encounter == "yield":
         if now < p.yield_until and math.dist(p.xy, p.step_aside) > .18:
@@ -249,11 +264,17 @@ def encounter(p, seen, now, network, announce, *, nearby=()):
             p.cooldown = now + 15.
         else:
             return Intent("greet", pose="wave", face=toward, layer="social")
-    if seen.dog_distance < max(2., p.traits.bubble + 1.) or seen.ttc < 2.8:
+    if seen.dog_distance < radius or seen.ttc < 2.8:
         if p.traits.compliance >= .5:
             if now < p.yield_after and seen.ttc > 1.8:
                 return None
-            p.step_aside = _escape(p, seen, network, False, nearby)
+            if visual and math.isfinite(p.yield_seen) and seen.ttc >= 2.8:
+                # 刚刚侧让且仍在错身时，仅在相对轨迹重新进入个人空间时再次让路。
+                arrival = closest_approach(dog.xyz[:2] - p.xy, dog.velocity[:2] - p.velocity, p.traits.bubble)
+                if arrival >= 2.8:
+                    return None
+            p.step_aside = _escape(p, seen, network, False, nearby, keep_side=True)
+            p.yield_seen = now
             announce("yield", p, seen.channel)
             p.encounter, p.yield_until = "yield", now + 1.8
             return Intent("yield", p.step_aside, 1.26, focus=toward, layer="social")
