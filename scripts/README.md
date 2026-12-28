@@ -2,7 +2,7 @@
 
 盘点日期 2026-11-27。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，共享的传输选择器由观察脚本导入。脚本不是 Python 包或 `pyproject.toml` 的 console script。
 
-2026-12-28 独立实验版保持原命令。前端在[参数解析](dynanav_lio_options.bash)后由[检查入口](dynanav_lio_checks.py)调用[启动核验](../src/embodied_navigation/localization_mapping/livo_launch.py)。原生启动器在本进程装入[准备](../src/embodied_navigation/simulation/dynanav/launch/prepare.bash)、[冻结](../src/embodied_navigation/simulation/dynanav/launch/freeze.bash)和[进程编排](../src/embodied_navigation/simulation/dynanav/launch/wiring.bash)。这些文件不单独运行。锁、进程组与收尾仍由启动器持有。可选参数 `--lio-threads` 限制前端并行库，`--lio-cpu` 只固定定位进程，`--operator-resolution-m` 只改变人审地图分辨率。见[原生人群实验](../experiments/street-game-simulation/LIVING.md)。
+2026-12-28 独立实验版保持原命令。前端在[参数解析](dynanav_lio_options.bash)后由[检查入口](dynanav_lio_checks.py)调用[启动核验](../src/embodied_navigation/localization_mapping/livo_launch.py)。原生启动器在本进程装入[准备](../src/embodied_navigation/simulation/dynanav/launch/prepare.bash)、[冻结](../src/embodied_navigation/simulation/dynanav/launch/freeze.bash)和[进程编排](../src/embodied_navigation/simulation/dynanav/launch/wiring.bash)。这些文件不单独运行。锁、进程组与收尾仍由启动器持有。可选参数 `--lio-threads` 限制前端并行库，`--lio-cpu` 只固定定位进程，`--operator-resolution-m` 只改变人审地图分辨率。[原生人群实验](../experiments/street-game-simulation/LIVING.md)的[私有验收](verify_living_patrol.py)以人审目录反查原始评分，另核白名单、居民重演和完整复播收据。
 
 ## 模块定位与架构层级
 
