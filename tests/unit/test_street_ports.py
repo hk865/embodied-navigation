@@ -12,7 +12,9 @@ from embodied_navigation.agent.adapters.street import (
     StreetGo2, StreetMeasurement, StreetView, lio_measurement, local_slice, stop_after_observation, street_measurement,
 )
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
-from embodied_navigation.simulation.street.native_review import confirmed_observation, contacts_without_floor, review_native_motion
+from embodied_navigation.simulation.street.native_review import (
+    confirmed_observation, contacts_without_floor, patrol_termination, review_native_motion,
+)
 from embodied_navigation.visualization.street_replay import LIO_CLOUD, LIO_ODOMETRY, RGB, exact_lio_frames
 
 
@@ -124,6 +126,32 @@ class StreetPortTests(unittest.TestCase):
             self.assertFalse(confirmed_observation(dict(sent, **{key: bad}), review))
         ack["run_continues"] = True
         self.assertFalse(confirmed_observation(sent, review))
+
+    def test_patrol_deadline_never_claims_early_operator_stop_or_budget_as_its_own(self):
+        capture = self.mail.parent
+        review = dict(stop_receipts=[], navigation=dict(stopped_and_parked_reported=False))
+        self.assertFalse(patrol_termination(capture, None, review)["patrol_stop_confirmed"])
+        self.pose.update(stamp_ns=215_000_000_000)
+        self.write_observation()
+        sent = stop_after_observation(capture, until_s=215.)
+        ack = dict(sent, run_continues=False)
+        review["stop_receipts"].append(ack)
+        self.assertFalse(patrol_termination(capture, sent, review)["patrol_stop_confirmed"])
+        review["navigation"]["stopped_and_parked_reported"] = True
+        due = patrol_termination(capture, sent, review)
+        self.assertEqual(due["stop_source"], "measured_deadline")
+        self.assertTrue(due["patrol_stop_confirmed"])
+        self.assertFalse(patrol_termination(capture, dict(sent, seq=99), review)["patrol_stop_confirmed"])
+        last = self.mail / "request.json"
+        last.write_text(json.dumps(dict(action="stop", run_id=capture.name, seq=sent["seq"])))
+        early = patrol_termination(capture, None, review)
+        self.assertEqual(early["stop_source"], "operator")
+        self.assertTrue(early["patrol_stop_confirmed"])
+        for key, value in (("run_id", "elsewhere"), ("seq", 99), ("action_epoch", 21), ("action", "goto")):
+            payload = dict(action="stop", run_id=capture.name, seq=sent["seq"])
+            payload[key] = value
+            last.write_text(json.dumps(payload))
+            self.assertFalse(patrol_termination(capture, None, review)["patrol_stop_confirmed"])
 
     def test_no_privileged_or_nonfinite_pose(self):
         for key, value in (("source", "simulation_truth"), ("map_frame", "world"),

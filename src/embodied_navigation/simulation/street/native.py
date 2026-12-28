@@ -14,7 +14,7 @@ import traceback
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
-from .native_review import confirmed_observation, review_native_motion
+from .native_review import confirmed_observation, patrol_termination, review_native_motion
 from .rtx_audit import CLOCK, IMU, RGB, INFO, LIDAR, SCAN, DEPTH
 from .urbanverse import source_files
 
@@ -183,7 +183,7 @@ def freeze_imu(folder, profile):
 def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_prefix: Path,
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
             living=None, bank=None, population=None, seed=None, backend_pose=False,
-            operator_resolution_m=None, imu_profile=None, lio_threads=None):
+            operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     signal.signal(signal.SIGTERM, interrupt)
     root = data_root()
@@ -207,7 +207,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     manifest = folder / "manifest.json"
     source = "backend_corrected" if backend_pose else "livo_post_vio"
     meta.update(scene=str(scene.relative_to(root)), scene_sha256=sha256_file(scene), status="starting",
-                stage=kind, observation_only=request_stop is not None,
+                stage=kind, observation_only=request_stop is not None and patrol_until is None,
+                patrol_until_s=patrol_until,
                 sensors="sensors/", calibration="native/capture/result.json#sensor_installation",
                 ground_truth="native/capture/policy_frames.jsonl", speed_ceiling_mps=speed,
                 observer="configs/simulation/dynanav/observer_udp_rx4m.xml", sim_duration_ceiling_s=seconds,
@@ -276,7 +277,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     parking_confirmed=review["navigation"]["stopped_and_parked_reported"] is True,
                     terminal_failure=review["navigation"]["terminal_request_failure"],
                     stop_ack=review["stop_ack"])
-        if request_stop:
+        if patrol_until is not None:
+            meta.update(patrol_termination(native / "capture", request, review))
+        elif request_stop:
             meta.update(stop_request=request, observation_confirmed=confirmed_observation(request, review))
         output = subprocess.run([sys.executable, "-B", "scripts/audit_street_native_bag.py", str(folder)],
                                 cwd=project_root(), env=record_env, capture_output=True, text=True)
@@ -289,10 +292,10 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
                     native_os1=True, depth_published=audit["stamps"].get(DEPTH, {}).get("exact", False),
                     imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
-        if request_stop and not meta["observation_confirmed"]:
+        if meta["observation_only"] and not meta["observation_confirmed"]:
             meta["status"] = "incomplete_observation"
         print(meta["status"], flush=True)
-        return complete and meta.get("observation_confirmed", True)
+        return complete and meta.get("observation_confirmed", True) and meta.get("patrol_stop_confirmed", True)
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise

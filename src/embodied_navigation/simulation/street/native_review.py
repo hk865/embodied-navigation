@@ -41,6 +41,24 @@ def confirmed_observation(request, review):
                and row.get("run_continues") is False for row in review["stop_receipts"])
 
 
+def patrol_termination(capture, request, review):
+    """区分提前人工停车与到时申请停车。保留最后一段未达的客观结果。"""
+    source = "measured_deadline"
+    if request is None:
+        source = "operator"
+        path = capture / "interactive/request.json"
+        if path.is_file():
+            last = load_json(path)
+            # 原生人工终止可以省略动作代次。此时以受理该请求的回执为准。
+            if last.get("action") == "stop" and last.get("run_id") == capture.name:
+                for ack in review["stop_receipts"]:
+                    if ack["seq"] == last["seq"]:
+                        request = dict(run_id=last["run_id"], seq=last["seq"],
+                                       action_epoch=last.get("action_epoch", ack["action_epoch"]))
+    return dict(stop_request=request, stop_source=source if request is not None else None,
+                patrol_stop_confirmed=confirmed_observation(request, review))
+
+
 def review_native_motion(native: Path):
     """分别列出传感器估计、仅在离线评分可见的基座运动以及不可混用的业务结果。"""
     capture = native / "capture"

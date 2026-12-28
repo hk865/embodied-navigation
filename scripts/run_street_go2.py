@@ -23,7 +23,9 @@ def main():
     parser.add_argument("--isaac-root", type=Path, help="指定 Isaac 安装目录，覆盖原生启动器默认值")
     parser.add_argument("--domain", type=int, required=True, help="独占的 ROS 2 域")
     parser.add_argument("--seconds", type=int, help="仿真秒数上限，默认采用关卡时长")
-    parser.add_argument("--observe-until", type=float, help="驻足观察到指定的估计位姿时戳，再经受限端口请求停车")
+    stop = parser.add_mutually_exclusive_group()
+    stop.add_argument("--observe-until", type=float, help="驻足观察到指定的估计位姿时戳，再经受限端口请求停车")
+    stop.add_argument("--patrol-until", type=float, help="移动巡查到指定估计时戳时申请停车，允许操作者提前结束")
     parser.add_argument("--speed", type=float, default=0.5, help="请求的速度上限，单位米每秒")
     parser.add_argument("--backend-pose", action="store_true", help="控制使用经在线后端修正的估计，点云仍严格配对原始雷惯")
     parser.add_argument("--operator-resolution-m", type=float, help="仅更改人审栅格的米制分辨率")
@@ -51,9 +53,11 @@ def main():
     if not 8 <= args.seconds <= 1800 or not 0 < args.speed <= 1:
         parser.error("原生时长须在 8 至 1800 秒之间，速度须大于零且不超过 1 米每秒")
     until = vars(args).pop("observe_until")
+    if args.patrol_until is not None:
+        until = args.patrol_until
     if until is not None:
         if not 0 < until < args.seconds - 5:
-            parser.error("驻足观察结束后须预留超过五秒停车时间，请另留估计与通信余量")
+            parser.error("请求停车后须预留超过五秒，请另留估计与通信余量")
         from embodied_navigation.agent.adapters.street import stop_after_observation
 
         args.request_stop = partial(stop_after_observation, until_s=until, backend_pose=args.backend_pose)

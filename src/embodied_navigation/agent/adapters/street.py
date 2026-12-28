@@ -256,7 +256,7 @@ class StreetGo2:
 
 
 def stop_after_observation(capture: Path, *, until_s: float, backend_pose: bool = False):
-    """驻足采集只按新鲜估计的传感器时间申请终止。提交后由外层停止轮询并独立核对回执。"""
+    """驻足或巡查只按新鲜估计的传感器时间申请终止。提交后由外层停止轮询并独立核对回执。"""
     port = StreetGo2(capture, backend_pose=backend_pose)
     try:
         obs = port.read_observation()
