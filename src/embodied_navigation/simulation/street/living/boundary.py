@@ -21,6 +21,7 @@ from embodied_navigation.simulation.dynanav.capture.lidar import (
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
 from ..launch import check_volume, git
 from ..rtx_audit import CLOCK, DEPTH, IMU, INFO, LIDAR, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, RGB, SCAN, source_rows, mcap_inventory
+from .evidence import unique_fields
 
 
 TOPICS = {
@@ -56,6 +57,9 @@ SENSITIVE = {
     "visible_source_stamp_ns", "target_source_stamp_ns", "outcome_first_visible_s", "outcome_observed",
     "props", "root", "events", "clips", "links", "link_paths", "prop_surfaces", "ghost_kind", "optical_trust",
     "observed_routine_counts", "signs", "global_counts", "pickup_associations", "unresolved_pickups",
+    "routine_evidence", "routine_evidence_recorded", "qa_scoring", "memory_items", "wayfinding", "guideposts",
+    "first_joint_ns", "first_unattended", "watched_person", "watched_bag", "bag_seen", "startle_count",
+    "social_startle_penalty", "diagnostic_evidence_ref", "patient_fall_event_id", "physical_onset_ns",
 }
 
 
@@ -209,17 +213,25 @@ def check_public(value, forbidden, pose_source="livo_post_vio"):
         # 规划器有以字符串承载的结构化来源，嵌套的完整对象也要接受同样的字段核对。
         if value.lstrip().startswith(("{", "[")):
             try:
-                nested = json.loads(value)
+                nested = json.loads(value, object_pairs_hook=unique_fields)
             except json.JSONDecodeError:
                 return
             check_public(nested, forbidden, pose_source)
 
 
+def _mail_rows(path):
+    """同名字段可能被后一项覆盖，所有实际交付的字节都应接受审计。"""
+    if path.suffix == ".jsonl":
+        yield from source_rows(path, object_pairs_hook=unique_fields)
+    else:
+        yield json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+
+
 def _map(file, forbidden, pose_source="livo_post_vio", *, capture=None):
     with np.load(file, allow_pickle=False) as log:
-        if set(log.files) != MEASURED:
+        if len(log.files) != len(MEASURED) or set(log.files) != MEASURED:
             raise ValueError("规划器地图存在未授权数组")
-        origin = json.loads(str(log["provenance_json"]))
+        origin = json.loads(str(log["provenance_json"]), object_pairs_hook=unique_fields)
         check_public(origin, forbidden, pose_source)
         if (origin.get("pose_source") != pose_source or origin.get("cloud_topic") != LIO_CLOUD
                 or origin.get("pose_topic") != LIO_ODOMETRY):
@@ -268,7 +280,7 @@ def _rgb(file, digest):
 
 def _frames(directory, photos, forbidden):
     verified = set()
-    for row in source_rows(directory / "index.jsonl"):
+    for row in _mail_rows(directory / "index.jsonl"):
         check_public(row, forbidden)
         if (set(row) != IMAGE_FIELDS or row["stamp_s"] != row["source_time_s"]
                 or row["image"] != "rgb_from_this_simulation" or row["image_frame_is_a_timestamp"] is not True):
@@ -288,10 +300,15 @@ def _frames(directory, photos, forbidden):
 def _scan_evidence(path, name, forbidden, pose_source="livo_post_vio"):
     """按原生规划器的序号和固定文件名核查诊断。禁止放行整个目录或任意日志。"""
     if re.fullmatch(r"scan_voxel_[0-9]+/(summary|first_[0-7]|last_rejection)\.json", name):
-        check_public(load_json(path), forbidden, pose_source)
+        check_public(next(_mail_rows(path)), forbidden, pose_source)
     elif re.fullmatch(r"scan_parameters_[0-9]+\.yaml", name):
         import yaml
-        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+        class MailLoader(yaml.SafeLoader):
+            def construct_mapping(self, node, deep=False):
+                return unique_fields(self.construct_pairs(node, deep=deep))
+
+        config = yaml.load(path.read_text(encoding="utf-8"), Loader=MailLoader)
         check_public(config, forbidden, pose_source)
         params = config["/**"]["ros__parameters"]
         seq = int(path.stem.rsplit("_", 1)[1])
@@ -497,7 +514,7 @@ def inspect_mail(capture, photos, director, pose_source="livo_post_vio"):
         elif name == ".operator-state.lock" and path.stat().st_size == 0:
             continue
         elif name in MAIL or re.fullmatch(r"waypoint-inbox/[0-9]+\.json", name):
-            for row in (source_rows(path) if path.suffix == ".jsonl" else [load_json(path)]):
+            for row in _mail_rows(path):
                 check_public(row, forbidden, pose_source)
                 verify_mail_source(name, row, capture, pose_source)
         else:

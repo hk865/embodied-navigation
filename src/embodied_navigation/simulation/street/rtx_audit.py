@@ -47,10 +47,10 @@ def mcap_inventory(path, digest=sha256_file):
     return {p.name: dict(bytes=p.stat().st_size, sha256=digest(p)) for p in sorted(path.glob("*.mcap"))}
 
 
-def source_rows(path):
+def source_rows(path, *, object_pairs_hook=None):
     with path.open(encoding="utf-8") as stream:
         for line in stream:
-            yield json.loads(line)
+            yield json.loads(line, object_pairs_hook=object_pairs_hook)
 
 
 def _source(capture):
