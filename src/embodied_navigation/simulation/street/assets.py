@@ -16,7 +16,7 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
-from embodied_navigation.project import data_root
+from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, git
 
 
@@ -24,6 +24,7 @@ SERVER = "https://omniverse-content-production.s3-us-west-2.amazonaws.com"
 PREFIX = "Assets/Isaac/6.0/"
 PEOPLE = "Isaac/People/"
 HOSPITAL = "Isaac/Environments/Hospital/"
+FURNITURE = "Isaac/Environments/Outdoor/Rivermark/dsready_content/"
 SKY = "NVIDIA/Assets/Skies/Cloudy/abandoned_parking_4k.hdr"
 ISTANBUL = "Asia_Turkey_Istanbul_walk_04_Cousin_12"
 REVISION = "0a818e0711a49c71f25a6fd58c5822003ebaf785"
@@ -85,12 +86,14 @@ def _etag(data, multipart):
     return hashlib.md5(b"".join(chunks), usedforsecurity=False).hexdigest() + f"-{len(chunks)}"
 
 
-def _asset(root, name, size, tag):
+def _asset(root, name, size, tag, prefix=""):
     path = root / name
     path.resolve().relative_to(root.resolve())
     cached = path.is_file()
-    data = path.read_bytes() if cached else _get("/" + PREFIX + quote(name))
-    if len(data) != size or _etag(data, "-" in tag) != tag:
+    data = path.read_bytes() if cached else _get("/" + PREFIX + prefix + quote(name))
+    fingerprint = hashlib.sha256(data).hexdigest()
+    measured = fingerprint if prefix == FURNITURE else _etag(data, "-" in tag)
+    if len(data) != size or measured != tag:
         raise ValueError(f"对象校验不符，保留现场 {name}")
     if not cached:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,7 +101,7 @@ def _asset(root, name, size, tag):
             out.write(data)
             out.flush()
             os.link(out.name, path)
-    return dict(path=name, bytes=size, reused=cached, sha256=hashlib.sha256(data).hexdigest())
+    return dict(path=name, bytes=size, reused=cached, sha256=fingerprint)
 
 
 def _archive(assets):
@@ -148,13 +151,18 @@ def prepare_assets(kind):
         if kind == "urbanverse":
             meta.update(_archive(assets))
         else:
-            target = assets / ("indoor" if kind == "hospital" else "people")
-            items = _inventory(kind)
-            meta.update(origin=SERVER + "/" + PREFIX, index_sha256=INDEX_SHA[kind],
+            target = assets / ("indoor" if kind == "hospital" else kind)
+            prefix = ""
+            if kind == "furniture":
+                index = project_root() / "configs/simulation/street/furniture.json"
+                prefix, items, digest = FURNITURE, json.loads(index.read_text()), sha256_file(index)
+            else:
+                items, digest = _inventory(kind), INDEX_SHA[kind]
+            meta.update(origin=SERVER + "/" + PREFIX + prefix, index_sha256=digest,
                         root=str(target.relative_to(root)), files=len(items), bytes=sum(x[0] for x in items.values()))
             atomic_write_json(folder / "objects.json", items)
             with ThreadPoolExecutor(8) as pool:
-                jobs = [pool.submit(_asset, target, k, *items[k]) for k in sorted(items)]
+                jobs = [pool.submit(_asset, target, k, *items[k], prefix) for k in sorted(items)]
                 checks = [job.result() for job in jobs]
             atomic_write_json(folder / "checked.json", checks)
             meta["reused"] = sum(x["reused"] for x in checks)

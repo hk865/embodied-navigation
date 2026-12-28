@@ -8,5 +8,5 @@ from embodied_navigation.simulation.street.assets import prepare_assets
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("people", "hospital", "urbanverse"))
+    parser.add_argument("kind", choices=("people", "hospital", "urbanverse", "furniture"))
     prepare_assets(parser.parse_args().kind)
