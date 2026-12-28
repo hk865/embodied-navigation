@@ -60,6 +60,9 @@ def assemble(stage, assets, private, layout, sign, city):
         sun.CreateAngleAttr(2.5)
         sun.CreateColorAttr(Gf.Vec3f(1., .91, .80))
         sun.AddRotateXYZOp().Set(Gf.Vec3f(-28, -23, -20))
+    for index, spec in enumerate(layout.get("signs", [])):
+        info = install_sign(stage, private, spec, index)
+        facts["signs"].append(dict(info, xyz_m=spec["xyz_m"], size_m=spec["size_m"], normal_y=spec["normal_y"]))
     source = assets / "furniture/nv_content/common_assets/props_general"
     UsdGeom.Xform.Define(stage, "/District")
     objects = [("bench_wrought_iron_02", *q["xy"], q["yaw_deg"] + 90)

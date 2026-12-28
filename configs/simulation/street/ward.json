@@ -101,5 +101,9 @@
   "crossings": [],
   "departures": {"owner":"east","escape":"east","browse":"west","blind":"desk","recovery":"east"},
   "relocate": {},
-  "replicas": []
+  "replicas": [],
+  "signs": [
+    {"name":"CLINIC","number":"01","xyz_m":[-4.09543,-2.58367,2.78893],"size_m":[1.74,0.32],"normal_y":1,"carrier":"GlassDoor_55","palette":"clinic"},
+    {"name":"TRIAGE","number":"02","xyz_m":[-2.19251,-2.58368,2.78893],"size_m":[1.74,0.32],"normal_y":1,"carrier":"GlassDoor_55","palette":"harbor"}
+  ]
 }

@@ -140,8 +140,11 @@ def review_depth(run, frames, motion, director, surfaces):
             out["prop_pixels"][t, j] = observed_surface(world, view, camera, depth)
             if j in reference:
                 out["clear_pixels"][t, j] = cleared_pixels(reference[j], view, camera, depth)
+        camera_y = -float(view[3, :3] @ view[1, :3])
         for j, points in enumerate(targets):
-            out["sign_pixels"][t, j] = observed_surface(points, view, camera, depth)
+            sign = director["signs"][j]
+            if (camera_y - sign["xyz_m"][1]) * sign.get("normal_y", 1) > 0:
+                out["sign_pixels"][t, j] = observed_surface(points, view, camera, depth)
         # 均匀抽取最多约一百六十帧。所有偏移用同一组曝光与人体，不挪动任何消息。
         if seq % max(1, (len(views)+159)//160):
             continue

@@ -63,7 +63,8 @@
         "signal_s": {"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":3,"maxItems":3},
         "crossings": {"type":"array","items":{"type":"array","items":{"type":"string","minLength":1},"minItems":2,"maxItems":2},"minItems":0},
         "departures": {"type":"object","required":["owner","escape","browse","blind","recovery"],"propertyNames":{"enum":["owner","escape","browse","blind","recovery"]},"additionalProperties":{"type":"string","minLength":1}},
-        "pedestrian_signals": {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true}
+        "pedestrian_signals": {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true},
+        "signs": {"type":"array","items":{"type":"object","required":["name","number","xyz_m","size_m","normal_y","carrier","palette"],"properties":{"name":{"type":"string","minLength":1},"number":{"type":"string","minLength":1},"xyz_m":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"size_m":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},"normal_y":{"enum":[-1,1]},"carrier":{"type":"string","minLength":1},"palette":{"enum":["harbor","cafe","market","deli","clinic","tea"]}},"additionalProperties":false},"minItems":1}
       },
       "additionalProperties": false
     },

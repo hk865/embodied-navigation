@@ -162,5 +162,13 @@
     ["1",15.14,3.1],
     ["1",22.7,2.9]
   ],
-  "pedestrian_signals": ["zebra_n","west_s","zebra_s","east_n","west_n","east_s"]
+  "pedestrian_signals": ["zebra_n","west_s","zebra_s","east_n","west_n","east_s"],
+  "signs": [
+    {"name":"PARK GATE","number":"39","xyz_m":[17.16956,-15.648,3.75],"size_m":[6,0.5],"normal_y":1,"carrier":"Facade0","palette":"harbor"},
+    {"name":"CLINIC","number":"12","xyz_m":[-5.19066,0.57623,2.93],"size_m":[2.86,0.5],"normal_y":-1,"carrier":"Object_1_building","palette":"clinic"},
+    {"name":"CAFE","number":"08","xyz_m":[-12.76066,3.43623,2.93],"size_m":[2.86,0.5],"normal_y":-1,"carrier":"Facade2","palette":"cafe"},
+    {"name":"MARKET","number":"20","xyz_m":[2.35934,3.52623,2.93],"size_m":[2.86,0.5],"normal_y":-1,"carrier":"Facade3","palette":"market"},
+    {"name":"DELI","number":"28","xyz_m":[9.94934,3.67623,2.93],"size_m":[2.86,0.5],"normal_y":-1,"carrier":"Facade4","palette":"deli"},
+    {"name":"TEA","number":"36","xyz_m":[17.50934,3.47623,2.93],"size_m":[2.86,0.5],"normal_y":-1,"carrier":"Facade5","palette":"tea"}
+  ]
 }
