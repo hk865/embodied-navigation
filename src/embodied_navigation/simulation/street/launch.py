@@ -13,7 +13,7 @@ import sys
 import time
 import traceback
 
-from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
+from embodied_navigation.common.runtime_io import atomic_write_json, bounded_shutdown_signals, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 
 
@@ -31,18 +31,48 @@ def check_volume(directory, required=2 * 1024**3):
         raise RuntimeError(f"录包和调试图要求至少 {required / 1024**3:.2f} GiB 可用空间")
 
 
+def _stop_child(process, sig, grace_s):
+    """仅通知本次启动的子进程。正常刷盘有上限，升级信号后无论退出码都不作成功。"""
+    if process.poll() is not None:
+        return
+    if sig is not None:
+        process.send_signal(sig)
+    try:
+        process.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired as exc:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        raise RuntimeError("录包或回放子进程未在宽限期内完成收尾") from exc
+
+
 @contextmanager
-def managed_child(command, log, env, sig):
+def managed_child(command, log, env, sig, *, grace_s=30):
     """各原生工具各自管理子进程。只通知本次新启动的进程，并等待其清理收据。"""
     with log.open("x") as stream:
         process = subprocess.Popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                    cwd=project_root(), start_new_session=True)
         try:
             yield process
-        finally:
-            if process.poll() is None:
-                process.send_signal(sig)
-            process.wait()
+        except BaseException as original:
+            # 首次中止必须传给调用方，第二次信号不能抢在子进程刷盘前打断清理。
+            with bounded_shutdown_signals():
+                try:
+                    _stop_child(process, sig, grace_s)
+                except Exception as cleanup:
+                    raise original from cleanup
+            raise
+        else:
+            try:
+                _stop_child(process, sig, grace_s)
+            except KeyboardInterrupt:
+                # 已在刷盘时不再补发一次中止信号，仍须把首个中止通知上层。
+                with bounded_shutdown_signals():
+                    _stop_child(process, None, grace_s)
+                raise
 
 
 @contextmanager

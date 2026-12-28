@@ -1,6 +1,6 @@
 """启动原生 Go2、独立传感器录包和离线核验，控制权始终归现有启动器。"""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import math
@@ -11,7 +11,7 @@ import subprocess
 import sys
 import traceback
 
-from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
+from embodied_navigation.common.runtime_io import atomic_write_json, bounded_shutdown_signals, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt, managed_child
 from .native_review import confirmed_observation, patrol_termination, review_native_motion
@@ -53,43 +53,69 @@ def _run_pair(folder, launch, environment, recorder_env, request_stop, *, depth)
     ]
     if depth:
         recorder_cmd.append(DEPTH)
-    with (folder / "recorder.log").open("w") as log, (folder / "launcher.log").open("w") as main:
-        recorder = subprocess.Popen(recorder_cmd, cwd=project_root(), env=recorder_env, stdout=log,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            native = subprocess.Popen(launch, cwd=project_root(), env=environment, stdout=main,
-                                      stderr=subprocess.STDOUT, start_new_session=True)
+    # 原生壳自行停车和保存地图，宽限覆盖其 20、10、90 秒三段清理及启动器收尾。
+    with managed_child(recorder_cmd, folder / "recorder.log", recorder_env, signal.SIGINT) as recorder, managed_child(
+            launch, folder / "launcher.log", environment, signal.SIGTERM, grace_s=180) as native:
+        while native.poll() is None:
+            if recorder.poll() is not None:
+                raise RuntimeError("录包进程提前退出，检查 recorder.log")
+            if request_stop and request is None and (capture / "interactive/observation.json").is_file():
+                request = request_stop(capture)
             try:
-                while native.poll() is None:
-                    if recorder.poll() is not None:
-                        raise RuntimeError("录包进程提前退出，检查 recorder.log")
-                    if request_stop and request is None and (capture / "interactive/observation.json").is_file():
-                        request = request_stop(capture)
-                    try:
-                        native.wait(timeout=0.1 if request_stop and request is None else 1)
-                    except subprocess.TimeoutExpired:
-                        continue
-            finally:
-                if native.poll() is None:
-                    # 原生壳已有停车、超时、进程组回收和地图保存逻辑。
-                    native.terminate()
-                    native.wait()
-        finally:
-            if recorder.poll() is None:
-                recorder.send_signal(signal.SIGINT)
-            recorder.wait()
+                native.wait(timeout=0.1 if request_stop and request is None else 1)
+            except subprocess.TimeoutExpired:
+                continue
     if native.returncode or recorder.returncode:
         raise RuntimeError(f"原生进程退出码 {native.returncode}，录包退出码 {recorder.returncode}")
     return request
 
 
-def _record_estimates(folder, env):
-    """另用只读订阅者封存全精度双阶段里程计。独立于七路传感器和地图关键帧抽样。"""
+@contextmanager
+def _record_estimates(folder, env, meta):
+    """独立封存双阶段里程计。中断也要在子进程回收后记退出状态和已有分片。"""
     private = folder / "private"
     command = ["ros2", "bag", "record", "--node-name", "street_pose_recorder", "--disable-keyboard-controls",
                "-s", "mcap", "--storage-config-file", str(folder / "config/recording.yaml"),
                "-o", str(private / "online"), "--topics", LIO_ODOMETRY, POST_VIO, POST_STATUS]
-    return managed_child(command, private / "online.log", env, signal.SIGINT)
+    record = meta["online_estimates"] = dict(exit=None, files={})
+    observer = None
+    try:
+        with managed_child(command, private / "online.log", env, signal.SIGINT) as observer:
+            try:
+                yield
+            finally:
+                record["premature_exit"] = observer.poll() is not None
+    finally:
+        with bounded_shutdown_signals():
+            if observer is not None:
+                record["exit"] = observer.returncode
+            archive = private / "online"
+            try:
+                for p in sorted(archive.glob("*.mcap")):
+                    record["files"]["online/" + p.name] = sha256_file(p)
+                index = archive / "metadata.yaml"
+                if index.is_file():
+                    record["metadata_sha256"] = {"online": sha256_file(index)}
+            except OSError as exc:
+                record["seal_error"] = str(exc)
+
+
+def _online_complete(folder, env, meta):
+    """保持七路审计独立。停机后再用录包环境离线解码三路，单独保留旁录失败原因。"""
+    record = meta["online_estimates"]
+    if (record["exit"] != 0 or record["premature_exit"] or not record["files"]
+            or not record.get("metadata_sha256") or record.get("seal_error")):
+        return False
+    command = [sys.executable, "-B", "-c",
+               "import sys; from pathlib import Path; "
+               "from embodied_navigation.simulation.street.livo_integrity import audit_online; "
+               "audit_online(Path(sys.argv[1]))", str(folder)]
+    output = subprocess.run(command, cwd=project_root(), env=env, capture_output=True, text=True)
+    if output.returncode:
+        record["audit_error"] = output.stderr[-1600:]
+        return False
+    record["proof"] = load_json(folder / "private/online.audit.json")
+    return True
 
 
 def select_stage(root, urbanverse):
@@ -225,6 +251,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 pose_source=source, operator_resolution_m=operator_resolution_m, lio_threads=lio_threads,
                 frames=f"估计位姿使用 {source}，实测点云仅按等戳 LIO 位姿配对，真值仅供离线",
                 report="experiments/street-game-simulation/DELIVERY.md")
+    if living:
+        meta.update(online_estimates_required=True, online_estimates_complete=False)
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         private = folder / "private"
@@ -274,13 +302,9 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             atomic_write_json(manifest, meta, ensure_ascii=False)
         from .living.telemetry import memory_samples
 
-        with _record_estimates(folder, record_env) if living else nullcontext() as observer:
+        with _record_estimates(folder, record_env, meta) if living else nullcontext():
             with memory_samples(private) if living else nullcontext():
                 request = _run_pair(folder, launch, launch_env, record_env, request_stop, depth=depth)
-        if living:
-            meta["online_estimates"] = dict(exit=observer.returncode,
-                                            files={"online/" + p.name: sha256_file(p)
-                                                   for p in (private / "online").glob("*.mcap")})
         if imu_profile is not None:
             effective = sha256_file(native / "configuration/fastlivo_livo.yaml")
             if effective != meta["imu_profile"]["frozen_sha256"]:
@@ -306,12 +330,18 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                     fast_livo_complete_scan=audit["stamps"][SCAN]["exact"] and not audit["payload_errors"],
                     native_os1=True, depth_published=audit["stamps"].get(DEPTH, {}).get("exact", False),
                     imu_hz=200, rgb_hz=10, lidar_hz=10, bag_complete=complete)
+        if living and complete:
+            meta["status"] = "auditing"
+            atomic_write_json(manifest, meta, ensure_ascii=False)
+            meta["online_estimates_complete"] = _online_complete(folder, record_env, meta)
+            meta["status"] = "recorded" if meta["online_estimates_complete"] else "incomplete_online_estimates"
         if meta["observation_only"] and not meta["observation_confirmed"]:
             meta["status"] = "incomplete_observation"
         print(meta["status"], flush=True)
-        return complete and meta.get("observation_confirmed", True) and meta.get("patrol_stop_confirmed", True)
+        return meta["status"] == "recorded" and meta.get("patrol_stop_confirmed", True)
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise
     finally:
-        atomic_write_json(manifest, meta, ensure_ascii=False, indent=2, allow_nan=False)
+        with bounded_shutdown_signals():
+            atomic_write_json(manifest, meta, ensure_ascii=False, indent=2, allow_nan=False)

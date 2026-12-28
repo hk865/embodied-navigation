@@ -12,8 +12,11 @@ from embodied_navigation.localization_mapping.backend import evaluation
 from embodied_navigation.localization_mapping.backend.map_store import MapStore
 from embodied_navigation.project import data_root
 from .launch import check_volume, freeze
-from .livo_review import check_pose, estimate_groups, pose_status, verified_output
-from .rtx_audit import IMU, LIO_ODOMETRY, POST_VIO, POST_STATUS
+from .livo_integrity import (
+    input_evidence, matching_indices, online_proof, online_receipt, source_receipt, stage_proof,
+)
+from .livo_review import bag_index, read_estimates, verified_output
+from .rtx_audit import IMU, POST_VIO
 
 
 def score_group(private, truth, stamp_ns, trajectories, mount):
@@ -59,23 +62,9 @@ def synced_truth(stream, imu):
     return truth
 
 
-def _read_estimates(folder, *, online=False):
-    from embodied_navigation.localization_mapping.backend.node import pose_matrix
-
-    ticks, lio, post, updates = [], [], [], []
-    for stamp, group in estimate_groups(folder, online=online):
-        ticks.append(stamp)
-        for name in (LIO_ODOMETRY, POST_VIO):
-            check_pose(group[name])
-        lio.append(pose_matrix(group[LIO_ODOMETRY].pose.pose))
-        post.append(pose_matrix(group[POST_VIO].pose.pose))
-        updates.append(pose_status(group[POST_STATUS])["visual_update_applied"])
-    return ticks, dict(lio=lio, post_vio=post), updates
-
-
 def _replay_poses(replay, comparison):
     verified_output(replay, "estimates", comparison)
-    ticks, poses, updates = _read_estimates(replay)
+    ticks, poses, updates = read_estimates(replay)
     if (not ticks or len(ticks) != comparison["paired"] or ticks[0] != comparison["first_ns"]
             or ticks[-1] != comparison["last_ns"]):
         raise ValueError("复播估计与配对收据不一致")
@@ -94,21 +83,11 @@ def verified_replay_source(replay, runs):
     if (original["status"] != "recorded" or original["commit"] != ref["source_commit"]
             or not audit["complete"] or audit["files"] != ref["files"]):
         raise ValueError("原生采集与回放未绑定同一输入")
+    if "source_receipt" in ref and source_receipt(source) != ref["source_receipt"]:
+        raise ValueError("复播后原始场次清单或原始审计发生变化")
+    if "sensor_metadata_sha256" in ref and bag_index(source / "sensors") != ref["sensor_metadata_sha256"]:
+        raise ValueError("复播后传感器包索引发生变化")
     return source, ref, audit
-
-
-def matching_indices(stamps, ticks):
-    """完整在线关键帧必须逐一精确落在复播序列上。不能求交集后把未匹配项丢掉。"""
-    for values in (stamps, ticks):
-        a = np.asarray(values)
-        if a.ndim != 1 or not a.size or a.dtype.kind not in "iu" or np.any(a[1:] <= a[:-1]):
-            raise ValueError("同戳评分要求非空、严格递增的整数纳秒序列")
-    source = np.asarray(stamps, dtype=np.int64)
-    candidates = np.asarray(ticks, dtype=np.int64)
-    indices = np.searchsorted(candidates, source)
-    if indices[-1] >= len(candidates) or not np.array_equal(candidates[indices], source):
-        raise ValueError("存在未严格命中复播原始时戳的在线关键帧")
-    return indices
 
 
 def stage_evidence(native, replay, indices, raw, post):
@@ -234,6 +213,13 @@ def score(replay: Path):
     atomic_write_json(manifest, meta, ensure_ascii=False)
     try:
         truth = synced_truth(stream, audit["stamps"][IMU])
+        evidence = input_evidence(native, replay)
+        if "input_evidence" in ref and ref["input_evidence"] != evidence:
+            raise ValueError("在线或复播前端收据与复播封存时不一致")
+        same_input = (evidence["same_input_comparable"] and all(ref["same_runtime"].values())
+                      and ref["comparison"].get("imu_log_equal") is True)
+        meta.update(input_evidence=evidence, same_input_comparable=same_input,
+                    dense_status="not_recorded", dense_comparable=False)
         repeated = _replay_poses(replay, ref["comparison"])
         ticks, poses, _ = repeated
         result = dict(replay=score_group(private / "replay", truth, ticks, poses, mount))
@@ -248,15 +234,21 @@ def score(replay: Path):
                                           dict(input_odom=raw, final_map=final), mount)
         result["matched"] = matched_score(private / "matched", truth, stamps, raw, final, ticks, poses, mount,
                                           native=native, replay=replay)
-        meta["matched_comparable"] = result["matched"]["comparable"]
-        online = load_json(source / "manifest.json").get("online_estimates")
+        matched = result["matched"]
+        if matched["comparable"] and not same_input:
+            matched.update(comparable=False, reason="同源配置或惯导消费不一致，分数仅供差异诊断")
+        meta["matched_comparable"] = matched["comparable"]
+        online = online_receipt(source, load_json(source / "manifest.json"))
         if online is not None:
-            if online["exit"] != 0:
-                raise ValueError("在线双阶段录包进程未成功退出")
-            verified_output(source / "private", "online", online)
-            meta["online_estimates"] = online
-            original = _read_estimates(source / "private", online=True)
-            result["dense"] = dense_score(private / "dense", truth, original, repeated, mount)
+            meta.update(online_estimates=online, dense_status="incomplete")
+            original, proof = online_proof(source, online)
+            if "proof" in online and online["proof"] != proof:
+                raise ValueError("在线旁录与原始封存核验不符")
+            replay_proof = stage_proof(replay / "observer", repeated)
+            dense = dense_score(private / "dense", truth, original, repeated, mount)
+            dense.update(comparable=same_input, online_proof=proof, replay_proof=replay_proof)
+            result["dense"] = dense
+            meta.update(dense_comparable=same_input, dense_status="verified" if same_input else "diagnostic")
         atomic_write_json(private / "scores.json", result, allow_nan=False, indent=2)
         meta.update(status="scored", truth_steps=len(truth.stamps_s), paired=len(ticks), keyframes=len(stamps),
                     map_sha256=sha256_file(native / "map/map.json"),

@@ -10,7 +10,7 @@ from .recording import ros_message_type, exact_groups, read_whitelist
 from .rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS, SCAN, message_stamp_ns
 
 
-def sync_samples(log):
+def sync_details(log):
     """记录前端实际采纳的图像时刻和每次同步用掉的惯导条数，不比较接收墙钟的先后。"""
     rows = []
     pattern = re.compile(r"\[DEMO_SYNC\] camera=(\S+).*?imu_count=(\d+) complete=(\d+)")
@@ -19,8 +19,15 @@ def sync_samples(log):
             match = pattern.search(line)
             if match:
                 stamp, count, complete = match.groups()
-                rows.append((round(float(stamp) * 1e9), int(count), int(complete)))
+                last = re.search(r"\bimu_last_used=(\S+)", line)
+                used_ns = round(float(last[1]) * 1e9) if last else None
+                rows.append((round(float(stamp) * 1e9), int(count), int(complete), used_ns))
     return rows
+
+
+def sync_samples(log):
+    """保留旧版三列同步诊断，缺少末条惯导时刻时不作为同源证据。"""
+    return [row[:3] for row in sync_details(log)]
 
 
 def pose_status(msg):
@@ -71,9 +78,33 @@ def paired_observations(images, estimates, sync_ticks, count):
         raise ValueError("前端同步与源相机覆盖范围不符")
 
 
+def bag_index(path):
+    """按实际读取索引核验封存分片。避免盘上文件齐全而回放时漏读或错读其他分片。"""
+    import yaml
+
+    index = path / "metadata.yaml"
+    if not index.is_file() or index.resolve() != index:
+        raise ValueError("录包元数据缺失或重定向")
+    info = yaml.safe_load(index.read_text())["rosbag2_bagfile_information"]
+    names = info["relative_file_paths"]
+    parts = list(path.glob("*.mcap"))
+    if (not names or sorted(names) != sorted(p.name for p in parts)
+            or any(not p.is_file() or p.resolve() != p for p in parts)
+            or info["storage_identifier"] != "mcap"
+            or "files" in info and [f["path"] for f in info["files"]] != names):
+        raise ValueError("录包索引与实际 MCAP 分片不一致")
+    return sha256_file(index)
+
+
 def verified_output(folder, name, comparison):
     """核对复播收据内某一路输出，拒收漏分片、追加分片或同名异包。"""
-    files = {name + "/" + p.name: sha256_file(p) for p in (folder / name).glob("*.mcap")}
+    directory = folder / name
+    expected = comparison.get("metadata_sha256", {}).get(name)
+    if expected is not None or (directory / "metadata.yaml").exists():
+        actual = bag_index(directory)
+        if expected is not None and actual != expected:
+            raise ValueError(f"录包索引与封存摘要不符 {name}")
+    files = {name + "/" + p.name: sha256_file(p) for p in directory.glob("*.mcap")}
     if not files or files != {k: v for k, v in comparison["files"].items() if k.startswith(name + "/")}:
         raise ValueError(f"复播输出与封存收据不符 {name}")
     return folder / name
@@ -98,6 +129,20 @@ def check_pose(odom):
     if (odom.header.frame_id != "dynanav_lio_map" or odom.child_frame_id != "go2_imu"
             or not np.isfinite(vector).all() or abs(np.linalg.norm(vector[3:]) - 1) > 1e-5):
         raise ValueError("里程计位姿或坐标系不符")
+
+
+def read_estimates(folder, *, online=False):
+    from embodied_navigation.localization_mapping.backend.node import pose_matrix
+
+    ticks, lio, post, updates = [], [], [], []
+    for stamp, group in estimate_groups(folder, online=online):
+        ticks.append(stamp)
+        for name in (LIO_ODOMETRY, POST_VIO):
+            check_pose(group[name])
+        lio.append(pose_matrix(group[LIO_ODOMETRY].pose.pose))
+        post.append(pose_matrix(group[POST_VIO].pose.pose))
+        updates.append(pose_status(group[POST_STATUS])["visual_update_applied"])
+    return ticks, dict(lio=lio, post_vio=post), updates
 
 
 def _make_views(source, folder, ticks, count):
@@ -134,6 +179,14 @@ def _make_views(source, folder, ticks, count):
     return applied
 
 
+def drained(summary):
+    """正常终止与无丢弃需要分别举证，排队峰值不影响可比性。"""
+    return (summary.get("normal_completed") is True and not summary["failure"]
+            and summary["accepted"] == summary["committed"] > 0
+            and summary.get("rejected_capacity") == summary.get("pending") == 0
+            and not summary.get("canceled") and not summary.get("inflight"))
+
+
 def review(source, folder, audit):
     """核对同输入的原生同步与估计日志。调试日志使用有限精度，差值仅作回归诊断。"""
     online, replay = source / "native/observer", folder / "observer"
@@ -144,18 +197,18 @@ def review(source, folder, audit):
         raise ValueError("回放与在线的同步时刻、惯导计数或认证扫描不一致")
     original, current = [d / "fastlivo_debug" for d in (online, replay)]
     old, new = [np.loadtxt(d / "mat_out.txt", ndmin=2) for d in (original, current)]
-    if (new.shape != old.shape or len(old) % 2 or not np.isfinite(new).all()
+    if (new.shape != old.shape or len(old) % 2 or not np.isfinite(new).all() or not np.isfinite(old).all()
             or not np.array_equal(old[:, 0], new[:, 0]) or not np.array_equal(new[::2, 0], new[1::2, 0])):
         raise ValueError("在线和回放的双阶段估计日志覆盖不一致")
-    drained = load_json(current / "pipeline_v19_summary.json")
-    if (not drained["normal_completed"] or drained["failure"] or drained["accepted"] != drained["committed"]
-            or drained["rejected_capacity"] or drained["pending"]):
-        raise ValueError("回放前端没有完整排空")
+    if not all(drained(load_json(path / "pipeline_v19_summary.json")) for path in (original, current)):
+        raise ValueError("在线或回放前端没有完整排空")
     count = len(new) // 2
     applied = _make_views(source, folder, ticks, count)
     files = {p.relative_to(folder).as_posix(): sha256_file(p) for name in ("estimates", "view-input")
              for p in (folder / name).glob("*.mcap")}
-    return dict(sync_samples=len(events), sync_and_imu_counts_match=True, imu_count=sum(row[1] for row in events),
+    metadata = {name: bag_index(folder / name) for name in ("estimates", "view-input")}
+    return dict(metadata_sha256=metadata, sync_samples=len(events), sync_and_imu_counts_match=True,
+                imu_count=sum(row[1] for row in events),
                 imu_log_equal=sha256_file(original / "imu.txt") == sha256_file(current / "imu.txt"),
                 log_abs_max_by_column=np.max(np.abs(new - old), axis=0).tolist(), files=files,
                 view_input="view-input/", first_ns=ticks[-count], last_ns=ticks[-1],

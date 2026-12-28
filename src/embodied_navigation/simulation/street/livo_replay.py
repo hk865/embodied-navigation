@@ -13,7 +13,8 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.project import data_root
 from .launch import check_volume, freeze, interrupt, managed_child
 from .native import require_free_domain, recorder_environment
-from .livo_review import review
+from .livo_integrity import input_evidence, online_receipt, runtime_checks, source_receipt
+from .livo_review import bag_index, review
 from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS
 
 INPUTS = [CLOCK, IMU, RGB, SCAN]
@@ -69,7 +70,8 @@ def _play(source, folder, domain, prefix, meta):
         if (launch["ground_truth_input"] or launch["navigation_command_output"]
                 or {launch["clock_input"], *launch["sensor_inputs"]} != set(INPUTS)):
             raise ValueError("原生前端订阅与只读回放不符")
-        meta["same_runtime"] = {k: launch[k] == digest for k, digest in meta["original"].items()}
+        old = load_json(source / "native/observer/launch.json")
+        meta["same_runtime"] = runtime_checks(old, launch)
         with managed_child(record, folder / "recorder.log", env, signal.SIGINT) as writer:
             with managed_child(play, folder / "player.log", env, signal.SIGINT) as reader:
                 while reader.poll() is None:
@@ -116,6 +118,8 @@ def replay(source: Path, domain: int, prefix: Path):
     if (ref["status"] != "recorded" or not ref.get("native_os1") or not audit["complete"]
             or not all(t in audit["stamps"] for t in INPUTS)):
         raise ValueError("只接受完整封存的原生传感器包")
+    online_receipt(source, ref)
+    source_index = bag_index(source / "sensors")
     files = {p.name: dict(bytes=p.stat().st_size, sha256=sha256_file(p)) for p in (source / "sensors").glob("*.mcap")}
     if not files or files != audit["files"]:
         raise ValueError("原始录包已改变")
@@ -126,6 +130,7 @@ def replay(source: Path, domain: int, prefix: Path):
     manifest = folder / "manifest.json"
     meta = freeze(folder)
     meta.update(source_bag=source.name + "/sensors", source_commit=ref["commit"], files=files,
+                source_receipt=source_receipt(source), sensor_metadata_sha256=source_index,
                 calibration="config/camera.json", ground_truth=None, ros_domain_id=domain, sensors=INPUTS,
                 estimates="estimates/", lio_threads=ref.get("lio_threads"),
                 clock="回放索引是原采集墙钟，消息头和时钟保留原生仿真纳秒",
@@ -135,7 +140,9 @@ def replay(source: Path, domain: int, prefix: Path):
         meta["original"] = _freeze_input(source, folder / "config")
         _play(source, folder, domain, prefix.resolve(), meta)
         meta["comparison"] = review(source, folder, audit)
-        meta.update(status="replayed", fast_livo_complete_scan=True)
+        evidence = input_evidence(source / "native", folder)
+        meta.update(status="replayed", fast_livo_complete_scan=True, input_evidence=evidence,
+                    same_input_comparable=evidence["same_input_comparable"])
     except BaseException:
         meta.update(status="incomplete", error=traceback.format_exc())
         raise
