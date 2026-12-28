@@ -185,6 +185,6 @@ def steer(person, people, seen, target, speed, graph, dt, parcels, *, evasive=Fa
     # 限加速度可能使已求出的速度重新进入障碍物。检验整个平移段并保留可行的切向分量。
     for trial in (velocity, velocity * [1, 0], velocity * [0, 1]):
         end = at + trial * dt
-        if graph.free(end, .29) and not intersects(at, end, graph.lo - .29, graph.hi + .29).any():
+        if graph.free(end) and graph.connects(at, end[None])[0]:
             return trial
     return np.zeros(2)

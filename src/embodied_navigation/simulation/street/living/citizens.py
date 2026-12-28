@@ -116,6 +116,7 @@ class Citizen:
     departed: bool = False
     last_focus: float | None = None
     left_item: bool = False
+    occupied_hands: bool = False
 
     @property
     def phone_active(self):
@@ -131,6 +132,7 @@ class Citizen:
         self.phase_name, self.phase_since, self.due = name, now, now + duration
         self.route.clear()
         self.target = None
+        self.detour, self.detour_until = None, -math.inf
         self.last_dist = math.inf
         self.last_progress = now
         self.blocked = 0.

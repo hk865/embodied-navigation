@@ -49,6 +49,7 @@ class LivingWorld:
 
     def _choose(self, p, seen):
         now = self.time
+        p.occupied_hands = any(it.holder == p.index for it in self.items.values())
         intent = None
         if not self.activities.priority(p):
             intent = reflex(p, seen, now, self.net, self.announce)
@@ -74,9 +75,12 @@ class LivingWorld:
     def _waypoint(self, p, target):
         if p.target is None or math.dist(target, p.target) > .36:
             p.route, p.target = self.net.route(p.xy, target), target.copy()
+            p.detour, p.detour_until = None, -math.inf
             p.last_progress, p.last_dist = self.time, math.inf
         elif p.route:
             p.route[-1] = target
+        elif math.dist(target, p.target) > .01:
+            p.route, p.target = self.net.route(p.xy, target), target.copy()
         while len(p.route) > 1 and math.dist(p.xy, p.route[0]) < .35:
             p.route.pop(0)
             p.last_dist = math.inf

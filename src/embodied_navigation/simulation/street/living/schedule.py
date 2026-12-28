@@ -53,6 +53,8 @@ class Schedule:
                     continue
                 if q.kind not in p.preferred and q.kind != "transit":
                     continue
+                if p.occupied_hands and q.kind in ("bench", "chat", "photo"):
+                    continue
                 if q.kind == "crossing" and q.name not in self.opposite:
                     continue
                 if q.kind != "bench" and not self.net.free(q.xy):
@@ -143,7 +145,7 @@ class Schedule:
     def next(self, p, now, seen):
         if p.phase_name == "new":
             self.initial(p, now)
-        if p.phase_name == "going" and now >= p.routine_after and not p.group:
+        if p.phase_name == "going" and now >= p.routine_after and not p.group and not p.occupied_hands:
             p.routine_after = now + p.rng.uniform(24., 48.)
             lo, hi = self.net.spec["road"]["y"]
             if (p.role not in (NpcArchetype.COMMUTER, NpcArchetype.PHONE, NpcArchetype.COURIER)

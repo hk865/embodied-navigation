@@ -54,7 +54,9 @@ def witness(p, seen, now, network, announce):
         if not p.witness or p.witness_key != (direct.kind, direct.source):
             p.witness_key = (direct.kind, direct.source)
             p.helped = False
-            if direct.kind == "person_down" and p.traits.altruism > .6:
+            if p.occupied_hands:
+                p.witness = "bypass"
+            elif direct.kind == "person_down" and p.traits.altruism > .6:
                 p.witness = "aid"
             elif direct.kind != "person_down" and p.role == NpcArchetype.GUARD:
                 p.witness = "check"
