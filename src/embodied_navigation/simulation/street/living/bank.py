@@ -35,12 +35,12 @@ def _model(kit, cfg, model, folder):
     table = {}
     for name, anim in anims.items():
         bind(sk, anim)
-        times = anim.GetTranslationsAttr().GetTimeSamples()
-        if times[0] != 0 or len(times) < 2 or not np.allclose(np.diff(times), 1):
-            raise ValueError(f"动作时间码不匹配 {name} {times[:3]}")
+        # 六十赫兹片段在三十赫兹舞台上有半帧时间码，以相同物理时间重采样。
+        source = anim.GetTranslationsAttr().GetTimeSamples()
+        times = range(int(source[-1]) + 1)
         info = receipt["Actor"]["clips"][name]
         info["output_frames"] = len(times)
-        info["ground"] = ground_contact(sk, anim, len(times), airborne=name in ("fall", "left", "right", "back"))
+        info["ground"] = ground_contact(sk, anim, len(times) + 1, airborne=name in ("fall", "left", "right", "back"))
         body = Skin(sk)
         if not table:
             table["joints"] = np.asarray(body.paths)
