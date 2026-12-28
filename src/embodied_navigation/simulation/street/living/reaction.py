@@ -147,13 +147,13 @@ def witness(p, seen, now, network, announce):
         radius = 1.45 if p.helped else 1.25
         if distance > radius and network.free(goal):
             return Intent("approach_" + p.witness, goal, 1.68, layer="social")
+        # 遮挡后只能去最后目击点寻找。亲眼重见患者或道具前，不确认施救、物品查看或招手。
+        if direct is None and not p.helped:
+            label = "look_for_patient" if p.witness == "aid" else "look_for_object"
+            return Intent(label, pose="watch", face=toward, layer="social")
         if distance > 1.45:
             return Intent("call", pose="wave", face=toward, layer="social")
         if not p.helped:
-            # 遮挡后只能去最后目击点寻找。亲眼重见患者或道具前，不确认施救、物品查看或招手。
-            if direct is None:
-                label = "look_for_patient" if p.witness == "aid" else "look_for_object"
-                return Intent(label, pose="watch", face=toward, layer="social")
             p.helped = True
             if p.label == "kneel_check":
                 p.label_since = now

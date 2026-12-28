@@ -127,6 +127,13 @@ class TouchFeedback(unittest.TestCase):
         self.assertFalse(self.p.bottle_held)
         self.assertFalse(hasattr(self.p, "bottle_xyz"))
 
+    def test_hidden_displacement_does_not_guide_owner_to_unknown_location(self):
+        self.decide(1.45, self.danger())
+        self.p.xy = self.stance + [1., 0.]
+        self.scene.bottles[self.p.index].landing += [1.4, 0., 0.]
+        self.target(2.)
+        np.testing.assert_array_equal(self.decide(3.4).goal, self.stance)
+
 
 class DistributedRoutine(unittest.TestCase):
     def test_shop_photo_requires_arrival_at_an_anchor_and_faces_the_display(self):
@@ -199,6 +206,16 @@ class DistributedRoutine(unittest.TestCase):
         hips = np.array([np.r_[person.xy, 1.] for person in scene.people])
         scene.activities.broadcast(1.3, hips + [0., 0., .65], hips)
         self.assertNotIn("gather", [cue.kind for cue in scene.bus.images])
+
+    def test_inaccessible_last_sighting_does_not_turn_into_a_call(self):
+        scene = world()
+        p = scene.people[7]
+        p.xy = np.array([0., 0.])
+        seen = Percept(visible=[Visual("box_down", -3, np.array([2., 0., .25]))])
+        self.assertEqual(scene._choose(p, seen).label, "approach_check")
+        scene.time = 1.2
+        with patch.object(scene.net, "free", return_value=False):
+            self.assertEqual(scene._choose(p, Percept()).label, "look_for_object")
 
     def test_routine_book_is_independent_of_an_unseen_carrier(self):
         def passage(moving):
