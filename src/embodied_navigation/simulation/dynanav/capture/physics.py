@@ -118,13 +118,15 @@ class PhysicsStepper:
         self.spans["fabric"] += perf_counter() - split
         self.spans["simulate"] += split - start
 
-    def _sync_results(self, physx, render_tick):
+    def _sync_results(self, physx, render_tick, *, results_ready=False):
         """物理与实体视图逐步完成。在线人群的 USD 副本只供曝光使用，运动和接触均直接读物理视图。"""
         start = perf_counter()
-        physx.get_physx_simulation_interface().fetch_results()
+        # 同步推进返回前已取回结果。重复取回会把整组刚体再传播一遍。
+        if not results_ready:
+            physx.get_physx_simulation_interface().fetch_results()
         if self.mirror_at_exposure:
             self.spans["fetch"] += perf_counter() - start
-            self.mirror["fetches"] += 1
+            self.mirror["fetches"] += int(not results_ready)
             if not render_tick:
                 return
             self.mirror["writes"] += 1
@@ -193,7 +195,7 @@ class PhysicsStepper:
             else:
                 SimulationManager.step(steps=1, update_fabric=use_fabric)
             if not use_fabric or self.sync_usd_for_camera:
-                self._sync_results(omni.physx, render_tick)
+                self._sync_results(omni.physx, render_tick, results_ready=self.mirror_at_exposure)
         if render_tick and self.sync_usd_for_camera:
             start = perf_counter()
             from isaacsim.core.rendering_manager import RenderingManager

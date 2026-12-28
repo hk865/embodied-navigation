@@ -14,6 +14,21 @@ def stepper(*, crowd=True, fabric=True, rtx=True):
 
 
 class LivingRenderCadence(unittest.TestCase):
+    def test_synchronous_manager_owns_fetch_without_a_second_propagation(self):
+        instance, manager, fabric, settings, physx = stepper(), Mock(), Mock(), Mock(), Mock()
+        manager.get_physics_dt.return_value = .005
+        calls = []
+        manager.step.side_effect = lambda **kw: calls.append("physics")
+        fabric.update.side_effect = lambda *args: calls.append("fabric")
+        usd = physx.get_physx_interface()
+        usd.update_transformations.side_effect = lambda *args: calls.append("usd")
+        for step in range(1, 61):
+            instance._advance_crowd(manager, fabric, settings, step, 20, step % 20 == 0, (step-1)*.005)
+            instance._sync_results(physx, step % 20 == 0, results_ready=True)
+        self.assertEqual(calls, (["physics", "fabric"] * 20 + ["usd"]) * 3)
+        self.assertEqual(instance.mirror, {"fetches": 0, "writes": 3})
+        physx.get_physx_simulation_interface().fetch_results.assert_not_called()
+
     def test_first_exposure_preserves_imu_bootstrap_and_each_step_preserves_motion_history(self):
         instance = stepper()
         manager, fabric, settings = Mock(), Mock(), Mock()
