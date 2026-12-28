@@ -1,6 +1,6 @@
 # 原生 Go2 与在线街区居民
 
-2026-12-28 · `exp/street-game-simulation` · 起点 `6a9c2ad` · [街道总表](REPORT.md) · [离线人物基线](PEOPLE.md) · [剧本](../../configs/simulation/street/README.md)
+2026-12-28 · `exp/street-game-simulation` · 起点 `6a9c2ad` · [最新因果与验收对照](VALIDATION.md) · [街道总表](REPORT.md) · [离线人物基线](PEOPLE.md) · [剧本](../../configs/simulation/street/README.md)
 
 ## 复现与权限
 
