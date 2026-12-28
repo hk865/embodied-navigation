@@ -465,7 +465,7 @@ def _align_stage_animation(app, result):
     import omni.usd
 
     stage = omni.usd.get_context().get_stage()
-    if stage.GetRootLayer().customLayerData.get("animationClock") != "physics":
+    if stage.GetRootLayer().customLayerData.get("animationClock") not in ("physics", "living"):
         return
     import omni.timeline
     from isaacsim.core.simulation_manager import SimulationManager

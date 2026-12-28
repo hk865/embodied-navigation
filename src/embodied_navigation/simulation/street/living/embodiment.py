@@ -33,15 +33,16 @@ def author_skins(stage, assets, bank, models):
     return attributes
 
 
-def commit_skins(attrs, frame):
-    from pxr import Sdf, Vt
+def commit_skins(attrs, frame, time_code=None):
+    from pxr import Sdf, Usd, Vt
 
     positions = np.ascontiguousarray(frame.t, np.float32)
     rotations = np.ascontiguousarray(frame.q, np.float32)
+    sample = Usd.TimeCode.Default() if time_code is None else Usd.TimeCode(time_code)
     with Sdf.ChangeBlock():
         for i, (pos, rot) in enumerate(attrs):
-            pos.Set(Vt.Vec3fArray.FromNumpy(positions[i]))
-            rot.Set(Vt.QuatfArray.FromNumpy(rotations[i]))
+            pos.Set(Vt.Vec3fArray.FromNumpy(positions[i]), sample)
+            rot.Set(Vt.QuatfArray.FromNumpy(rotations[i]), sample)
 
 
 def _handset(stage, path):
@@ -101,6 +102,9 @@ class Embodiment:
         self.models = [p.model for p in world.people]
         self.skins = author_skins(stage, assets, bank, self.models)
         commit_skins(self.skins, frame)
+        # 在渲染器挂接前把通道声明为时变，固定默认值只用于舞台静态检查。
+        commit_skins(self.skins, frame, 0)
+        commit_skins(self.skins, frame, 1)
         lo, hi = [], []
         for i, name in enumerate(self.models):
             for j, part in enumerate(bank.rig.parts):

@@ -168,7 +168,9 @@ class Crowd:
             self.target = targets
         self.commands = np.concatenate(queue)
         self.drive = drive
-        commit_skins(self.cast.skins, self.frame)
+        # 原生渲染前一步锁存动画时间，关节样本由刚完成的感知决策计算。
+        sample = round(self.now * 200) - start_step + self.stride - 1
+        commit_skins(self.cast.skins, self.frame, time_code=sample)
         self.loop_cost.append(time.perf_counter() - start)
 
     def before(self, i):
