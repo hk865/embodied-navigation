@@ -47,6 +47,7 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     arbitrate_s1_verdict_for_inner_loop,
     build_sandtable_and_revisit_cards,
     estimate_target_event_xyz,
+    extract_sanitized_step_candidates_helper,
     handle_urgent_wakeup_helper,
     ingest_s2_signage_observations,
     is_navigation_chatter_anomaly,
@@ -1386,6 +1387,13 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             run_maneuver_pulse_helper(dr, run_id, forward=0.35, yaw_rate=0.15, duration_s=1.0)
             self.assertEqual(dr.submitted[-1]["body_forward_mps"], 0.0)
             self.assertEqual(dr.submitted[-1]["yaw_rate_rps"], 0.15)
+
+    def test_sanitized_candidates_preserves_healthy_raw_list(self) -> None:
+        raw = [{"id": "F1", "xy": [5.0, 0.0]}, {"id": "F2", "xy": [0.0, 5.0]}]
+        out = extract_sanitized_step_candidates_helper(
+            object(), "/nonexistent/chart.npz", robot_xyz=[0.0, 0.0, 0.0], raw_candidates=raw
+        )
+        self.assertIs(out, raw)
 
 
 if __name__ == "__main__":

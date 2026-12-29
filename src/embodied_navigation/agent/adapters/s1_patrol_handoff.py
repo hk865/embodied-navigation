@@ -1466,6 +1466,8 @@ def extract_sanitized_step_candidates_helper(
     raw_candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """用近期实测 LiDAR 点清洗静态高度层中的行人残影后再重提候选，避免高密人群路段 `nc=0` 瘫痪。"""
+    if len(raw_candidates) >= 2:
+        return raw_candidates
     if not active_chart_npz:
         return raw_candidates
     npz_path = Path(active_chart_npz)
@@ -1495,7 +1497,7 @@ def extract_sanitized_step_candidates_helper(
             all_stamps,
             robot_xyz=robot_xyz,
             recent_window_s=(pc.scrub_recent_window_s if pc is not None else 1.8),
-            max_scrub_radius_m=8.0,
+            max_scrub_radius_m=(pc.scrub_max_radius_m if pc is not None else 6.0),
             near_blind_radius_m=(pc.near_blind_radius_m if pc is not None else 1.65),
         )
         visited = getattr(runner, "_visited_xyz", None) or []

@@ -240,6 +240,28 @@ class VisualMapOverlayTests(unittest.TestCase):
         self.assertGreaterEqual(frontiers[0]["dist_m"], 7.0)
         self.assertGreaterEqual(frontiers[0]["clearance_m"], 0.40)
 
+    def test_extract_candidates_keeps_standoff_from_unguarded_cliff_edge(self) -> None:
+        # 西侧 x=0 直接毗邻未知区（无实墙护栏），东侧 x=3.6m 为建筑墙体；验证任何候选不得贴近悬崖边。
+        res = 0.12
+        ix_list, iy_list, code_list = [], [], []
+        for gx in range(0, 31):
+            for gy in range(-40, 41):
+                is_east_wall = gx == 30
+                ix_list.append(gx)
+                iy_list.append(gy)
+                code_list.append(1 if is_east_wall else 0)
+        cands = extract_visual_candidates(
+            np.asarray(ix_list, dtype=np.int64),
+            np.asarray(iy_list, dtype=np.int64),
+            np.asarray(code_list, dtype=np.int64),
+            res,
+            robot_xyz=[1.4, 0.0, 0.0],
+            level_z_m=0.0,
+        )
+        self.assertGreaterEqual(len(cands), 1)
+        for c in cands:
+            self.assertGreaterEqual(c["xy"][0], 0.60, msg=f"候选 {c} 过于靠近西侧悬崖边缘")
+
 
 if __name__ == "__main__":
     unittest.main()

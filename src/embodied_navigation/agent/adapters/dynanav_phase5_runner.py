@@ -1576,7 +1576,9 @@ class Phase5EmbodiedLiveRunner:
                 if origin_xyz is None:
                     origin_xyz = list(robot_xyz)
                 if prev_xyz is not None:
-                    total_travel_m += math.dist(robot_xyz, prev_xyz)
+                    step_d = math.dist(robot_xyz, prev_xyz)
+                    if step_d <= 20.0 and abs(robot_xyz[2] - prev_xyz[2]) <= 1.5:
+                        total_travel_m += step_d
                 prev_xyz = list(robot_xyz)
                 self._visited_xyz.append(tuple(robot_xyz))
                 min_z_m = robot_xyz[2] if min_z_m is None else min(min_z_m, robot_xyz[2])
@@ -1945,7 +1947,9 @@ class Phase5EmbodiedLiveRunner:
                     elif not res.get("preempted"):
                         if goto_label != "XYZ":
                             self._blacklist[goto_label] = step + 3
-                        self._run_stuck_recovery(run_id, step)
+                        end_z_drop = (robot_xyz[2] - end_pair[0][2]) if end_pair is not None else 0.0
+                        if res.get("reason") != "route_cross_track_bound" and end_z_drop <= 0.35:
+                            self._run_stuck_recovery(run_id, step)
                     g_round = [round(v, 3) for v in goto_goal_xyz]
                     exec_info = {"seq": req["seq"], ("target_id" if goto_label != "XYZ" else "goal_xyz"): (goto_label if goto_label != "XYZ" else g_round), "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
                     last_feedback = f"goto {goto_label if goto_label != 'XYZ' else g_round} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"

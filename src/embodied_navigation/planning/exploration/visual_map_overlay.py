@@ -170,6 +170,8 @@ def extract_visual_candidates(
         clearance_m = distance_transform_edt(~occ_mask) * res
     else:
         clearance_m = np.full((h, w), 10.0, dtype=np.float64)
+    # 同时计算到未知区/悬崖边缘的实测地面内缩距，避免把候选点放在无护栏地图边界上。
+    floor_margin_m = distance_transform_edt(free_mask) * res
 
     # Locate robot seed in the free connected component (allow small snap if robot sits near edge).
     rx_i = int(math.floor(robot_in_grid[0] / res)) - ox
@@ -226,11 +228,22 @@ def extract_visual_candidates(
     walk_y, walk_x = np.nonzero(walkable)
     walk_xy_grid = np.column_stack([(walk_x + ox + 0.5) * res, (walk_y + oy + 0.5) * res])
     walk_clr = clearance_m[walk_y, walk_x]
+    walk_floor_margin = floor_margin_m[walk_y, walk_x]
 
-    # Prefer frontier anchors with >= frontier_clearance_m, falling back to walkable cells.
+    # 优先选择同时满足障碍净空与未知边缘内缩距的锚点（窄通道逐级放宽）。
+    strict_mask = (walk_clr >= frontier_clearance_m) & (walk_floor_margin >= 0.85)
+    mid_mask = (walk_clr >= frontier_clearance_m) & (walk_floor_margin >= 0.55)
     center_mask = walk_clr >= frontier_clearance_m
-    anchor_xy_grid = walk_xy_grid[center_mask] if np.any(center_mask) else walk_xy_grid
-    anchor_clr = walk_clr[center_mask] if np.any(center_mask) else walk_clr
+    if np.any(strict_mask):
+        chosen_mask = strict_mask
+    elif np.any(mid_mask):
+        chosen_mask = mid_mask
+    elif np.any(center_mask):
+        chosen_mask = center_mask
+    else:
+        chosen_mask = None
+    anchor_xy_grid = walk_xy_grid[chosen_mask] if chosen_mask is not None else walk_xy_grid
+    anchor_clr = walk_clr[chosen_mask] if chosen_mask is not None else walk_clr
 
     trace_arr = None
     if trace_xy is not None:
@@ -319,7 +332,7 @@ def extract_visual_candidates(
             # 遇实墙或未知格立即截断射线，但允许穿过起点附近窄缝，仅把安全 walkable 格作为落点。
             if not reachable_free[gy, gx]:
                 break
-            if step_m >= 1.5 and walkable[gy, gx]:
+            if step_m >= 1.5 and walkable[gy, gx] and floor_margin_m[gy, gx] >= 0.65:
                 furthest = (px, py, float(clearance_m[gy, gx]), float(step_m))
         if furthest is not None:
             px, py, clr, step_m = furthest
