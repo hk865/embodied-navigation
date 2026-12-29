@@ -390,17 +390,28 @@ class ControlLoop:
                     source_terminal_reason = (
                         "route_arrived" if tracker.arrived else tracker.failure
                     )
-            active_yaw_limit = (
-                self.yaw_limit_rps
-                if (
-                    interactive_control
-                    and tracker is not None
-                    and getattr(tracker, "phase", None) == "yaw"
-                )
-                else 0.15
+            # 按交互阶段读取命令上限，兼容配置化的平滑巡航角速度与横移增益。
+            tracker_bounds = (
+                getattr(tracker, "parameters", {}).get("command_bounds", {})
+                if tracker is not None
+                else {}
             )
+            tracker_phase = getattr(tracker, "phase", None)
+            if interactive_control and tracker_phase == "yaw":
+                active_yaw_limit = self.yaw_limit_rps
+                active_lateral_limit = 0.05
+            elif interactive_control and tracker_phase == "maneuver":
+                active_yaw_limit = float(tracker_bounds.get("maneuver_yaw_rate_rps", 0.15))
+                active_lateral_limit = 0.05
+            elif interactive_control:
+                active_yaw_limit = float(tracker_bounds.get("route_yaw_rate_rps", 0.15))
+                active_lateral_limit = float(tracker_bounds.get("lateral_mps", 0.05))
+            else:
+                active_yaw_limit = 0.15
+                active_lateral_limit = 0.05
             assert np.isfinite(request).all() and np.all(
-                np.abs(request) <= [target_speed + 1e-6, 0.050001, active_yaw_limit + 1e-6]
+                np.abs(request)
+                <= [target_speed + 1e-6, active_lateral_limit + 1e-6, active_yaw_limit + 1e-6]
             ), "Invalid navigation command"
             if (
                 (not warmup_active or tracker_ready)

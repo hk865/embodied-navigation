@@ -34,7 +34,8 @@ class ContinuousScanFollower:
     """
 
     def __init__(self, mailbox, identity, goal, *, speed, motion_end, stop_on_stall=True,
-                 lookahead_m=.35, capture_distance_m=.30):
+                 lookahead_m=.35, capture_distance_m=.30, route_yaw_rate_rps=.15,
+                 route_lateral_mps=.05, smooth_turn_max_error_rad=.25, route_yaw_kp=.8):
         self.mailbox = Path(mailbox)
         self.identity = dict(identity)
         self.goal = np.asarray(goal, dtype=float)
@@ -43,6 +44,10 @@ class ContinuousScanFollower:
         self.stop_on_stall = stop_on_stall
         self.lookahead_m = float(lookahead_m)
         self.capture_distance_m = float(capture_distance_m)
+        self.route_yaw_rate_rps = float(route_yaw_rate_rps)
+        self.route_lateral_mps = float(route_lateral_mps)
+        self.smooth_turn_max_error_rad = float(smooth_turn_max_error_rad)
+        self.route_yaw_kp = float(route_yaw_kp)
         self.phase = "planning"
         self.failure = None
         self.arrived = False
@@ -51,6 +56,8 @@ class ContinuousScanFollower:
         self.progress = 0.
         self.revision = -1
         self.since = self.stall = None
+        self._last_forward_t = None
+        self._had_invalidation = False
         self._raw = None
         self.reference = None
         self._last_reason = None
@@ -58,7 +65,9 @@ class ContinuousScanFollower:
             goal_xyz_m=self.goal.tolist()))
 
     def invalidate_measurement(self):
-        self.since = self.stall = None
+        # 仅重置到点驻留计时并标记测量中断，不清空卡滞锚点，避免单帧抖动掩盖顶障卡死。
+        self.since = None
+        self._had_invalidation = True
 
     def _read_path(self):
         try:
@@ -81,6 +90,8 @@ class ContinuousScanFollower:
             self.points = self.arc = None
             self.reference = None
             self.phase = "planning"
+            self.stall = None
+            self._last_forward_t = None
             self.invalidate_measurement()
             self.events.append(dict(event="native_scan_hold", reason=payload.get("reason"), revision=revision))
             return
@@ -163,6 +174,7 @@ class ContinuousScanFollower:
         if final_xy <= self.capture_distance_m and final_z <= .18:
             self.phase = "brake"
             self.stall = None
+            self._last_forward_t = None
             if speed < .04:
                 if self.since is None:
                     self.since = t
@@ -185,6 +197,7 @@ class ContinuousScanFollower:
             # extrapolate a straight segment beyond collision-checked output.
             self.phase = "planning"
             self.stall = None
+            self._last_forward_t = None
             return zero
         self.phase = "cruise"
         direction = target[:2] - p[:2]
@@ -196,10 +209,27 @@ class ContinuousScanFollower:
         if abs(cross) > .6:
             self.failure = "route_cross_track_bound"
             return zero
-        forward = min(self.speed, max(.04, .5 * final_xy), max(.04, 2 * local_remaining)) if abs(error) < .25 else 0.
+        base_forward = min(self.speed, max(.04, .5 * final_xy), max(.04, 2 * local_remaining))
+        if abs(error) < self.smooth_turn_max_error_rad:
+            if self.smooth_turn_max_error_rad <= .25 + 1e-9:
+                forward = base_forward
+            else:
+                # 航向误差在平滑转弯窗内按余弦衰减保持前向速度，消除原地停转阶跃。
+                forward = base_forward * max(.15, math.cos(error))
+        else:
+            forward = 0.
         world = -.5 * cross * normal
-        command = [forward, clip(-math.sin(yaw) * world[0] + math.cos(yaw) * world[1], .05), clip(.8 * error, .15)]
+        command = [
+            forward,
+            clip(-math.sin(yaw) * world[0] + math.cos(yaw) * world[1], self.route_lateral_mps),
+            clip(self.route_yaw_kp * error, self.route_yaw_rate_rps),
+        ]
         if forward > 0:
+            if self._had_invalidation:
+                if self._last_forward_t is not None and (t - self._last_forward_t) > 1.5:
+                    self.stall = None
+                self._had_invalidation = False
+            self._last_forward_t = t
             if self.stall is None:
                 self.stall = (t, p.copy())
             elif t - self.stall[0] >= 8.:
@@ -213,6 +243,7 @@ class ContinuousScanFollower:
                 self.stall = (t, p.copy())
         else:
             self.stall = None
+            self._last_forward_t = None
         return command
 
 
@@ -225,6 +256,48 @@ class PctScanWaypointTracker(NativeWaypointTracker):
         if experiment.get("slam_pose_source") not in ("livo_post_vio", "backend_corrected", "simulation_truth"):
             raise ValueError("PCT/SCAN exploration uses post-VIO, backend-corrected, or explicit simulation_truth navigation poses")
         super().__init__(experiment, **kwargs)
+        rc = experiment.get("route_control")
+        route_yaw = float(self.parameters["command_bounds"]["route_yaw_rate_rps"])
+        route_lat = float(self.parameters["command_bounds"]["lateral_mps"])
+        smooth_err_rad = .25
+        yaw_kp = .8
+        lookahead_m = .35
+        if isinstance(rc, dict):
+            if rc.get("route_yaw_rate_rps") is not None:
+                route_yaw = float(rc["route_yaw_rate_rps"])
+                if not (0. < route_yaw <= .80):
+                    raise ValueError("route_control.route_yaw_rate_rps 必须在 (0, 0.80] 范围内")
+            if rc.get("route_lateral_mps") is not None:
+                route_lat = float(rc["route_lateral_mps"])
+                if not (0. < route_lat <= .25):
+                    raise ValueError("route_control.route_lateral_mps 必须在 (0, 0.25] 范围内")
+            if rc.get("smooth_turn_max_error_rad") is not None:
+                smooth_err_rad = float(rc["smooth_turn_max_error_rad"])
+                if not (.05 <= smooth_err_rad <= math.pi):
+                    raise ValueError("route_control.smooth_turn_max_error_rad 必须在 [0.05, pi] 范围内")
+            elif rc.get("smooth_turn_max_error_deg") is not None:
+                smooth_err_deg = float(rc["smooth_turn_max_error_deg"])
+                if not (5. <= smooth_err_deg <= 120.):
+                    raise ValueError("route_control.smooth_turn_max_error_deg 必须在 [5, 120] 范围内")
+                smooth_err_rad = math.radians(smooth_err_deg)
+            if rc.get("route_yaw_kp") is not None:
+                yaw_kp = float(rc["route_yaw_kp"])
+                if not (.1 <= yaw_kp <= 3.0):
+                    raise ValueError("route_control.route_yaw_kp 必须在 [0.1, 3.0] 范围内")
+            if rc.get("lookahead_m") is not None:
+                lookahead_m = float(rc["lookahead_m"])
+                if not (.20 <= lookahead_m <= 1.50):
+                    raise ValueError("route_control.lookahead_m 必须在 [0.20, 1.50] 范围内")
+        self._route_control = dict(
+            route_yaw_rate_rps=route_yaw,
+            route_lateral_mps=route_lat,
+            smooth_turn_max_error_rad=smooth_err_rad,
+            route_yaw_kp=yaw_kp,
+            lookahead_m=lookahead_m,
+        )
+        # 仅更新既有 command_bounds 键，保持 boundary 审计白名单兼容。
+        self.parameters["command_bounds"]["route_yaw_rate_rps"] = route_yaw
+        self.parameters["command_bounds"]["lateral_mps"] = route_lat
         self.parameters.update(controller=self.controller_name, global_planner="native_PCT_Astar",
             local_planner="native_SCAN", continuous_path_following=True,
             intermediate_sample_stops=False)
@@ -235,7 +308,8 @@ class PctScanWaypointTracker(NativeWaypointTracker):
         return ContinuousScanFollower(self.mailbox, identity, candidate["goal_xyz_m"],
             speed=self.speed, motion_end=self.motion_end,
             stop_on_stall=self._route_kwargs["stop_on_stall"],
-            capture_distance_m=self._route_kwargs["capture_distance_m"])
+            capture_distance_m=self._route_kwargs["capture_distance_m"],
+            **self._route_control)
 
     def _finish(self, status, reason, evidence, command=None):
         # Native stop/collision output must also revoke a cached command on a

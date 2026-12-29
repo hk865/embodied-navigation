@@ -141,6 +141,7 @@ def build_hedged_street_runner(
     target_travel_m: float | None = None,
     short_hop_ttl_s: float | None = None,
     patrol_config: StreetPatrolConfig | None = None,
+    patrol_deadline_sim_s: float | None = None,
 ) -> Phase5EmbodiedLiveRunner:
     """构建带阶梯对冲 S1 快选、`direction12` 动作集与统一配置的街区闭环运行器。"""
     cfg = patrol_config if patrol_config is not None else load_street_patrol_config()
@@ -279,6 +280,7 @@ def build_hedged_street_runner(
         inline_step_ocr=cfg.slow_brain.inline_step_ocr,
         short_hop_ttl_s=eff_short_hop_ttl_s,
         patrol_config=cfg,
+        patrol_deadline_sim_s=patrol_deadline_sim_s,
     )
     if runner.bridge.fast_probe is not None:
         runner.bridge.fast_probe.stuck_watch_s = cfg.perception_and_curator.stuck_watch_s
@@ -398,6 +400,16 @@ def run_single_prompt_street_episode(
         candidate = project_root() / cfg.simulation.imu_profile_relpath
         if candidate.is_file():
             eff_imu_profile = candidate
+    patrol_deadline_sim_s = max(15.0, float(eff_seconds) - float(cfg.motion.stop_margin_s))
+    if patrol_until is not None:
+        patrol_deadline_sim_s = min(patrol_deadline_sim_s, float(patrol_until))
+    route_control = {
+        "route_yaw_rate_rps": cfg.motion.route_yaw_rate_rps,
+        "route_lateral_mps": cfg.motion.route_lateral_mps,
+        "smooth_turn_max_error_deg": cfg.motion.route_smooth_turn_max_error_deg,
+        "route_yaw_kp": cfg.motion.route_yaw_kp,
+        "lookahead_m": cfg.motion.route_lookahead_m,
+    }
 
     episode_holder: dict[str, Any] = {}
 
@@ -433,6 +445,7 @@ def run_single_prompt_street_episode(
                 pose_source=pose_source,
                 opening_scan=opening_scan,
                 patrol_config=cfg,
+                patrol_deadline_sim_s=patrol_deadline_sim_s,
             )
             agent_report = runner.run(max_steps=cfg.motion.max_steps)
             stop_sent_by_runner = True
@@ -497,6 +510,7 @@ def run_single_prompt_street_episode(
         imu_profile=eff_imu_profile,
         operator_resolution_m=eff_operator_res,
         agent_runner=_agent_runner,
+        route_control=route_control,
     )
     episode_dir_str = episode_holder.get("episode_dir")
     out: dict[str, Any] = {"episode_dir": episode_dir_str, "ok": bool(ok)}

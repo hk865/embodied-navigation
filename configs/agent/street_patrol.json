@@ -8,7 +8,13 @@
     "short_hop_ttl_s": 13.5,
     "yaw_scan_ttl_s": 45.0,
     "yaw_scan_retry_ttl_s": 40.0,
-    "pose_wait_timeout_s": 55.0
+    "pose_wait_timeout_s": 55.0,
+    "stop_margin_s": 12.0,
+    "route_yaw_rate_rps": 0.50,
+    "route_lateral_mps": 0.12,
+    "route_smooth_turn_max_error_deg": 60.0,
+    "route_yaw_kp": 1.0,
+    "route_lookahead_m": 0.55
   },
   "fast_brain": {
     "hz": 2.5,
@@ -24,7 +30,9 @@
     "nearby_track_max_bearing_deg": 100.0,
     "keyframe_baseline_dist_m": 3.2,
     "keyframe_baseline_yaw_deg": 60.0,
-    "max_keyframes": 4
+    "max_keyframes": 4,
+    "anomaly_wakeup_dedup_m": 3.0,
+    "anomaly_wakeup_cooldown_s": 15.0
   },
   "slow_brain": {
     "timeout_s": 15.0,

@@ -46,9 +46,11 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     arbitrate_s1_verdict_for_inner_loop,
     build_sandtable_and_revisit_cards,
     estimate_target_event_xyz,
+    handle_urgent_wakeup_helper,
     ingest_s2_signage_observations,
     is_navigation_chatter_anomaly,
     record_s1_event_to_ledger_and_curator,
+    record_s1_signal_helper,
     should_trigger_urgent_s1_wakeup,
 )
 from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
@@ -1014,6 +1016,176 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             self.assertEqual(seen_actions, ["goto"])
             self.assertNotIn("F1", runner._blacklist)
             self.assertEqual(report["steps"][0]["exec"]["status"], "progressed")
+
+    def test_frontier_ranking_prefers_forward_long_frontier_over_short_waypoint_and_reverse(self) -> None:
+        class _FakeRunner:
+            _blacklist: dict[str, int] = {}
+            _visited_xyz: list[list[float]] = []
+            two_floor_explore = False
+            _latest_yaw_rad = 0.0
+            patrol_config = load_street_patrol_config()
+
+        cands = [
+            {"id": "W1", "kind": "waypoint", "goal_xyz_m": [3.0, 0.0, 0.0], "dist_m": 3.0, "frontier_cells": 80},
+            {"id": "F_BACK", "kind": "frontier", "goal_xyz_m": [-8.0, 0.0, 0.0], "dist_m": 8.0, "frontier_cells": 200},
+            {"id": "F_LONG", "kind": "frontier", "goal_xyz_m": [8.5, 0.5, 0.0], "dist_m": 8.5, "frontier_cells": 45},
+        ]
+        ordered = filter_exploration_candidates_helper(_FakeRunner(), cands, [0.0, 0.0, 0.0], 1)
+        self.assertEqual([c["id"] for c in ordered], ["F_LONG", "W1", "F_BACK"])
+
+    def test_subgoal_done_and_anomaly_spatial_cooldown_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=20.0, xyz=(0.0, 0.0, 0.0))
+            cfg = load_street_patrol_config()
+
+            class _SignalRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self.patrol_config = cfg
+                    self.backend_curator = None
+                    self._last_signal_wake_mono: dict[tuple[str, str], float] = {}
+                    self._s1_signal_cooldown_s = 0.0
+                    self._pending_s1_signals: list[dict[str, object]] = []
+                    self._current_goal_xyz: list[float] | None = [5.0, 0.0, 0.0]
+                    self._urgent_s1_wakeup = False
+                    self._urgent_backend_wakeup = False
+                    self._s1_subgoal_done_wakeup = False
+                    self._last_s1_wakeup_mono = 0.0
+                    self._last_anomaly_wakeup_xyz: list[float] | None = None
+                    self._action_epoch = 1
+
+                def _wait_for_action(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+                    return {"status": "completed", "success": True}
+
+            def _pose_fn(obs: dict[str, object], src: str):
+                p = (obs.get("poses") or {}).get(src)  # type: ignore[union-attr]
+                return (p["position_xyz_m"], p["yaw_rad"]) if isinstance(p, dict) else None
+
+            sr = _SignalRunner()
+            v_done = FastSelectorVerdict(
+                playbook_id="CONT",
+                risk=0,
+                target_id=None,
+                reason_code="near_goal",
+                action_epoch=1,
+                state_epoch=1,
+                frame_seq=1,
+                capture_time_s=20.0,
+                latency_ms=10.0,
+                signal="SUBGOAL_DONE",
+                signal_note="reached_subgoal",
+            )
+            self.assertTrue(
+                record_s1_signal_helper(
+                    sr, v_done, extract_pose_fn=_pose_fn, extract_sim_time_fn=lambda o: float(o.get("sim_s", 0.0)), mailbox_mod=waypoint_mailbox
+                )
+            )
+            self.assertTrue(sr._s1_subgoal_done_wakeup)
+            self.assertFalse(sr._urgent_s1_wakeup)
+            res = handle_urgent_wakeup_helper(sr, run_id, mailbox_mod=waypoint_mailbox)
+            self.assertEqual(
+                res,
+                {"status": "subgoal_done", "success": True, "preempted": False, "reason": "s1_subgoal_done"},
+            )
+            self.assertFalse(sr._s1_subgoal_done_wakeup)
+
+            # 首次真实险情 ANOMALY 触发唤醒并记录坐标。
+            v_anom1 = FastSelectorVerdict(
+                playbook_id="HOLD_WAIT",
+                risk=3,
+                target_id=None,
+                reason_code="person_fall",
+                action_epoch=2,
+                state_epoch=1,
+                frame_seq=2,
+                capture_time_s=21.0,
+                latency_ms=10.0,
+                signal="ANOMALY",
+                signal_note="person_fallen",
+            )
+            record_s1_signal_helper(
+                sr, v_anom1, extract_pose_fn=_pose_fn, extract_sim_time_fn=lambda o: float(o.get("sim_s", 0.0)), mailbox_mod=waypoint_mailbox
+            )
+            self.assertTrue(sr._urgent_s1_wakeup)
+            self.assertEqual(sr._last_anomaly_wakeup_xyz, [0.0, 0.0, 0.0])
+
+            # 同一位置（1m 内）且在冷却与 45s 空间窗内应被抑制。
+            sr._urgent_s1_wakeup = False
+            sr._last_s1_wakeup_mono = time.monotonic() - 20.0
+            (mailbox / "observation.json").write_text(
+                json.dumps({"run_id": run_id, "sim_s": 41.0, "poses": {"backend_corrected": {"position_xyz_m": [1.0, 0.0, 0.0], "yaw_rad": 0.0}}}),
+                encoding="utf-8",
+            )
+            record_s1_signal_helper(
+                sr, v_anom1, extract_pose_fn=_pose_fn, extract_sim_time_fn=lambda o: float(o.get("sim_s", 0.0)), mailbox_mod=waypoint_mailbox
+            )
+            self.assertFalse(sr._urgent_s1_wakeup)
+
+            # 移动 > 3.0m 且超过 15s 冷却后应重新放行唤醒。
+            (mailbox / "observation.json").write_text(
+                json.dumps({"run_id": run_id, "sim_s": 45.0, "poses": {"backend_corrected": {"position_xyz_m": [4.5, 0.0, 0.0], "yaw_rad": 0.0}}}),
+                encoding="utf-8",
+            )
+            record_s1_signal_helper(
+                sr, v_anom1, extract_pose_fn=_pose_fn, extract_sim_time_fn=lambda o: float(o.get("sim_s", 0.0)), mailbox_mod=waypoint_mailbox
+            )
+            self.assertTrue(sr._urgent_s1_wakeup)
+            self.assertEqual(sr._last_anomaly_wakeup_xyz, [4.5, 0.0, 0.0])
+
+    def test_patrol_deadline_triggers_graceful_stop_before_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=213.5, xyz=(0.0, 0.0, 0.0))
+            planner = _StubPlanner(decisions=[TaskDecision(action="scan", reason="never_called")])
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol",
+                planner=planner,  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=True,
+                control_receipt_timeout_s=0.3,
+                patrol_deadline_sim_s=213.0,
+                patrol_config=load_street_patrol_config(),
+                snapshot_fn=lambda _tag: {"products": {}},
+            )
+            seen_actions: list[str] = []
+            stop_evt = threading.Event()
+
+            def _responder() -> None:
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.01)
+                            continue
+                        act = str(req.get("action"))
+                        if act not in seen_actions:
+                            seen_actions.append(act)
+                        if act == "stop":
+                            with (mailbox / "receipts.jsonl").open("a", encoding="utf-8") as fh:
+                                fh.write(
+                                    json.dumps({"run_id": run_id, "seq": req.get("seq"), "event": "stop_accepted"}) + "\n"
+                                )
+                            return
+                    time.sleep(0.01)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                report = runner.run(max_steps=5)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+            self.assertEqual(report["terminal_status"], "patrol_time_budget")
+            self.assertEqual(report["steps_executed"], 0)
+            self.assertEqual(seen_actions, ["stop"])
+            self.assertIsNotNone(report["stop_receipt"])
+            self.assertEqual(report["stop_receipt"]["event"], "stop_accepted")
 
 
 if __name__ == "__main__":

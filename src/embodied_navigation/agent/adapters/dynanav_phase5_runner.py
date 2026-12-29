@@ -55,10 +55,10 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     S1SubgoalKeyframeBuffer,
     build_sandtable_and_revisit_cards,
     handle_s1_verdict_side_effects,
+    handle_urgent_wakeup_helper,
     ingest_s2_signage_observations,
-    is_navigation_chatter_anomaly,
     maybe_resume_goto_after_preempt,
-    should_trigger_urgent_s1_wakeup,
+    record_s1_signal_helper,
 )
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
@@ -244,6 +244,7 @@ class Phase5EmbodiedLiveRunner:
         inline_step_ocr: bool = True,
         short_hop_ttl_s: float = 4.5,
         patrol_config: Any = None,
+        patrol_deadline_sim_s: float | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.capture_dir = self.run_dir / "capture"
@@ -296,6 +297,9 @@ class Phase5EmbodiedLiveRunner:
             recent_lidar_support_fn=self._check_recent_static_support
         )
         self.patrol_config = patrol_config
+        self.patrol_deadline_sim_s = (
+            float(patrol_deadline_sim_s) if patrol_deadline_sim_s is not None else None
+        )
         self._latest_yaw_rad: float | None = None
         pc = patrol_config
         self.slow_session = AppendOnlySlowBrainSession(
@@ -349,7 +353,9 @@ class Phase5EmbodiedLiveRunner:
         self._last_signal_wake_mono: dict[tuple[str, str], float] = {}
         self._s1_signal_cooldown_s = 2.5
         self._urgent_s1_wakeup = False
+        self._s1_subgoal_done_wakeup = False
         self._last_s1_wakeup_mono = 0.0
+        self._last_anomaly_wakeup_xyz: list[float] | None = None
         self._active_chart_npz: str | Path | None = None
         self._current_robot_state: str = "IDLE_NO_GOAL"
         self._current_goal_xyz: list[float] | None = None
@@ -763,42 +769,22 @@ class Phase5EmbodiedLiveRunner:
             render_anchor_fn=render_anchor_fn,
         )
 
+    def _past_patrol_deadline(self) -> bool:
+        """判断是否已达到主动收尾的仿真时间上限（预留 `stop_margin_s` 安全停车）。"""
+        if self.patrol_deadline_sim_s is None:
+            return False
+        obs = waypoint_mailbox.read_observation(self.mailbox)
+        return extract_observation_sim_time_s(obs) >= self.patrol_deadline_sim_s
+
     def _record_s1_signal(self, verdict: FastSelectorVerdict) -> bool:
-        """对 S1 非空状态信号按 `(signal, signal_note[:16])` 执行 2.5s 冷却去重并缓存待 S2 消费。"""
-        sig = str(getattr(verdict, "signal", "NONE") or "NONE").strip().upper()
-        if sig == "NONE":
-            return False
-        if sig == "ANOMALY" and is_navigation_chatter_anomaly(verdict):
-            return False
-        note = str(getattr(verdict, "signal_note", "") or "")
-        cd_key = (sig, note[:16])
-        now = time.monotonic()
-        last_ts = self._last_signal_wake_mono.get(cd_key)
-        if last_ts is not None and (now - last_ts) < self._s1_signal_cooldown_s:
-            return False
-        self._last_signal_wake_mono[cd_key] = now
-        self._pending_s1_signals.append(
-            {
-                "signal": sig,
-                "signal_note": note,
-                "reason_code": str(verdict.reason_code or ""),
-                "frame_seq": int(verdict.frame_seq),
-                "capture_time_s": round(float(verdict.capture_time_s), 3),
-                "act": verdict.direction_act or verdict.playbook_id,
-            }
+        """委托 `s1_patrol_handoff.record_s1_signal_helper` 分流记录 S1 信号。"""
+        return record_s1_signal_helper(
+            self,
+            verdict,
+            extract_pose_fn=_extract_pose,
+            extract_sim_time_fn=extract_observation_sim_time_s,
+            mailbox_mod=waypoint_mailbox,
         )
-        if len(self._pending_s1_signals) > 12:
-            del self._pending_s1_signals[:-12]
-        if sig in ("ANOMALY", "NEED_INSPECT") and self.backend_curator is not None:
-            hint_fn = getattr(self.backend_curator, "notify_external_hint", None)
-            if callable(hint_fn):
-                sim_s = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
-                hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", sim_s)
-        if should_trigger_urgent_s1_wakeup(verdict):
-            if (now - self._last_s1_wakeup_mono) >= 12.0:
-                self._urgent_s1_wakeup = True
-                self._last_s1_wakeup_mono = now
-        return True
 
     def _supply_latest_fast_frame(self, _slot_idx: int) -> tuple[list[dict[str, Any]], int, float]:
         """供对冲槽位在发起瞬间拉取最新双联图消息、观测帧号与采样时间戳。"""
@@ -1266,35 +1252,9 @@ class Phase5EmbodiedLiveRunner:
                         if resumed:
                             continue
                     return preempt_res
-                if self._urgent_s1_wakeup or self._urgent_backend_wakeup:
-                    wake_reason = (
-                        "urgent_backend_wakeup"
-                        if self._urgent_backend_wakeup and not self._urgent_s1_wakeup
-                        else "urgent_s1_wakeup"
-                    )
-                    wake_status = "backend_wakeup" if wake_reason == "urgent_backend_wakeup" else "s1_wakeup"
-                    self._action_epoch += 1
-                    cancel_req = waypoint_mailbox.submit(
-                        self.mailbox,
-                        action="cancel",
-                        ttl_s=2.0,
-                        pose_source=self.pose_source,
-                        run_id=run_id,
-                        extra={"action_epoch": self._action_epoch},
-                    )
-                    self._wait_for_action(
-                        int(cancel_req["seq"]),
-                        run_id,
-                        timeout_s=1.0,
-                        pump_fast_selector=False,
-                        allow_preemption=False,
-                    )
-                    return {
-                        "status": wake_status,
-                        "success": False,
-                        "preempted": True,
-                        "reason": wake_reason,
-                    }
+                wake_res = handle_urgent_wakeup_helper(self, run_id, mailbox_mod=waypoint_mailbox)
+                if wake_res is not None:
+                    return wake_res
             elif self.hedged_dispatcher is not None:
                 # 非抢占等待阶段仍持续回收对冲结果并提取同代际新鲜 S1 信号，避免状态信号积压丢失
                 outcome = self.hedged_dispatcher.poll_latest_outcome()
@@ -1592,6 +1552,9 @@ class Phase5EmbodiedLiveRunner:
                 last_feedback = f"opening 360 scan completed ({scan_ok}/6)"
 
             for step in range(1, max(1, int(max_steps)) + 1):
+                if self._past_patrol_deadline():
+                    terminal_status = "patrol_time_budget"
+                    break
                 pose_info = self._wait_for_pose(timeout_s=15.0)
                 if pose_info is None:
                     terminal_status = "pose_unavailable"
@@ -1870,6 +1833,7 @@ class Phase5EmbodiedLiveRunner:
                     ]
                 if not self._pending_s1_signals:
                     self._urgent_s1_wakeup = False
+                    self._s1_subgoal_done_wakeup = False
 
                 if decision.action == "scan" and self._consecutive_scans >= 1 and candidates:
                     fallback_id = str(candidates[0].get("id"))
@@ -1940,16 +1904,21 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._consecutive_boxed_holds = 0
+                    self._s1_subgoal_done_wakeup = False
                     self._action_epoch += 1
                     self._s1_keyframe_buf.reset(step_index=step, start_xyz=robot_xyz, start_yaw_rad=yaw_rad, start_sim_s=s2_sim)
                     self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
-                    req = waypoint_mailbox.submit(self.mailbox, action="goto", goal=goto_goal_xyz, ttl_s=self.step_timeout_s, pose_source=self.pose_source, run_id=run_id, extra={"action_epoch": self._action_epoch})
+                    req = waypoint_mailbox.submit(self.mailbox, action="goto", goal=goto_goal_xyz, ttl_s=min(120.0, self.step_timeout_s), pose_source=self.pose_source, run_id=run_id, extra={"action_epoch": self._action_epoch})
                     accepted_goals += 1
                     res = self._wait_for_action(int(req["seq"]), run_id, timeout_s=self.step_timeout_s, pump_fast_selector=True, fallback_rgb=rgb_path, allow_preemption=True, resume_goal_xyz=goto_goal_xyz)
                     self._current_robot_state = "IDLE_NO_GOAL"
                     self._current_goal_xyz = None
                     self.slow_session.update_intent_context(clear_goal=True)
+                    if res.get("status") == "patrol_time_budget":
+                        terminal_status = "patrol_time_budget"
+                        step_logs.append({"step": step, "floor": "F2" if reached_floor2 else "F1", "robot_xyz": [round(v, 3) for v in robot_xyz], "yaw_deg": round(math.degrees(yaw_rad), 1), "travel_m": round(eff_travel_m, 2), "action": decision.action, "target_id": decision.target_id, "reason": decision.reason, "planner_latency_ms": round(decision.latency_ms, 1), "exec": {"seq": req["seq"], "status": "patrol_time_budget", "success": False, "reason": res.get("reason")}})
+                        break
                     end_pair = _extract_pose(waypoint_mailbox.read_observation(self.mailbox), self.pose_source)
                     leg_disp = math.dist(robot_xyz[:2], end_pair[0][:2]) if end_pair else 0.0
                     min_prog = self.patrol_config.motion.progress_min_disp_m if self.patrol_config else 0.60

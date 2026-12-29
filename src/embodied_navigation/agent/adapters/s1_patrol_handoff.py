@@ -1227,6 +1227,134 @@ def handle_s1_verdict_side_effects(
     return arb_verdict, arb_tag
 
 
+def record_s1_signal_helper(
+    runner: Any,
+    verdict: FastSelectorVerdict,
+    *,
+    extract_pose_fn: Any,
+    extract_sim_time_fn: Any,
+    mailbox_mod: Any,
+) -> bool:
+    """记录 S1 非空状态信号；拆分 `SUBGOAL_DONE` 平滑交接与 `ANOMALY` 空间+冷却去重唤醒。"""
+    sig = str(getattr(verdict, "signal", "NONE") or "NONE").strip().upper()
+    if sig == "NONE":
+        return False
+    if sig == "ANOMALY" and is_navigation_chatter_anomaly(verdict):
+        return False
+    note = str(getattr(verdict, "signal_note", "") or "")
+    cd_key = (sig, note[:16])
+    now = time.monotonic()
+    last_ts = runner._last_signal_wake_mono.get(cd_key)
+    if last_ts is not None and (now - last_ts) < runner._s1_signal_cooldown_s:
+        return False
+    runner._last_signal_wake_mono[cd_key] = now
+    runner._pending_s1_signals.append(
+        {
+            "signal": sig,
+            "signal_note": note,
+            "reason_code": str(verdict.reason_code or ""),
+            "frame_seq": int(verdict.frame_seq),
+            "capture_time_s": round(float(verdict.capture_time_s), 3),
+            "act": verdict.direction_act or verdict.playbook_id,
+        }
+    )
+    if len(runner._pending_s1_signals) > 12:
+        del runner._pending_s1_signals[:-12]
+    obs = mailbox_mod.read_observation(runner.mailbox)
+    if sig in ("ANOMALY", "NEED_INSPECT") and runner.backend_curator is not None:
+        hint_fn = getattr(runner.backend_curator, "notify_external_hint", None)
+        if callable(hint_fn):
+            hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", extract_sim_time_fn(obs))
+    if sig == "SUBGOAL_DONE":
+        if getattr(runner, "_current_goal_xyz", None) is not None:
+            runner._s1_subgoal_done_wakeup = True
+        return True
+    if sig == "ANOMALY" and should_trigger_urgent_s1_wakeup(verdict):
+        cfg = getattr(runner, "patrol_config", None)
+        dedup_m = float(cfg.fast_brain.anomaly_wakeup_dedup_m) if cfg is not None else 3.0
+        cooldown_s = float(cfg.fast_brain.anomaly_wakeup_cooldown_s) if cfg is not None else 15.0
+        last_wake = float(getattr(runner, "_last_s1_wakeup_mono", 0.0) or 0.0)
+        elapsed = (now - last_wake) if last_wake > 0.0 else float("inf")
+        if elapsed < cooldown_s:
+            return True
+        pose_pair = extract_pose_fn(obs, runner.pose_source)
+        cur_xyz = list(pose_pair[0]) if pose_pair is not None else None
+        last_xyz = getattr(runner, "_last_anomaly_wakeup_xyz", None)
+        if (
+            cur_xyz is not None
+            and isinstance(last_xyz, (list, tuple))
+            and len(last_xyz) >= 2
+            and dedup_m > 0.0
+            and math.hypot(cur_xyz[0] - float(last_xyz[0]), cur_xyz[1] - float(last_xyz[1])) <= dedup_m
+            and elapsed < max(cooldown_s * 3.0, 45.0)
+        ):
+            return True
+        runner._urgent_s1_wakeup = True
+        runner._last_s1_wakeup_mono = now
+        if cur_xyz is not None:
+            runner._last_anomaly_wakeup_xyz = cur_xyz
+    return True
+
+
+def handle_urgent_wakeup_helper(
+    runner: Any,
+    run_id: str,
+    *,
+    mailbox_mod: Any,
+) -> dict[str, Any] | None:
+    """统一处理超时收尾、后端唤醒、险情 `ANOMALY` 抢占及 `SUBGOAL_DONE` 平滑交接。"""
+    past_deadline = bool(getattr(runner, "_past_patrol_deadline", lambda: False)())
+    urgent_backend = bool(getattr(runner, "_urgent_backend_wakeup", False))
+    urgent_s1 = bool(getattr(runner, "_urgent_s1_wakeup", False))
+    subgoal_done = bool(getattr(runner, "_s1_subgoal_done_wakeup", False))
+    if not (past_deadline or urgent_backend or urgent_s1 or subgoal_done):
+        return None
+    runner._action_epoch += 1
+    cancel_req = mailbox_mod.submit(
+        runner.mailbox,
+        action="cancel",
+        ttl_s=2.0,
+        pose_source=runner.pose_source,
+        run_id=run_id,
+        extra={"action_epoch": runner._action_epoch},
+    )
+    runner._wait_for_action(
+        int(cancel_req["seq"]),
+        run_id,
+        timeout_s=1.0,
+        pump_fast_selector=False,
+        allow_preemption=False,
+    )
+    if past_deadline:
+        return {
+            "status": "patrol_time_budget",
+            "success": False,
+            "preempted": True,
+            "reason": "patrol_deadline_reached",
+        }
+    if urgent_backend and not urgent_s1:
+        return {
+            "status": "backend_wakeup",
+            "success": False,
+            "preempted": True,
+            "reason": "urgent_backend_wakeup",
+        }
+    if urgent_s1:
+        return {
+            "status": "s1_wakeup",
+            "success": False,
+            "preempted": True,
+            "reason": "urgent_s1_wakeup",
+        }
+    runner._s1_subgoal_done_wakeup = False
+    return {
+        "status": "subgoal_done",
+        "success": True,
+        "preempted": False,
+        "reason": "s1_subgoal_done",
+    }
+
+
 def maybe_resume_goto_after_preempt(
     *,
     runner: Any,
@@ -1258,7 +1386,10 @@ def maybe_resume_goto_after_preempt(
     handoff, _reason = should_handoff_preempt_to_s2(
         verdict=preempt_res.get("verdict"),
         preempt_res=preempt_res,
-        urgent_s1_wakeup=runner._urgent_s1_wakeup,
+        urgent_s1_wakeup=(
+            runner._urgent_s1_wakeup
+            or bool(getattr(runner, "_s1_subgoal_done_wakeup", False))
+        ),
         urgent_backend_wakeup=runner._urgent_backend_wakeup,
         resume_count=resume_count,
         max_resumes=runner.max_subgoal_preempt_resumes,
@@ -1299,11 +1430,13 @@ __all__ = [
     "build_sandtable_and_revisit_cards",
     "estimate_target_event_xyz",
     "handle_s1_verdict_side_effects",
+    "handle_urgent_wakeup_helper",
     "has_emergency_hazard_keyword",
     "ingest_s2_signage_observations",
     "is_navigation_chatter_anomaly",
     "maybe_resume_goto_after_preempt",
     "record_s1_event_to_ledger_and_curator",
+    "record_s1_signal_helper",
     "should_handoff_preempt_to_s2",
     "should_trigger_urgent_s1_wakeup",
 ]

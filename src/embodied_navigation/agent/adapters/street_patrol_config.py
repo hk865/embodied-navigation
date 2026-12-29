@@ -26,6 +26,12 @@ class MotionConfig:
     yaw_scan_ttl_s: float = 45.0
     yaw_scan_retry_ttl_s: float = 40.0
     pose_wait_timeout_s: float = 55.0
+    stop_margin_s: float = 12.0
+    route_yaw_rate_rps: float = 0.50
+    route_lateral_mps: float = 0.12
+    route_smooth_turn_max_error_deg: float = 60.0
+    route_yaw_kp: float = 1.0
+    route_lookahead_m: float = 0.55
 
 
 @dataclass(frozen=True)
@@ -46,6 +52,8 @@ class FastBrainConfig:
     keyframe_baseline_dist_m: float = 3.2
     keyframe_baseline_yaw_deg: float = 60.0
     max_keyframes: int = 4
+    anomaly_wakeup_dedup_m: float = 3.0
+    anomaly_wakeup_cooldown_s: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -165,6 +173,15 @@ def _validate_and_build(
         yaw_scan_ttl_s=_as_float("motion.yaw_scan_ttl_s", m_raw.get("yaw_scan_ttl_s", 45.0)),
         yaw_scan_retry_ttl_s=_as_float("motion.yaw_scan_retry_ttl_s", m_raw.get("yaw_scan_retry_ttl_s", 40.0)),
         pose_wait_timeout_s=_as_float("motion.pose_wait_timeout_s", m_raw.get("pose_wait_timeout_s", 55.0)),
+        stop_margin_s=_as_float("motion.stop_margin_s", m_raw.get("stop_margin_s", 12.0)),
+        route_yaw_rate_rps=_as_float("motion.route_yaw_rate_rps", m_raw.get("route_yaw_rate_rps", 0.50)),
+        route_lateral_mps=_as_float("motion.route_lateral_mps", m_raw.get("route_lateral_mps", 0.12)),
+        route_smooth_turn_max_error_deg=_as_float(
+            "motion.route_smooth_turn_max_error_deg",
+            m_raw.get("route_smooth_turn_max_error_deg", 60.0),
+        ),
+        route_yaw_kp=_as_float("motion.route_yaw_kp", m_raw.get("route_yaw_kp", 1.0)),
+        route_lookahead_m=_as_float("motion.route_lookahead_m", m_raw.get("route_lookahead_m", 0.55)),
     )
     if not (0.0 < motion.speed_mps <= 1.0):
         raise ValueError("motion.speed_mps 必须在 (0, 1.0] 范围内")
@@ -180,6 +197,18 @@ def _validate_and_build(
         raise ValueError("motion.yaw_scan_ttl_s 与 yaw_scan_retry_ttl_s 必须 > 0")
     if motion.pose_wait_timeout_s <= 0.0:
         raise ValueError("motion.pose_wait_timeout_s 必须 > 0")
+    if not (0.0 <= motion.stop_margin_s <= 60.0):
+        raise ValueError("motion.stop_margin_s 必须在 [0.0, 60.0] 范围内")
+    if not (0.0 < motion.route_yaw_rate_rps <= 0.80):
+        raise ValueError("motion.route_yaw_rate_rps 必须在 (0.0, 0.80] 范围内")
+    if not (0.0 < motion.route_lateral_mps <= 0.25):
+        raise ValueError("motion.route_lateral_mps 必须在 (0.0, 0.25] 范围内")
+    if not (5.0 <= motion.route_smooth_turn_max_error_deg <= 120.0):
+        raise ValueError("motion.route_smooth_turn_max_error_deg 必须在 [5.0, 120.0] 范围内")
+    if not (0.1 <= motion.route_yaw_kp <= 3.0):
+        raise ValueError("motion.route_yaw_kp 必须在 [0.1, 3.0] 范围内")
+    if not (0.20 <= motion.route_lookahead_m <= 1.50):
+        raise ValueError("motion.route_lookahead_m 必须在 [0.20, 1.50] 范围内")
 
     fast = FastBrainConfig(
         hz=_as_float("fast_brain.hz", f_raw.get("hz", 2.5)),
@@ -204,6 +233,12 @@ def _validate_and_build(
             "fast_brain.keyframe_baseline_yaw_deg", f_raw.get("keyframe_baseline_yaw_deg", 60.0)
         ),
         max_keyframes=_as_int("fast_brain.max_keyframes", f_raw.get("max_keyframes", 4)),
+        anomaly_wakeup_dedup_m=_as_float(
+            "fast_brain.anomaly_wakeup_dedup_m", f_raw.get("anomaly_wakeup_dedup_m", 3.0)
+        ),
+        anomaly_wakeup_cooldown_s=_as_float(
+            "fast_brain.anomaly_wakeup_cooldown_s", f_raw.get("anomaly_wakeup_cooldown_s", 15.0)
+        ),
     )
     if fast.hz < 0.5:
         raise ValueError("fast_brain.hz 必须 >= 0.5")
@@ -221,6 +256,8 @@ def _validate_and_build(
         raise ValueError("fast_brain.nearby_track_max_bearing_deg 必须在 (0, 180.0] 范围内")
     if fast.nearby_track_dist_m < 0.0 or fast.max_keyframes < 1:
         raise ValueError("fast_brain.nearby_track_dist_m 必须 >= 0 且 max_keyframes >= 1")
+    if fast.anomaly_wakeup_dedup_m < 0.0 or fast.anomaly_wakeup_cooldown_s < 0.0:
+        raise ValueError("fast_brain.anomaly_wakeup_dedup_m 与 anomaly_wakeup_cooldown_s 必须 >= 0")
 
     slow = SlowBrainConfig(
         timeout_s=_as_float("slow_brain.timeout_s", s_raw.get("timeout_s", 15.0)),

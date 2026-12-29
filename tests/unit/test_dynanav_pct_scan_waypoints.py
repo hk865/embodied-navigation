@@ -222,6 +222,88 @@ class PctScanMailboxTests(unittest.TestCase):
         self.assertIn("action_cancelled", [r["event"] for r in receipts])
         self.assertEqual(receipts[-1]["event"], "cancel_accepted")
 
+    def test_smooth_cornering_route_control_and_command_bounds_whitelist(self):
+        # 通过配置开启平滑弧线转弯后，45° 误差应保持前向速度且允许超出 0.15 rad/s。
+        follower = ContinuousScanFollower(
+            self.box,
+            dict(run_id="run", seq=1, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"),
+            [4., 0., 0.],
+            speed=.85,
+            motion_end=100.,
+            route_yaw_rate_rps=.50,
+            route_lateral_mps=.12,
+            smooth_turn_max_error_rad=math.radians(60.0),
+            route_yaw_kp=1.0,
+            lookahead_m=.55,
+        )
+        atomic_json(self.box / "planner_path.json", dict(
+            version=1, run_id="run", seq=1, frame_id="camera_init", child_frame_id="body",
+            pose_source="livo_post_vio", revision=0, status="tracking", source_stamp_s=10.,
+            points_xyz_m=[[i * .1, 0., 0.] for i in range(41)],
+            provenance=dict(global_planner="native_PCT_Astar", local_planner="native_SCAN"),
+        ))
+        cmd_45 = follower.tick(10., [0., 0., 0.], -math.radians(45.0), .3, 0.)
+        self.assertGreater(cmd_45[0], .1)
+        self.assertGreater(abs(cmd_45[2]), .15)
+        self.assertLessEqual(abs(cmd_45[2]), .50 + 1e-6)
+        self.assertLessEqual(abs(cmd_45[1]), .12 + 1e-6)
+        # 75° 大角度误差应原地停前只转向。
+        cmd_75 = follower.tick(10.1, [0., 0., 0.], -math.radians(75.0), .1, 0.)
+        self.assertEqual(cmd_75[0], 0.)
+        self.assertAlmostEqual(cmd_75[2], .50, places=6)
+
+        # 验证 PctScanWaypointTracker 仅更新既有 command_bounds 白名单键。
+        configured = PctScanWaypointTracker(dict(
+            self.profile,
+            route_control=dict(
+                route_yaw_rate_rps=.50,
+                route_lateral_mps=.12,
+                smooth_turn_max_error_deg=60.0,
+                route_yaw_kp=1.0,
+                lookahead_m=.55,
+            ),
+        ))
+        expected_keys = {"forward_mps", "lateral_mps", "yaw_rate_rps", "maneuver_yaw_rate_rps", "route_yaw_rate_rps"}
+        self.assertEqual(set(configured.parameters["command_bounds"].keys()), expected_keys)
+        self.assertAlmostEqual(configured.parameters["command_bounds"]["route_yaw_rate_rps"], .50)
+        self.assertAlmostEqual(configured.parameters["command_bounds"]["lateral_mps"], .12)
+
+    def test_brief_invalidation_keeps_stall_timer_while_long_outage_resets(self):
+        # 短时单帧测量抖动不得清空 stall 锚点，避免顶障卡死永远无法触发。
+        follower = ContinuousScanFollower(
+            self.box,
+            dict(run_id="run", seq=1, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"),
+            [4., 0., 0.],
+            speed=.85,
+            motion_end=100.,
+        )
+        atomic_json(self.box / "planner_path.json", dict(
+            version=1, run_id="run", seq=1, frame_id="camera_init", child_frame_id="body",
+            pose_source="livo_post_vio", revision=0, status="tracking", source_stamp_s=10.,
+            points_xyz_m=[[i * .1, 0., 0.] for i in range(41)],
+            provenance=dict(global_planner="native_PCT_Astar", local_planner="native_SCAN"),
+        ))
+        follower.tick(10.0, [0., 0., 0.], 0., .01, 0.)
+        follower.invalidate_measurement()
+        follower.tick(10.02, [0., 0., 0.], 0., .01, 0.)
+        follower.tick(18.05, [0., 0., 0.], 0., .01, 0.)
+        self.assertEqual(follower.failure, "route_low_progress_stall")
+
+        # 超过 1.5s 的真实断流中断应重置 stall 锚点，不误报卡滞。
+        follower2 = ContinuousScanFollower(
+            self.box,
+            dict(run_id="run", seq=1, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"),
+            [4., 0., 0.],
+            speed=.85,
+            motion_end=100.,
+        )
+        follower2.tick(10.0, [0., 0., 0.], 0., .01, 0.)
+        follower2.invalidate_measurement()
+        follower2.tick(12.0, [0., 0., 0.], 0., .01, 0.)
+        self.assertIsNone(follower2.failure)
+        follower2.tick(18.5, [0., 0., 0.], 0., .01, 0.)
+        self.assertIsNone(follower2.failure)
+
 
 if __name__ == "__main__":
     unittest.main()

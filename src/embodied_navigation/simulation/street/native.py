@@ -268,7 +268,8 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
             urbanverse=None, storefront=None, request_stop=None, isaac_root=None,
             living=None, bank=None, population=None, seed=None, backend_pose=False,
             operator_resolution_m=None, imu_profile=None, lio_threads=None, patrol_until=None, lio_cpu=None,
-            visual_levels=None, visual_normals=None, agent_runner=None):
+            visual_levels=None, visual_normals=None, agent_runner=None,
+            route_control: dict[str, float] | None = None):
     """每次新建独立录制目录。未收到航点时保持原生等待，不自动重放历史轨迹。"""
     if request_stop is not None and agent_runner is not None:
         raise ValueError("不能同时启用驻足观察停止回调与交互式智能体")
@@ -337,11 +338,16 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
                 expected = sha256_file(urbanverse / profile)
             if sha256_file(folder / profile) != expected:
                 raise ValueError("街区出生位未核准或已变更，请重新检查支撑")
-        if depth:
-            # 出生位配置保持原样，单独派生带光学深度的冻结配置。
+        if depth or route_control:
+            # 出生位配置保持原样，单独派生带光学深度或路线控制参数的冻结配置。
             experiment = load_json(folder / profile)
             profile = meta["profile"] = "config/district_go2.json" if living else "config/storefront_go2.json"
-            atomic_write_json(folder / profile, dict(experiment, rtx_camera_depth=True), ensure_ascii=False)
+            updated = dict(experiment)
+            if depth:
+                updated["rtx_camera_depth"] = True
+            if route_control:
+                updated["route_control"] = dict(route_control)
+            atomic_write_json(folder / profile, updated, ensure_ascii=False)
             atomic_write_json(manifest, meta, ensure_ascii=False)
         launch = ["bash", "scripts/run_dynanav_native_exploration.sh", str(native),
                   "--scan-prefix", str(scan_prefix.resolve()), "--experiment-config", str(folder / profile)]

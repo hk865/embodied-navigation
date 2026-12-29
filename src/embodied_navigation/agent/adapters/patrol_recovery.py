@@ -58,6 +58,7 @@ def _reset_recovery_state(runner: Any) -> None:
     """清空连续抢占计数、紧急唤醒标记并重置快探针卡滞计时锚点。"""
     runner._consec_preempt_hits = 0
     runner._urgent_s1_wakeup = False
+    runner._s1_subgoal_done_wakeup = False
     bridge = getattr(runner, "bridge", None)
     fast_probe = getattr(bridge, "fast_probe", None) if bridge is not None else None
     if fast_probe is not None:
@@ -545,17 +546,33 @@ def filter_exploration_candidates_helper(
                 ang = math.atan2(float(goal[1]) - float(robot_xyz[1]), float(goal[0]) - float(robot_xyz[0]))
                 item["heading_err_deg"] = round(abs(math.degrees(wrap_angle(ang - float(yaw_raw)))), 1)
         annotated.append(item)
+    def _sort_key(c: dict[str, Any]) -> tuple[int, int, int, int, float]:
+        dist_m = float(c.get("dist_m", 0.0) or 0.0)
+        cid = str(c.get("id", ""))
+        is_frontier = str(c.get("kind", "")).lower() == "frontier" or cid.startswith("F")
+        heading_err = float(c.get("heading_err_deg", 180.0))
+        if has_yaw and heading_bonus > 0.0:
+            heading_tier = 0 if heading_err <= 60.0 else (1 if heading_err <= 90.0 else 2)
+        else:
+            heading_tier = 0
+        if is_frontier and 5.0 <= dist_m <= 12.0:
+            reach_tier = 0
+        elif 2.0 <= dist_m <= 12.0:
+            reach_tier = 1
+        else:
+            reach_tier = 2
+        type_tier = 0 if is_frontier else 1
+        return (
+            heading_tier,
+            reach_tier,
+            type_tier,
+            -int(c.get("frontier_cells", 0) or 0),
+            -min(dist_m, 12.0),
+        )
+
     if not active_bl and len(runner._visited_xyz) < 2 and not runner.two_floor_explore:
         if has_yaw and heading_bonus > 0.0:
-            annotated.sort(
-                key=lambda c: (
-                    0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 12.0) else 1,
-                    0
-                    if float(c.get("heading_err_deg", 180.0)) <= 65.0
-                    else (1 if float(c.get("heading_err_deg", 180.0)) <= 115.0 else 2),
-                    -int(c.get("frontier_cells", 0) or 0),
-                )
-            )
+            annotated.sort(key=_sort_key)
         return annotated
 
     non_bl = [c for c in annotated if not c["blacklisted"]]
@@ -570,19 +587,7 @@ def filter_exploration_candidates_helper(
         ):
             fresh.append(cand)
     pool_out = fresh if fresh else pool
-    pool_out.sort(
-        key=lambda c: (
-            0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 12.0) else 1,
-            (
-                0
-                if float(c.get("heading_err_deg", 180.0)) <= 65.0
-                else (1 if float(c.get("heading_err_deg", 180.0)) <= 115.0 else 2)
-            )
-            if (has_yaw and heading_bonus > 0.0)
-            else 0,
-            -int(c.get("frontier_cells", 0) or 0),
-        )
-    )
+    pool_out.sort(key=_sort_key)
     if runner.two_floor_explore:
         return pool_out
     # 单层巡查保留其余候选置于尾部，确保 S2 可见完整列表且不误选黑名单项
