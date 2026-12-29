@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "motion": {
+    "speed_mps": 0.5,
+    "max_steps": 16,
+    "step_timeout_s": 120.0,
+    "progress_min_disp_m": 0.6,
+    "short_hop_ttl_s": 13.5,
+    "yaw_scan_ttl_s": 45.0,
+    "yaw_scan_retry_ttl_s": 40.0,
+    "pose_wait_timeout_s": 55.0
+  },
+  "fast_brain": {
+    "hz": 2.5,
+    "max_hedges": 2,
+    "stagger_ms": 100.0,
+    "timeout_s": 8.0,
+    "max_tokens": 128,
+    "temperature": 0.1,
+    "preemption_cooldown_s": 4.5,
+    "preemption_min_hits": 2,
+    "max_subgoal_preempt_resumes": 4,
+    "nearby_track_dist_m": 2.4,
+    "nearby_track_max_bearing_deg": 100.0,
+    "keyframe_baseline_dist_m": 3.2,
+    "keyframe_baseline_yaw_deg": 60.0,
+    "max_keyframes": 4
+  },
+  "slow_brain": {
+    "timeout_s": 15.0,
+    "max_tokens": 560,
+    "temperature": 0.1,
+    "compaction_threshold_tokens": 96000,
+    "inline_step_ocr": false,
+    "forward_heading_bonus": 1.0
+  },
+  "perception_and_curator": {
+    "curator_cooldown_s": 6.0,
+    "scrub_recent_window_s": 1.8,
+    "scrub_max_radius_m": 6.0,
+    "near_blind_radius_m": 1.65,
+    "stuck_watch_s": 3.5,
+    "stuck_escalate_s": 6.5
+  },
+  "simulation": {
+    "operator_resolution_m": null,
+    "lio_threads": null,
+    "imu_profile_relpath": null
+  },
+  "living_defaults": {
+    "motion": {
+      "speed_mps": 0.85,
+      "max_steps": 24,
+      "step_timeout_s": 120.0
+    },
+    "perception_and_curator": {
+      "curator_cooldown_s": 2.4
+    },
+    "simulation": {
+      "operator_resolution_m": 0.12,
+      "lio_threads": 1,
+      "imu_profile_relpath": "configs/simulation/street/estimate_bias.json"
+    }
+  },
+  "living_profiles": {
+    "living_patrol_full_loop": {
+      "target_travel_m": 55.0
+    },
+    "gauntlet_crowd_reactivity": {
+      "target_travel_m": 30.0
+    },
+    "calm_bustling_negative_control": {
+      "target_travel_m": 30.0
+    }
+  }
+}

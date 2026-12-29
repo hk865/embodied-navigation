@@ -23,6 +23,11 @@ from embodied_navigation.agent.adapters.living_patrol_exam import (
     export_living_alarm_reports,
     run_living_scorecard_subprocess,
 )
+from embodied_navigation.agent.adapters.street_patrol_config import (
+    StreetPatrolConfig,
+    freeze_street_patrol_config,
+    load_street_patrol_config,
+)
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.runtime.hedged_fast_dispatch import (
     HedgedDispatchConfig,
@@ -34,14 +39,6 @@ from embodied_navigation.common.llm_config import LlmClientConfig, PROVIDER_PRES
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, read_json
 from embodied_navigation.planning.exploration import waypoint_mailbox
 from embodied_navigation.project import project_root
-
-_DEFAULT_POSE_WAIT_S = 55.0
-_SENTINEL_TIMEOUT_S = 8.0
-_LIVING_TARGET_TRAVEL_M: dict[str, float] = {
-    "living_patrol_full_loop": 55.0,
-    "gauntlet_crowd_reactivity": 30.0,
-    "calm_bustling_negative_control": 30.0,
-}
 
 
 def _contains_json_object(raw_text: str) -> bool:
@@ -132,27 +129,45 @@ def build_hedged_street_runner(
     planner_model: str | None = None,
     sentinel_model: str | None = None,
     pose_source: str = "livo_post_vio",
-    max_hedges: int = 2,
-    stagger_ms: float = 100.0,
-    step_timeout_s: float = 85.0,
+    max_hedges: int | None = None,
+    stagger_ms: float | None = None,
+    step_timeout_s: float | None = None,
     opening_scan: bool = False,
-    preemption_cooldown_s: float = 4.5,
-    preemption_min_hits: int = 2,
-    fast_selector_hz: float = 2.5,
+    preemption_cooldown_s: float | None = None,
+    preemption_min_hits: int | None = None,
+    fast_selector_hz: float | None = None,
     target_label: str | None = None,
-    curator_cooldown_s: float = 6.0,
+    curator_cooldown_s: float | None = None,
     target_travel_m: float | None = None,
-    short_hop_ttl_s: float = 13.5,
+    short_hop_ttl_s: float | None = None,
+    patrol_config: StreetPatrolConfig | None = None,
 ) -> Phase5EmbodiedLiveRunner:
-    """构建带阶梯对冲 S1 快选、`direction12` 动作集与 VLM OCR 的街区闭环运行器。"""
+    """构建带阶梯对冲 S1 快选、`direction12` 动作集与统一配置的街区闭环运行器。"""
+    cfg = patrol_config if patrol_config is not None else load_street_patrol_config()
+    eff_max_hedges = int(cfg.fast_brain.max_hedges if max_hedges is None else max_hedges)
+    eff_stagger_ms = float(cfg.fast_brain.stagger_ms if stagger_ms is None else stagger_ms)
+    eff_step_timeout_s = float(cfg.motion.step_timeout_s if step_timeout_s is None else step_timeout_s)
+    eff_preempt_cd = float(
+        cfg.fast_brain.preemption_cooldown_s if preemption_cooldown_s is None else preemption_cooldown_s
+    )
+    eff_preempt_hits = int(
+        cfg.fast_brain.preemption_min_hits if preemption_min_hits is None else preemption_min_hits
+    )
+    eff_fast_hz = float(cfg.fast_brain.hz if fast_selector_hz is None else fast_selector_hz)
+    eff_curator_cd = float(
+        cfg.perception_and_curator.curator_cooldown_s if curator_cooldown_s is None else curator_cooldown_s
+    )
+    eff_target_travel_m = cfg.target_travel_m if target_travel_m is None else target_travel_m
+    eff_short_hop_ttl_s = float(cfg.motion.short_hop_ttl_s if short_hop_ttl_s is None else short_hop_ttl_s)
+
     run_dir = Path(native_run_dir).resolve()
     preset_model = str(PROVIDER_PRESETS.get(provider, {}).get("default_model", "deepseek-flash"))
 
     planner_extra, planner_to, planner_max_tokens = resolve_thinking_options(
         planner_model or preset_model,
         "disabled",
-        base_timeout_s=15.0,
-        base_max_tokens=560,
+        base_timeout_s=cfg.slow_brain.timeout_s,
+        base_max_tokens=cfg.slow_brain.max_tokens,
     )
     ocr_extra, ocr_to, ocr_max_tokens = resolve_thinking_options(
         sentinel_model or preset_model,
@@ -163,8 +178,8 @@ def build_hedged_street_runner(
     sentinel_extra, _sentinel_to, _sentinel_max_tokens = resolve_thinking_options(
         sentinel_model or preset_model,
         "disabled",
-        base_timeout_s=_SENTINEL_TIMEOUT_S,
-        base_max_tokens=128,
+        base_timeout_s=cfg.fast_brain.timeout_s,
+        base_max_tokens=cfg.fast_brain.max_tokens,
     )
 
     planner_cfg = LlmClientConfig(
@@ -172,7 +187,7 @@ def build_hedged_street_runner(
         model=planner_model,
         timeout_s=planner_to,
         max_tokens=planner_max_tokens,
-        temperature=0.1,
+        temperature=cfg.slow_brain.temperature,
         supports_vision=True,
         stream=True,
         extra_body=planner_extra,
@@ -190,9 +205,9 @@ def build_hedged_street_runner(
     sentinel_cfg = LlmClientConfig(
         provider=provider,
         model=sentinel_model,
-        timeout_s=_SENTINEL_TIMEOUT_S,
-        max_tokens=128,
-        temperature=0.1,
+        timeout_s=cfg.fast_brain.timeout_s,
+        max_tokens=cfg.fast_brain.max_tokens,
+        temperature=cfg.fast_brain.temperature,
         supports_vision=True,
         stream=True,
         extra_body=sentinel_extra,
@@ -215,11 +230,11 @@ def build_hedged_street_runner(
     request_fn, close_slots = _build_hedged_slot_request_fn(sentinel_cfg, sentinel_roots)
     dispatcher = HedgedFastDispatcher(
         config=HedgedDispatchConfig(
-            stagger_ms=float(stagger_ms),
-            max_hedges=int(max_hedges),
+            stagger_ms=eff_stagger_ms,
+            max_hedges=eff_max_hedges,
             disable_thinking=True,
-            timeout_s=_SENTINEL_TIMEOUT_S,
-            max_tokens=128,
+            timeout_s=cfg.fast_brain.timeout_s,
+            max_tokens=cfg.fast_brain.max_tokens,
         ),
         request_fn=request_fn,
     )
@@ -239,7 +254,7 @@ def build_hedged_street_runner(
         pose_source=pose_source,
         provider=provider,
         model=sentinel_model,
-        cooldown_s=curator_cooldown_s,
+        cooldown_s=eff_curator_cd,
     )
     runner = Phase5EmbodiedLiveRunner(
         run_dir,
@@ -248,31 +263,33 @@ def build_hedged_street_runner(
         ocr_backend=ocr_backend,
         target_label=target_label,
         pose_source=pose_source,
-        step_timeout_s=step_timeout_s,
-        fast_selector_hz=fast_selector_hz,
+        step_timeout_s=eff_step_timeout_s,
+        fast_selector_hz=eff_fast_hz,
         run_yield_drill=False,
         stop_on_exit=True,
         enable_fast_preemption=True,
-        preemption_cooldown_s=preemption_cooldown_s,
-        preemption_min_hits=preemption_min_hits,
+        preemption_cooldown_s=eff_preempt_cd,
+        preemption_min_hits=eff_preempt_hits,
         opening_scan=opening_scan,
         hedged_dispatcher=dispatcher,
         fast_action_schema="direction12",
-        target_travel_m=target_travel_m,
+        target_travel_m=eff_target_travel_m,
         backend_curator=backend_curator,
-        inline_step_ocr=False,
-        short_hop_ttl_s=short_hop_ttl_s,
+        max_subgoal_preempt_resumes=cfg.fast_brain.max_subgoal_preempt_resumes,
+        inline_step_ocr=cfg.slow_brain.inline_step_ocr,
+        short_hop_ttl_s=eff_short_hop_ttl_s,
+        patrol_config=cfg,
     )
     if runner.bridge.fast_probe is not None:
-        runner.bridge.fast_probe.stuck_watch_s = 3.5
-        runner.bridge.fast_probe.stuck_escalate_s = 6.5
+        runner.bridge.fast_probe.stuck_watch_s = cfg.perception_and_curator.stuck_watch_s
+        runner.bridge.fast_probe.stuck_escalate_s = cfg.perception_and_curator.stuck_escalate_s
     return runner
 
 
 def _wait_for_fresh_pose(
     capture_dir: Path,
     *,
-    timeout_s: float = _DEFAULT_POSE_WAIT_S,
+    timeout_s: float = 55.0,
 ) -> tuple[str, float] | None:
     """轮询邮箱观测直到出现新鲜且有限的 3D 位姿，返回 `(pose_source, sim_s)`。"""
     mailbox = waypoint_mailbox.mailbox_for(capture_dir)
@@ -334,7 +351,7 @@ def run_single_prompt_street_episode(
     task_instruction: str,
     domain: int,
     seconds: int | None,
-    speed: float,
+    speed: float | None = None,
     scan_prefix: Path,
     lio_prefix: Path,
     urbanverse: Path | None = None,
@@ -348,13 +365,14 @@ def run_single_prompt_street_episode(
     imu_profile: Path | None = None,
     operator_resolution_m: float | None = None,
     isaac_root: Path | None = None,
-    max_steps: int = 5,
+    max_steps: int | None = None,
     opening_scan: bool = False,
     provider: str = "deepseek_official",
     planner_model: str | None = None,
     sentinel_model: str | None = None,
-    max_hedges: int = 2,
-    stagger_ms: float = 100.0,
+    max_hedges: int | None = None,
+    stagger_ms: float | None = None,
+    agent_config: str | Path | None = None,
 ) -> dict[str, Any]:
     """启动原生街区/医院仿真并挂载单指令 S0/S1/S2 具身智能体完成闭环。"""
     from embodied_navigation.simulation.street import native
@@ -364,24 +382,22 @@ def run_single_prompt_street_episode(
         if seconds is not None
         else (_resolve_living_seconds(living) if living else 150)
     )
-    eff_operator_res = operator_resolution_m
-    eff_lio_threads = lio_threads
+    overrides: dict[str, Any] = {
+        "motion": {"speed_mps": speed, "max_steps": max_steps},
+        "fast_brain": {"max_hedges": max_hedges, "stagger_ms": stagger_ms},
+        "simulation": {
+            "operator_resolution_m": operator_resolution_m,
+            "lio_threads": lio_threads,
+        },
+    }
+    cfg = load_street_patrol_config(living=living, overlay_path=agent_config, overrides=overrides)
+    eff_operator_res = cfg.simulation.operator_resolution_m
+    eff_lio_threads = cfg.simulation.lio_threads
     eff_imu_profile = imu_profile
-    eff_curator_cooldown_s = 6.0
-    eff_step_timeout_s = 55.0
-    eff_target_travel_m: float | None = None
-    if living:
-        if eff_operator_res is None:
-            eff_operator_res = 0.12
-        if eff_lio_threads is None:
-            eff_lio_threads = 1
-        if eff_imu_profile is None:
-            default_bias = project_root() / "configs/simulation/street/estimate_bias.json"
-            if default_bias.is_file():
-                eff_imu_profile = default_bias
-        eff_curator_cooldown_s = 2.4
-        eff_step_timeout_s = 26.0
-        eff_target_travel_m = _LIVING_TARGET_TRAVEL_M.get(living, 30.0)
+    if eff_imu_profile is None and cfg.simulation.imu_profile_relpath:
+        candidate = project_root() / cfg.simulation.imu_profile_relpath
+        if candidate.is_file():
+            eff_imu_profile = candidate
 
     episode_holder: dict[str, Any] = {}
 
@@ -390,15 +406,18 @@ def run_single_prompt_street_episode(
         episode_dir = native_run_dir.parent
         episode_holder["episode_dir"] = str(episode_dir)
         summary_path = episode_dir / "embodied_agent_summary.json"
+        frozen_path = freeze_street_patrol_config(cfg, episode_dir / "agent_config_frozen.json")
         summary: dict[str, Any] = {
             "task_instruction": task_instruction,
             "episode_dir": str(episode_dir),
+            "frozen_config_path": str(frozen_path),
+            "agent_config": cfg.to_dict(),
             "ok": False,
         }
         pose_source = "livo_post_vio"
         stop_sent_by_runner = False
         try:
-            ready = _wait_for_fresh_pose(capture_dir, timeout_s=_DEFAULT_POSE_WAIT_S)
+            ready = _wait_for_fresh_pose(capture_dir, timeout_s=cfg.motion.pose_wait_timeout_s)
             if ready is None:
                 summary["error"] = "pose_unavailable_timeout"
                 return summary
@@ -412,14 +431,10 @@ def run_single_prompt_street_episode(
                 planner_model=planner_model,
                 sentinel_model=sentinel_model,
                 pose_source=pose_source,
-                max_hedges=max_hedges,
-                stagger_ms=stagger_ms,
-                step_timeout_s=eff_step_timeout_s,
                 opening_scan=opening_scan,
-                curator_cooldown_s=eff_curator_cooldown_s,
-                target_travel_m=eff_target_travel_m,
+                patrol_config=cfg,
             )
-            agent_report = runner.run(max_steps=max_steps)
+            agent_report = runner.run(max_steps=cfg.motion.max_steps)
             stop_sent_by_runner = True
             summary.update(
                 {
@@ -467,7 +482,7 @@ def run_single_prompt_street_episode(
     ok = native.run_go2(
         domain=domain,
         seconds=eff_seconds,
-        speed=speed,
+        speed=cfg.motion.speed_mps,
         scan_prefix=scan_prefix,
         lio_prefix=lio_prefix,
         urbanverse=urbanverse,

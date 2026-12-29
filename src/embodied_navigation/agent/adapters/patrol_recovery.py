@@ -302,12 +302,15 @@ def run_panoramic_scan_helper(
     if (not getattr(runner, "_last_turning_circle_safe", True)) or min_sec < 0.58:
         did_sidestep = _sidestep_toward_open_sector(runner, run_id)
 
+    cfg = getattr(runner, "patrol_config", None)
+    yaw_ttl = float(cfg.motion.yaw_scan_ttl_s) if cfg is not None else 45.0
+    yaw_retry_ttl = float(cfg.motion.yaw_scan_retry_ttl_s) if cfg is not None else 40.0
     for _ in range(steps):
         runner._action_epoch += 1
         req = waypoint_mailbox.submit(
             runner.mailbox,
             action="yaw",
-            ttl_s=45.0,
+            ttl_s=yaw_ttl,
             pose_source=runner.pose_source,
             run_id=run_id,
             extra={"delta_yaw_rad": math.radians(step_deg), "action_epoch": runner._action_epoch},
@@ -315,7 +318,7 @@ def run_panoramic_scan_helper(
         res = runner._wait_for_action(
             int(req["seq"]),
             run_id,
-            timeout_s=48.0,
+            timeout_s=yaw_ttl + 3.0,
             pump_fast_selector=True,
             allow_preemption=False,
         )
@@ -328,7 +331,7 @@ def run_panoramic_scan_helper(
                 r_req = waypoint_mailbox.submit(
                     runner.mailbox,
                     action="yaw",
-                    ttl_s=40.0,
+                    ttl_s=yaw_retry_ttl,
                     pose_source=runner.pose_source,
                     run_id=run_id,
                     extra={"delta_yaw_rad": math.radians(retry_deg), "action_epoch": runner._action_epoch},
@@ -336,7 +339,7 @@ def run_panoramic_scan_helper(
                 r_res = runner._wait_for_action(
                     int(r_req["seq"]),
                     run_id,
-                    timeout_s=43.0,
+                    timeout_s=yaw_retry_ttl + 3.0,
                     pump_fast_selector=False,
                     allow_preemption=False,
                 )
@@ -523,13 +526,36 @@ def filter_exploration_candidates_helper(
     """统一标记黑名单并优先保留远离近期轨迹的未访问前沿，避免单层与双层探索反复卡死旧目标。"""
     if not candidates:
         return candidates
+    cfg = getattr(runner, "patrol_config", None)
+    heading_bonus = float(cfg.slow_brain.forward_heading_bonus) if cfg is not None else 1.0
+    yaw_raw = getattr(runner, "_latest_yaw_rad", None)
+    has_yaw = (
+        isinstance(yaw_raw, (int, float))
+        and not isinstance(yaw_raw, bool)
+        and math.isfinite(float(yaw_raw))
+    )
     active_bl = {k for k, exp in runner._blacklist.items() if exp >= step}
     annotated: list[dict[str, Any]] = []
     for cand in candidates:
         item = dict(cand)
         item["blacklisted"] = str(item.get("id", "")) in active_bl
+        if has_yaw:
+            goal = item.get("goal_xyz_m") or [*item.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
+            if len(goal) >= 2:
+                ang = math.atan2(float(goal[1]) - float(robot_xyz[1]), float(goal[0]) - float(robot_xyz[0]))
+                item["heading_err_deg"] = round(abs(math.degrees(wrap_angle(ang - float(yaw_raw)))), 1)
         annotated.append(item)
     if not active_bl and len(runner._visited_xyz) < 2 and not runner.two_floor_explore:
+        if has_yaw and heading_bonus > 0.0:
+            annotated.sort(
+                key=lambda c: (
+                    0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 12.0) else 1,
+                    0
+                    if float(c.get("heading_err_deg", 180.0)) <= 65.0
+                    else (1 if float(c.get("heading_err_deg", 180.0)) <= 115.0 else 2),
+                    -int(c.get("frontier_cells", 0) or 0),
+                )
+            )
         return annotated
 
     non_bl = [c for c in annotated if not c["blacklisted"]]
@@ -546,7 +572,14 @@ def filter_exploration_candidates_helper(
     pool_out = fresh if fresh else pool
     pool_out.sort(
         key=lambda c: (
-            0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 8.5) else 1,
+            0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 12.0) else 1,
+            (
+                0
+                if float(c.get("heading_err_deg", 180.0)) <= 65.0
+                else (1 if float(c.get("heading_err_deg", 180.0)) <= 115.0 else 2)
+            )
+            if (has_yaw and heading_bonus > 0.0)
+            else 0,
             -int(c.get("frontier_cells", 0) or 0),
         )
     )

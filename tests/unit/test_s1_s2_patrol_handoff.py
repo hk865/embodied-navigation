@@ -34,7 +34,12 @@ from embodied_navigation.agent.adapters.living_patrol_exam import (
 )
 from embodied_navigation.agent.adapters.patrol_recovery import (
     execute_patrol_self_recovery,
+    filter_exploration_candidates_helper,
     run_panoramic_scan_helper,
+)
+from embodied_navigation.agent.adapters.street_patrol_config import (
+    freeze_street_patrol_config,
+    load_street_patrol_config,
 )
 from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     S1SubgoalKeyframeBuffer,
@@ -851,6 +856,164 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["forward"], 0.0)
         self.assertLess(calls[0]["yaw_rate"], 0.0)
+
+    def test_street_patrol_config_merges_base_living_overlay_cli_and_freezes(self) -> None:
+        base_cfg = load_street_patrol_config()
+        self.assertEqual(base_cfg.motion.speed_mps, 0.50)
+        self.assertEqual(base_cfg.motion.step_timeout_s, 120.0)
+
+        living_cfg = load_street_patrol_config(living="living_patrol_full_loop")
+        self.assertEqual(living_cfg.motion.speed_mps, 0.85)
+        self.assertEqual(living_cfg.motion.max_steps, 24)
+        self.assertEqual(living_cfg.motion.step_timeout_s, 120.0)
+        self.assertEqual(living_cfg.target_travel_m, 55.0)
+        self.assertEqual(living_cfg.perception_and_curator.curator_cooldown_s, 2.4)
+        self.assertEqual(living_cfg.simulation.operator_resolution_m, 0.12)
+        self.assertEqual(living_cfg.simulation.lio_threads, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ov_path = Path(tmp) / "overlay.json"
+            ov_path.write_text(
+                json.dumps({"motion": {"step_timeout_s": 140.0, "speed_mps": 0.72}}),
+                encoding="utf-8",
+            )
+            merged = load_street_patrol_config(
+                living="living_patrol_full_loop",
+                overlay_path=ov_path,
+                overrides={"motion": {"speed_mps": 0.90, "max_steps": None}},
+            )
+            self.assertEqual(merged.motion.step_timeout_s, 140.0)
+            self.assertEqual(merged.motion.speed_mps, 0.90)
+            self.assertEqual(merged.motion.max_steps, 24)
+
+            frozen = freeze_street_patrol_config(merged, Path(tmp) / "agent_config_frozen.json")
+            loaded = json.loads(frozen.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["motion"]["speed_mps"], 0.90)
+            self.assertEqual(loaded["living_profile"], "living_patrol_full_loop")
+
+            bad_ov = Path(tmp) / "bad.json"
+            bad_ov.write_text(json.dumps({"motion": {"speed_mps": 1.8}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_street_patrol_config(overlay_path=bad_ov)
+
+    def test_s1_arbitration_ignores_non_closing_rear_track_but_keeps_closing_rear_track(self) -> None:
+        open_grid = _make_open_grid()
+        feas_open = compute_action_feasibility(open_grid, (), (0.0, 0.0, 0.0), 0.0, turning_circle_safe=True)
+        v_right = FastSelectorVerdict(
+            playbook_id="YIELD_RIGHT",
+            risk=2,
+            direction_act="DIAG_RIGHT",
+            pace="cautious",
+            reason_code="FWD blocked by parked car",
+            frame_seq=1,
+        )
+        out_rear_static, tag_rear_static = arbitrate_s1_verdict_for_inner_loop(
+            v_right,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T29", "dist_m": 2.2, "bearing_deg": 135.0, "closing": False, "ttc_s": None}],
+            action_feasibility=feas_open,
+        )
+        self.assertEqual(tag_rear_static, "suppressed_false_static_hold")
+        self.assertEqual(out_rear_static.direction_act, "CONT")
+
+        out_rear_closing, tag_rear_closing = arbitrate_s1_verdict_for_inner_loop(
+            v_right,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T30", "dist_m": 2.5, "bearing_deg": 135.0, "closing": True, "ttc_s": 1.8}],
+            action_feasibility=feas_open,
+        )
+        self.assertEqual(tag_rear_closing, "passthrough")
+        self.assertEqual(out_rear_closing.direction_act, "DIAG_RIGHT")
+
+    def test_filter_exploration_candidates_prefers_forward_heading_frontiers(self) -> None:
+        class _FakeRunner:
+            _blacklist: dict[str, int] = {}
+            _visited_xyz: list[list[float]] = []
+            two_floor_explore = False
+            _latest_yaw_rad = 0.0
+            patrol_config = load_street_patrol_config()
+
+        cands = [
+            {"id": "BACK_BIG", "goal_xyz_m": [-5.0, 0.0, 0.0], "dist_m": 5.0, "frontier_cells": 200},
+            {"id": "FWD_OK", "goal_xyz_m": [5.0, 0.8, 0.0], "dist_m": 5.1, "frontier_cells": 40},
+        ]
+        ordered = filter_exploration_candidates_helper(_FakeRunner(), cands, [0.0, 0.0, 0.0], 1)
+        self.assertEqual(ordered[0]["id"], "FWD_OK")
+        self.assertLess(ordered[0]["heading_err_deg"], 15.0)
+        self.assertGreater(ordered[1]["heading_err_deg"], 160.0)
+
+    def test_progressed_timeout_skips_blacklist_and_stuck_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+            rgb_path = run_dir / "rgb.jpg"
+            Image.new("RGB", (64, 48), (100, 110, 120)).save(rgb_path)
+            planner = _StubPlanner(
+                decisions=[
+                    TaskDecision(action="goto_candidate", target_id="F1", reason="forward"),
+                    TaskDecision(action="stop_claim", reason="done"),
+                ]
+            )
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol",
+                planner=planner,  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                step_timeout_s=1.0,
+                patrol_config=load_street_patrol_config(),
+                snapshot_fn=lambda _tag: {
+                    "products": {
+                        "rgb": str(rgb_path),
+                        "height_charts": [{"z_center_m": 0.0, "candidates": [{"id": "F1", "xy": [10.0, 0.0], "z": 0.0}]}],
+                    }
+                },
+            )
+            stop_evt = threading.Event()
+            seen_actions: list[str] = []
+
+            def _responder() -> None:
+                moved = False
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.01)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            act = str(req.get("action"))
+                            seen_actions.append(act)
+                            if act == "goto" and not moved:
+                                # 模拟航段在超时期内持续前进 2.5m 但尚未抵达终点
+                                moved = True
+                                (mailbox / "observation.json").write_text(
+                                    json.dumps(
+                                        {
+                                            "run_id": run_id,
+                                            "sim_s": 25.0,
+                                            "poses": {"backend_corrected": {"position_xyz_m": [2.5, 0.0, 0.0], "yaw_rad": 0.0}},
+                                        }
+                                    ),
+                                    encoding="utf-8",
+                                )
+                    time.sleep(0.01)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                report = runner.run(max_steps=2)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+            self.assertEqual(seen_actions, ["goto"])
+            self.assertNotIn("F1", runner._blacklist)
+            self.assertEqual(report["steps"][0]["exec"]["status"], "progressed")
 
 
 if __name__ == "__main__":

@@ -317,6 +317,8 @@ def arbitrate_s1_verdict_for_inner_loop(
     dynamic_tracks_body: Sequence[Mapping[str, Any]],
     action_feasibility: Mapping[str, Mapping[str, Any]],
     consecutive_stationary_holds: int = 0,
+    nearby_track_dist_m: float = 2.40,
+    nearby_track_max_bearing_deg: float = 100.0,
 ) -> tuple[FastSelectorVerdict, str]:
     """区分动态逼近冲突与静止阻挡/静态墙误报，避免 S1 在静止场景反复 `HOLD`/绕行打断主路径。"""
     del consecutive_stationary_holds
@@ -349,9 +351,11 @@ def arbitrate_s1_verdict_for_inner_loop(
         ttc_ok = (ttc_raw is None) or (_is_finite_num(ttc_raw) and float(ttc_raw) <= 3.0)
         if (closing and ttc_ok and dist_m <= 4.0) or (dist_m <= 1.25 and rel_spd >= 0.12):
             has_closing_conflict = True
-        if dist_m <= 2.40 or (closing and dist_m <= 4.0):
-            has_any_nearby_track = True
         bear_deg = float(tr["bearing_deg"]) if _is_finite_num(tr.get("bearing_deg")) else 99.0
+        if (dist_m <= float(nearby_track_dist_m) and abs(bear_deg) <= float(nearby_track_max_bearing_deg)) or (
+            closing and dist_m <= 4.0
+        ):
+            has_any_nearby_track = True
         if abs(bear_deg) <= 32.0 and dist_m <= 1.95:
             fwd_stationary_bearings.append(bear_deg)
     has_forward_stationary_track = bool(fwd_stationary_bearings)
@@ -1174,6 +1178,8 @@ def handle_s1_verdict_side_effects(
     action_feasibility: Mapping[str, Mapping[str, Any]],
     measured_points_xyz: np.ndarray | None,
     static_grid: StaticFloorGrid | None,
+    nearby_track_dist_m: float = 2.40,
+    nearby_track_max_bearing_deg: float = 100.0,
 ) -> tuple[FastSelectorVerdict, str]:
     """统一执行 S1 内环仲裁、沿途关键帧采样与 4D 台账折叠/策展器提示。"""
     arb_verdict = verdict
@@ -1184,6 +1190,8 @@ def handle_s1_verdict_side_effects(
             active_goto=active_goto,
             dynamic_tracks_body=dynamic_tracks_body,
             action_feasibility=action_feasibility,
+            nearby_track_dist_m=nearby_track_dist_m,
+            nearby_track_max_bearing_deg=nearby_track_max_bearing_deg,
         )
     if pose_now is not None:
         ev_xyz = estimate_target_event_xyz(

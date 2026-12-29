@@ -243,6 +243,7 @@ class Phase5EmbodiedLiveRunner:
         max_subgoal_preempt_resumes: int = 4,
         inline_step_ocr: bool = True,
         short_hop_ttl_s: float = 4.5,
+        patrol_config: Any = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.capture_dir = self.run_dir / "capture"
@@ -294,8 +295,12 @@ class Phase5EmbodiedLiveRunner:
         self.curation_ledger = FourDCurationLedger(
             recent_lidar_support_fn=self._check_recent_static_support
         )
+        self.patrol_config = patrol_config
+        self._latest_yaw_rad: float | None = None
+        pc = patrol_config
         self.slow_session = AppendOnlySlowBrainSession(
-            system_prompt=str(getattr(planner, "system_prompt", "") or "")
+            system_prompt=str(getattr(planner, "system_prompt", "") or ""),
+            compaction_threshold_tokens=(pc.slow_brain.compaction_threshold_tokens if pc else 96000),
         )
         self.resume_subgoal_on_preempt = (
             bool(resume_subgoal_on_preempt)
@@ -304,7 +309,12 @@ class Phase5EmbodiedLiveRunner:
         )
         self.max_subgoal_preempt_resumes = max(0, int(max_subgoal_preempt_resumes))
         self.inline_step_ocr = bool(inline_step_ocr)
-        self._s1_keyframe_buf = S1SubgoalKeyframeBuffer(self.frames_dir)
+        self._s1_keyframe_buf = S1SubgoalKeyframeBuffer(
+            self.frames_dir,
+            max_keyframes=(pc.fast_brain.max_keyframes if pc else 4),
+            baseline_dist_m=(pc.fast_brain.keyframe_baseline_dist_m if pc else 3.2),
+            baseline_yaw_deg=(pc.fast_brain.keyframe_baseline_yaw_deg if pc else 60.0),
+        )
         self._inner_loop_resumes = 0
         self._consecutive_boxed_holds = 0
         self._last_measured_pts: np.ndarray | None = None
@@ -1178,6 +1188,8 @@ class Phase5EmbodiedLiveRunner:
                 action_feasibility=self._latest_action_feasibility,
                 measured_points_xyz=self._last_measured_pts,
                 static_grid=self._latest_static_grid,
+                nearby_track_dist_m=(self.patrol_config.fast_brain.nearby_track_dist_m if self.patrol_config else 2.4),
+                nearby_track_max_bearing_deg=(self.patrol_config.fast_brain.nearby_track_max_bearing_deg if self.patrol_config else 100.0),
             )
             if arb_tag == "suppressed_false_static_hold":
                 self._consec_preempt_hits = 0
@@ -1352,7 +1364,16 @@ class Phase5EmbodiedLiveRunner:
             recent_pts = all_pts[all_stamps >= (pts_stamp_ns - 600_000_000)]
         else:
             recent_pts = np.zeros((0, 3), dtype=np.float64)
-        grid = sanitize_static_grid_with_live_points(raw_grid, all_pts, all_stamps, robot_xyz=robot_xyz)
+        pc = self.patrol_config
+        grid = sanitize_static_grid_with_live_points(
+            raw_grid,
+            all_pts,
+            all_stamps,
+            robot_xyz=robot_xyz,
+            recent_window_s=(pc.perception_and_curator.scrub_recent_window_s if pc else 1.8),
+            max_scrub_radius_m=(pc.perception_and_curator.scrub_max_radius_m if pc else 6.0),
+            near_blind_radius_m=(pc.perception_and_curator.near_blind_radius_m if pc else 1.65),
+        )
         self._latest_static_grid = grid
         self._last_measured_pts = recent_pts
         stamp_s = (pts_stamp_ns / 1e9) if pts_stamp_ns is not None else (stamp_ns / 1e9)
@@ -1654,6 +1675,7 @@ class Phase5EmbodiedLiveRunner:
                     if idle_preempt is not None:
                         last_feedback = f"idle_avoid:{idle_preempt.get('playbook_id')}:{idle_preempt.get('reason')}"
                         continue
+                self._latest_yaw_rad = yaw_rad
                 candidates = self._filter_exploration_candidates(raw_candidates, robot_xyz, step)
                 if reached_floor2 and not candidates and self._floor2_entry_xyz is not None:
                     offsets = (
@@ -1928,8 +1950,13 @@ class Phase5EmbodiedLiveRunner:
                     self._current_robot_state = "IDLE_NO_GOAL"
                     self._current_goal_xyz = None
                     self.slow_session.update_intent_context(clear_goal=True)
+                    end_pair = _extract_pose(waypoint_mailbox.read_observation(self.mailbox), self.pose_source)
+                    leg_disp = math.dist(robot_xyz[:2], end_pair[0][:2]) if end_pair else 0.0
+                    min_prog = self.patrol_config.motion.progress_min_disp_m if self.patrol_config else 0.60
                     if res.get("success"):
                         reached_goals += 1
+                    elif res.get("status") == "timeout" and leg_disp >= min_prog:
+                        res = dict(res, status="progressed", reason=f"progressed_{leg_disp:.2f}m")
                     elif not res.get("preempted"):
                         if goto_label != "XYZ":
                             self._blacklist[goto_label] = step + 3
