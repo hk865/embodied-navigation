@@ -1,6 +1,19 @@
 # 开发路线图（ROADMAP）
 
-> 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
+> 2026-12-29。固定集成基线已更新为 `main @ 20019d7`（已包含四阶段正交重构与纯提醒去门禁 `2e44f0b`；远端 `origin/main` 仍为 `16864a6`，领先 +278 提交，待用户推送）。12-13 之后的前沿研发集中在下表「2026-12-29 活跃主线与三批合入路线」；2026-12-11 节点记录保留供追溯。
+
+## 2026-12-29 活跃主线与三批合入路线
+
+2026-12-29 已完成全量分支与 worktree 清点归档（30 条本地分支收敛至 9 条、19 个 worktree 收敛至 9 个，新建 6 个 `archive/20261229-*` 附注标签；详表见 [TASKS.md](TASKS.md)）。当前未入 `main` 的活跃前沿分支及建议分批合入顺序：
+
+| 批次 / 方向 | 分支 | HEAD SHA | 相对 `main` | 职责与当前进度 |
+| --- | --- | --- | --- | --- |
+| 批次 1（SLAM 中端底座） | `feat/slam-wave3-integration` | `d1089d6` | `+24` | Wave 1–3 中端动态地图、动态 Track 与 M3DGR Dynamic02 五臂盲验报告（已被 `exp/embodied-street-joint-e2e` 包含，可先独立合入 `main`） |
+| 批次 1 配套（文档蓝图） | `docs/slam-three-tier-blueprint` | `69e8ee1` | `+2` | 三层 SLAM 架构蓝图与接口对话纯文档分支 |
+| 批次 2（活体街区仿真） | `exp/street-game-simulation` | `e950f74` | `+216` | Codex 活体街区仿真与人群事件评测引擎（已被 `exp/embodied-street-joint-e2e` 包含） |
+| 批次 3（全栈联调总头） | `exp/embodied-street-joint-e2e` | `5338e16` | `+282` | S0/S1/S2 快速具身 Harness、后台策展节流背压与 L1–L3 活体街区联调（`275/275` 离线单测通过；L1 安全全绿 `56.61m`，L2 倾覆消除与问答回升 `40%`，L3 覆盖率 `21.52%`；待解决 L2 绕车碰撞与收敛报告后收口） |
+| 并行研究线（Wave 2B/2C/2D） | `exp/slam-multiview-visual-surfaces` / `exp/slam-midterm-ba-frontend-feedback` / `exp/slam-degeneracy-guard-and-selection` | `95acece` / `d15b26b` / `01e8597` | `+32` / `+10` / `+5` | 多视角视觉连续面、中端 BA 前端反馈与连续谱退化阻尼独立研究头（均未并入全栈总头） |
+| 保留待核（Codex 修复线） | `fix/midterm-surface-lifecycle` | `9199867` | `+7` | Codex worktree 内的中端面元生命周期修复（已被 `exp/embodied-street-joint-e2e` 包含） |
 
 本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → [全分支架构图谱](../architecture/README.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)、[ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
@@ -104,7 +117,7 @@
 - 完成独立审阅与逐行 diff 复核；学术结果满足上述红线，性能结果有同输入基准与数值等价。
 - 更新 [README.md](../../README.md)、本文件与 [TASKS.md](TASKS.md)，把已合入能力与仍在研能力分开；由用户执行合并、tag 发布、删除和推送。
 
-## 3. 分支归属与状态（2026-12-11）
+## 3. 分支归属与状态（2026-12-11 历史快照；现行活跃头见页首）
 
 2026-12-11 在工作树核对：本地 `main @ 03189e4`（本地远端跟踪引用 `origin/main @ 16864a6`）已吸收原 7 大主线模块与首批 Agent 记忆修复（含 `a1f888e + 3a14185 + ed5196c`，早期 `SharedHabitatSceneHost` 已在 `main`），`git branch --merged main`（排除 `main`）共 25 条已合入本地指针待用户归档退役；当前唯一快进候选为 `refactor/orthogonal-core-and-perf @ 2e44f0b`（基于 `feat/soft-confirmation-stop-gate @ 774eb76` 推进 Wave 0–3 正交重构、Py3.9 兼容修复与彻底退役停前门禁，领先 `main` 22 提交）。
 

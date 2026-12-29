@@ -1,6 +1,44 @@
 # 活体任务板（TASKS）
 
-> 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
+> 2026-12-29。固定集成基线已更新为 `main @ 20019d7`（已包含 `refactor/orthogonal-core-and-perf @ 2e44f0b`；远端 `origin/main` 仍为 `16864a6`，领先 +278 提交，待用户推送）。以下新增「2026-12-29 分支清点与归档台账」，12-11 及以前台账保留追溯。
+
+## 2026-12-29 分支清点与归档台账
+
+本次本地整理将本地分支从 **30 条收敛至 9 条**（另有本纯文档分支 `docs/branch-hygiene-and-doc-index`）、worktree 从 **19 个收敛至 9 个**，并清理了 `experiments/slam-baselines-benchmark/__pycache__/`；未执行 `git push`，未改动 `main` 或 `~/.codex/worktrees/` 下的 Codex worktree。
+
+### 保留的本地分支（9 条 + 本文档分支）
+
+| 分支 | HEAD SHA | 相对 `main` | 状态与后续动作 |
+| --- | --- | --- | --- |
+| `main` | `20019d7` | 基线 | 官方固定集成基线，待用户推送至 `origin/main` |
+| `exp/embodied-street-joint-e2e` | `5338e16` | `+282` | 全栈 S0/S1/S2 + 活体街区联调前沿头（建议推远端备份） |
+| `exp/street-game-simulation` | `e950f74` | `+216` | Codex 活体街区仿真线（建议推远端备份） |
+| `feat/slam-wave3-integration` | `d1089d6` | `+24` | 纯 SLAM Wave 1–3 底座（建议作为批次 1 先合入 `main`） |
+| `exp/slam-multiview-visual-surfaces` | `95acece` | `+32` | Wave 2B 独立研究头（建议推远端备份） |
+| `exp/slam-midterm-ba-frontend-feedback` | `d15b26b` | `+10` | Wave 2C 独立研究头（建议推远端备份） |
+| `exp/slam-degeneracy-guard-and-selection` | `01e8597` | `+5` | Wave 2D 独立研究头（建议推远端备份） |
+| `docs/slam-three-tier-blueprint` | `69e8ee1` | `+2` | 三层 SLAM 架构蓝图文档分支（待整理合入后清理） |
+| `fix/midterm-surface-lifecycle` | `9199867` | `+7` | Codex 保留 worktree（已被全栈总头包含，待 Codex 停用后清理） |
+
+### 新建附注归档标签（6 个）与已删除历史分支（11 条）
+
+- `archive/20261229-b1-b3-b4-overaudited` -> `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef`（已删分支）
+- `archive/20261229-gaussian-surface-reconstruction` -> `exp/gaussian-surface-reconstruction @ f9703e7`（已删分支，同时祖先覆盖已删的 `feat/degeneracy-adaptive-slam @ 9a4b8e3`、`feat/layout-topology-agent-tools @ 2a54997`、`feat/map-derived-planning @ 1624f95`、`feat/verified-map-core @ 2893b73`）
+- `archive/20261229-multiview-surface-refinement` -> `exp/multiview-surface-refinement @ 9b0e30a`（已删分支）
+- `archive/20261229-livo-backend-map-feedback` -> `exp/livo-backend-map-feedback @ 53a71e7`（已删分支，同时祖先覆盖已删的 `exp/livo-isaac-walk @ 6f01543`）
+- `archive/20261229-livo-motion-segmentation` -> `exp/livo-motion-segmentation @ 08b4814`（已删分支）
+- `archive/20261229-livo-keyframe-window` -> `exp/livo-keyframe-window @ 370a8e0`（已删分支）
+
+### 已拆除的 10 个冗余 worktree 与已删分支（均已通过 `is-ancestor exp/embodied-street-joint-e2e` 与干净树校验）
+
+`feat/embodied-v1-integration` (`52ee2a3`)、`feat/fast-embodied-agent-harness` (`907b2cc`)、`feat/agent-fast-harness` (`bc2d98a`)、`feat/semantic-memory-anchors` (`6ed1ed3`)、`feat/commonsense-tools-and-eval` (`1ec170e`)、`feat/slam-midterm-dynamic-track` (`b8bc3c8`)、`feat/slam-midterm-map-bridge` (`2e4e5f9`)、`exp/slam-adaptive-observation-window` (`b86bc50`)、`exp/slam-midterm-lidar-recall-refinement` (`e7cadb7`)、`exp/slam-midterm-dynamic-occupancy` (`8819fa5`)。
+
+### 远端 `origin/*` 待由用户清理的 23 条旧分支
+
+推送 `main @ 20019d7` 与全部 `archive/*` 标签后，以下 23 条旧远端分支均可安全删除（其中 21 条已完整并入本地 `main`，2 条已于 2026-12-19 打好 `archive/20261219-*` 标签）：
+
+- 已并入本地 `main`（21 条）：`exp/live-v4-ba-sliding-window`、`exp/proprio-joint-ekf-tight-coupling`、`exp/proprio-motion-observer-train`、`exp/recon-3d-mesh-assets`、`exp/slam-backend-stabilization`、`exp/slam-baselines-benchmark`、`exp/slam-dynamic-and-generalize`、`exp/slam-v3-combined`、`exp/slam-v4-gravity-calibration`、`exp/startup-walk-imu-bias`、`feat/4d-memory-and-embodied-loop`、`feat/4d-object-seg-tracking`、`feat/agent-habitat-benchmarks`、`feat/agent-preemptable-active-slam`、`feat/b1-b3-b4-memory-integration`、`feat/memory-hybrid-store-build`、`feat/memory-tree-graph-retrieval`、`feat/semantic-keyframe-graph`、`feat/stage1-exploration-and-backend-wiring`、`feat/v4-planar-ba-launcher-wiring`、`perf/slam-backend-cpp-icp`
+- 已于 2026-12-19 标签归档（2 条）：`feat/agent-streaming-monitor`、`feat/static-memory-streaming`
 
 ## 使用说明
 

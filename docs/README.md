@@ -1,6 +1,6 @@
 # 工程文档索引
 
-2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 四阶段重构与纯提醒实现见[架构索引](architecture/README.md)，两轮 EGL 成绩、真包与物理闭环缺口见[实测基线](plan/BASELINES.md)。下列研究方案与审查记录沿用各自日期。
+2026-12-29。固定集成基线为 `main @ 20019d7`（已吸收 `refactor/orthogonal-core-and-perf @ 2e44f0b` 四阶段正交重构与纯提醒去门禁；远端 `origin/main` 仍为 `16864a6`，待用户推送）。12-13 之后的前沿研发集中在 5 条主题分支（详见[开发路线图](plan/ROADMAP.md)与[分支清点台账](plan/TASKS.md)）；`docs/experiments/` 与 `docs/review/` 为 **2026-11 历史只读封存区**，新实验记录统一写进对应分支的 `experiments/<批次>/REPORT.md`。下列历史研究方案与审查记录沿用各自日期。
 
 ## 开发计划入口（新会话先读）
 
@@ -80,9 +80,9 @@ docs/
 
 > 当前系统边界请读 [`plan/ROADMAP.md`](plan/ROADMAP.md) 的七层表，模块职责读各目录 `README.md`；`architecture.md`/`glossary.md` 只作历史对照，其中出现的入口与模块名可能已不在本检出中。
 
-## 实验历史 `docs/experiments/`（45 文件）
+## 实验历史 `docs/experiments/`（45 文件，2026-11 历史只读封存区）
 
-规则：`docs/experiments/` 不再新增文件；下列每篇的结论、run id、计数都是**写报告时**的快照，引用前按对应 run 目录与当前源码复核。
+规则：**本目录为 2026-11 历史只读封存区，不再新增文件**；新实验过程统一写入 `experiments/<批次>/REPORT.md`。下列每篇的结论、run id、计数都是**写报告时**的快照，引用前按对应 run 目录与当前源码复核。
 
 ### DynaNav 早期阶段（2026-11-09）
 
