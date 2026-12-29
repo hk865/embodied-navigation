@@ -134,14 +134,15 @@ def build_hedged_street_runner(
     pose_source: str = "livo_post_vio",
     max_hedges: int = 2,
     stagger_ms: float = 100.0,
-    step_timeout_s: float = 55.0,
+    step_timeout_s: float = 85.0,
     opening_scan: bool = False,
-    preemption_cooldown_s: float = 2.5,
+    preemption_cooldown_s: float = 4.5,
     preemption_min_hits: int = 2,
     fast_selector_hz: float = 2.5,
     target_label: str | None = None,
     curator_cooldown_s: float = 6.0,
     target_travel_m: float | None = None,
+    short_hop_ttl_s: float = 13.5,
 ) -> Phase5EmbodiedLiveRunner:
     """构建带阶梯对冲 S1 快选、`direction12` 动作集与 VLM OCR 的街区闭环运行器。"""
     run_dir = Path(native_run_dir).resolve()
@@ -260,6 +261,7 @@ def build_hedged_street_runner(
         target_travel_m=target_travel_m,
         backend_curator=backend_curator,
         inline_step_ocr=False,
+        short_hop_ttl_s=short_hop_ttl_s,
     )
     if runner.bridge.fast_probe is not None:
         runner.bridge.fast_probe.stuck_watch_s = 3.5

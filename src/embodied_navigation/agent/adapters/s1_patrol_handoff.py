@@ -282,6 +282,34 @@ def should_trigger_urgent_s1_wakeup(verdict: FastSelectorVerdict | None) -> bool
     return int(verdict.risk) >= 3 or has_emergency_hazard_keyword(combined)
 
 
+_DYNAMIC_AGENT_KEYWORDS: tuple[str, ...] = (
+    "person",
+    "ped",
+    "human",
+    "worker",
+    "man",
+    "woman",
+    "child",
+    "kid",
+    "crowd",
+    "runner",
+    "cyclist",
+    "bike",
+    "dog",
+    "cart",
+    "stroller",
+    "npc",
+    "someone",
+    "walker",
+    "moving",
+    "approaching",
+    "crossing",
+    "行人",
+    "人员",
+    "工人",
+)
+
+
 def arbitrate_s1_verdict_for_inner_loop(
     verdict: FastSelectorVerdict,
     *,
@@ -290,7 +318,7 @@ def arbitrate_s1_verdict_for_inner_loop(
     action_feasibility: Mapping[str, Mapping[str, Any]],
     consecutive_stationary_holds: int = 0,
 ) -> tuple[FastSelectorVerdict, str]:
-    """区分动态逼近冲突与静止阻挡/静态墙误报，避免 S1 在静止场景反复 `HOLD` 死锁。"""
+    """区分动态逼近冲突与静止阻挡/静态墙误报，避免 S1 在静止场景反复 `HOLD`/绕行打断主路径。"""
     del consecutive_stationary_holds
     if not active_goto:
         return verdict, "passthrough"
@@ -298,13 +326,19 @@ def arbitrate_s1_verdict_for_inner_loop(
         verdict.signal == "ANOMALY" and is_navigation_chatter_anomaly(verdict)
     ):
         return verdict, "passthrough"
+    if verdict.direction_act in ("CONT", "FWD") or (
+        verdict.direction_act is None and verdict.playbook_id in ("CONT", "NOOP")
+    ):
+        return verdict, "passthrough"
+
     is_hold = verdict.direction_act == "HOLD" or (
         verdict.direction_act is None and verdict.playbook_id == "HOLD_WAIT"
     )
-    if not is_hold:
-        return verdict, "passthrough"
 
-    # 检查是否存在真实动态逼近冲突（closing & ttc<=3.0s 或极近移动目标）
+    # 先统一评估动态轨迹与语义动态线索，再决定 HOLD 或非 HOLD 绕行是否放行。
+    has_closing_conflict = False
+    fwd_stationary_bearings: list[float] = []
+    has_any_nearby_track = False
     for tr in dynamic_tracks_body:
         if not isinstance(tr, Mapping):
             continue
@@ -313,19 +347,45 @@ def arbitrate_s1_verdict_for_inner_loop(
         closing = bool(tr.get("closing"))
         ttc_raw = tr.get("ttc_s")
         ttc_ok = (ttc_raw is None) or (_is_finite_num(ttc_raw) and float(ttc_raw) <= 3.0)
-        if (closing and ttc_ok and dist_m <= 4.0) or (dist_m <= 1.15 and rel_spd >= 0.15):
-            return verdict, "closing_conflict_hold"
-
-    # 检查前向是否存在静止障碍跟踪簇
-    fwd_stationary_bearings: list[float] = []
-    for tr in dynamic_tracks_body:
-        if not isinstance(tr, Mapping):
-            continue
-        dist_m = float(tr["dist_m"]) if _is_finite_num(tr.get("dist_m")) else 99.0
+        if (closing and ttc_ok and dist_m <= 4.0) or (dist_m <= 1.25 and rel_spd >= 0.12):
+            has_closing_conflict = True
+        if dist_m <= 2.40 or (closing and dist_m <= 4.0):
+            has_any_nearby_track = True
         bear_deg = float(tr["bearing_deg"]) if _is_finite_num(tr.get("bearing_deg")) else 99.0
         if abs(bear_deg) <= 32.0 and dist_m <= 1.95:
             fwd_stationary_bearings.append(bear_deg)
     has_forward_stationary_track = bool(fwd_stationary_bearings)
+    combined_text = f"{verdict.signal_note or ''} {verdict.reason_code or ''}".lower()
+    mentions_dynamic_agent = any(tok in combined_text for tok in _DYNAMIC_AGENT_KEYWORDS)
+
+    if not is_hold:
+        if (
+            has_closing_conflict
+            or has_forward_stationary_track
+            or has_any_nearby_track
+            or mentions_dynamic_agent
+        ):
+            return verdict, "passthrough"
+        rewritten_cont = FastSelectorVerdict(
+            playbook_id="CONT",
+            risk=0,
+            target_id=verdict.target_id,
+            reason_code=f"keep_goto:{verdict.reason_code}"[:64],
+            action_epoch=verdict.action_epoch,
+            state_epoch=verdict.state_epoch,
+            frame_seq=verdict.frame_seq,
+            capture_time_s=verdict.capture_time_s,
+            latency_ms=verdict.latency_ms,
+            escalate=False,
+            pace=verdict.pace,
+            direction_act="CONT",
+            signal="NONE",
+            signal_note="",
+        )
+        return rewritten_cont, "suppressed_false_static_hold"
+
+    if has_closing_conflict:
+        return verdict, "closing_conflict_hold"
 
     fwd_info = action_feasibility.get("FWD") if isinstance(action_feasibility, Mapping) else None
     fwd_free = (

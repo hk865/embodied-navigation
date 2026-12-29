@@ -660,14 +660,15 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
 
     def test_live_dynamic_tracker_detects_compact_occupied_person_island_not_wall(self) -> None:
         res = 0.12
-        xs, ys = np.meshgrid(np.arange(-10, 40, dtype=np.int32), np.arange(-25, 26, dtype=np.int32))
+        xs, ys = np.meshgrid(np.arange(-10, 45, dtype=np.int32), np.arange(-25, 26, dtype=np.int32))
         ix_all = xs.ravel()
         iy_all = ys.ravel()
         code = np.zeros(ix_all.size, dtype=np.int32)
-        # 在 (2.0, 0.0) 构造 3x3（9 格）孤立行人小岛，在 y=-1.6 构造 35 格长墙
-        person_mask = (ix_all >= 16) & (ix_all <= 18) & (iy_all >= -1) & (iy_all <= 1)
+        # 在 (2.0, 0.0) 构造移动行人小岛，在 (3.5, 1.2) 构造静止路牌小岛，在 y=-1.6 构造 35 格长墙
+        person_mask = (ix_all >= 16) & (ix_all <= 21) & (iy_all >= -1) & (iy_all <= 1)
+        sign_mask = (ix_all >= 29) & (ix_all <= 30) & (iy_all >= 9) & (iy_all <= 10)
         wall_mask = (ix_all >= 0) & (ix_all <= 34) & (iy_all == -13)
-        code[person_mask | wall_mask] = 1
+        code[person_mask | sign_mask | wall_mask] = 1
         grid = StaticFloorGrid(
             ix=ix_all,
             iy=iy_all,
@@ -685,6 +686,15 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             ],
             dtype=np.float64,
         )
+        sign_pts = np.array(
+            [
+                [3.52, 1.16, 0.4],
+                [3.56, 1.20, 0.7],
+                [3.50, 1.22, 1.0],
+                [3.58, 1.18, 1.2],
+            ],
+            dtype=np.float64,
+        )
         wall_pts = np.array(
             [
                 [1.80, -1.52, 0.5],
@@ -695,10 +705,68 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             dtype=np.float64,
         )
         tracker = LiveDynamicClusterTracker(min_points=4)
-        overlays = tracker.update(np.vstack([person_pts, wall_pts]), grid, robot_xyz=(0.0, 0.0, 0.0), stamp_s=1.0)
-        self.assertEqual(len(overlays), 1)
-        self.assertAlmostEqual(overlays[0].xyz_m[0], 2.06, delta=0.15)
-        self.assertAlmostEqual(overlays[0].xyz_m[1], 0.02, delta=0.15)
+        # 首帧全部静止于 code==1 上 -> 不发射虚假动态覆盖层
+        ov1 = tracker.update(np.vstack([person_pts, sign_pts, wall_pts]), grid, robot_xyz=(0.0, 0.0, 0.0), stamp_s=1.0)
+        self.assertEqual(len(ov1), 0)
+        # 第二帧行人移动 +0.30m，路牌与墙体保持静止 -> 仅输出移动行人轨迹
+        moved_person = person_pts + np.array([0.30, 0.0, 0.0])
+        ov2 = tracker.update(np.vstack([moved_person, sign_pts, wall_pts]), grid, robot_xyz=(0.0, 0.0, 0.0), stamp_s=1.5)
+        self.assertEqual(len(ov2), 1)
+        self.assertAlmostEqual(ov2[0].xyz_m[0], 2.36, delta=0.15)
+        self.assertAlmostEqual(ov2[0].xyz_m[1], 0.02, delta=0.15)
+        self.assertGreater(ov2[0].vel_xyz_mps[0], 0.15)
+
+    def test_s1_arbitration_suppresses_static_wall_detour_but_allows_human_detour(self) -> None:
+        open_grid = _make_open_grid()
+        feas_open = compute_action_feasibility(open_grid, (), (0.0, 0.0, 0.0), 0.0, turning_circle_safe=True)
+        # 1) 无动态轨且无人员语义的纯静态路牌绕行 -> 抑制为 CONT，避免打断 PCT+SCAN
+        v_static = FastSelectorVerdict(
+            playbook_id="YIELD_LEFT",
+            risk=2,
+            direction_act="DIAG_LEFT",
+            pace="cautious",
+            reason_code="FWD blocked by static sign; DIAG_LEFT free 4.5m",
+            frame_seq=1,
+        )
+        out_static, tag_static = arbitrate_s1_verdict_for_inner_loop(
+            v_static, active_goto=True, dynamic_tracks_body=[], action_feasibility=feas_open
+        )
+        self.assertEqual(tag_static, "suppressed_false_static_hold")
+        self.assertEqual(out_static.direction_act, "CONT")
+        self.assertEqual(out_static.playbook_id, "CONT")
+
+        # 2) 无 LiDAR 轨迹但视觉识别出人员挡路 -> 必须原样放行绕行
+        v_human = FastSelectorVerdict(
+            playbook_id="YIELD_LEFT",
+            risk=2,
+            direction_act="DIAG_LEFT",
+            pace="cautious",
+            reason_code="crouched person blocking FWD, detour left",
+            frame_seq=2,
+        )
+        out_human, tag_human = arbitrate_s1_verdict_for_inner_loop(
+            v_human, active_goto=True, dynamic_tracks_body=[], action_feasibility=feas_open
+        )
+        self.assertEqual(tag_human, "passthrough")
+        self.assertEqual(out_human.direction_act, "DIAG_LEFT")
+
+        # 3) 存在逼近动态轨迹 -> 必须原样放行避让
+        v_track = FastSelectorVerdict(
+            playbook_id="YIELD_LEFT",
+            risk=2,
+            direction_act="DIAG_LEFT",
+            pace="cautious",
+            reason_code="avoid_track",
+            frame_seq=3,
+        )
+        out_track, tag_track = arbitrate_s1_verdict_for_inner_loop(
+            v_track,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T2", "dist_m": 1.8, "bearing_deg": 5.0, "closing": True, "ttc_s": 1.6}],
+            action_feasibility=feas_open,
+        )
+        self.assertEqual(tag_track, "passthrough")
+        self.assertEqual(out_track.direction_act, "DIAG_LEFT")
 
     def test_navigation_chatter_anomaly_does_not_abort_goto_while_real_emergency_wakes(self) -> None:
         v_stuck = FastSelectorVerdict(

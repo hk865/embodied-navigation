@@ -400,7 +400,7 @@ class LiveDynamicClusterTracker:
         min_points: int = 4,
         assoc_dist_m: float = 0.90,
         max_history: int = 6,
-        max_age_s: float = 1.50,
+        max_age_s: float = 2.50,
     ) -> None:
         self.cell_m = float(cell_m)
         self.min_points = int(min_points)
@@ -423,7 +423,7 @@ class LiveDynamicClusterTracker:
         for tid in [k for k, v in self._tracks.items() if (now_s - v["last_s"]) > self.max_age_s]:
             self._tracks.pop(tid, None)
 
-        clusters: list[tuple[np.ndarray, float]] = []
+        clusters: list[tuple[np.ndarray, float, bool]] = []
         if grid is not None and recent_points.shape[0] > 0:
             free_mask = grid.code == 0
             if np.any(free_mask):
@@ -527,11 +527,11 @@ class LiveDynamicClusterTracker:
                                 0.65,
                             )
                         )
-                        clusters.append((center, rad))
+                        clusters.append((center, rad, free_hit_count >= self.min_points))
 
         # 贪心最近邻匹配已有轨迹
         used_tids: set[int] = set()
-        for center, rad in clusters:
+        for center, rad, from_free in clusters:
             best_tid = None
             best_dist = self.assoc_dist_m
             for tid, tr in self._tracks.items():
@@ -546,6 +546,8 @@ class LiveDynamicClusterTracker:
                 self._next_id += 1
                 self._tracks[tid] = {
                     "center": center.copy(),
+                    "origin_center": center.copy(),
+                    "ever_moved": bool(from_free),
                     "vel": np.zeros(3, dtype=np.float64),
                     "radius_m": rad,
                     "last_s": now_s,
@@ -561,6 +563,13 @@ class LiveDynamicClusterTracker:
                     speed = float(np.linalg.norm(raw_vel[:2]))
                     if speed <= 3.5:
                         tr["vel"] = 0.55 * raw_vel + 0.45 * tr["vel"]
+                if from_free:
+                    tr["ever_moved"] = True
+                elif not tr.get("ever_moved", False):
+                    disp_origin = float(np.linalg.norm(center[:2] - tr["origin_center"][:2]))
+                    cur_speed = float(np.linalg.norm(tr["vel"][:2]))
+                    if disp_origin >= 0.22 and cur_speed >= 0.10:
+                        tr["ever_moved"] = True
                 tr["center"] = center.copy()
                 tr["radius_m"] = rad
                 tr["last_s"] = now_s
@@ -573,7 +582,7 @@ class LiveDynamicClusterTracker:
         overlays: list[EgoDynamicOverlay] = []
         for tid in sorted(self._tracks):
             tr = self._tracks[tid]
-            if (now_s - tr["last_s"]) > 0.80:
+            if (now_s - tr["last_s"]) > 0.80 or not tr.get("ever_moved", True):
                 continue
             overlays.append(
                 EgoDynamicOverlay(

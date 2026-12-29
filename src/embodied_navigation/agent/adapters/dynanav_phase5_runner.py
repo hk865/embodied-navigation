@@ -144,7 +144,7 @@ def _is_action_confirmed_success(res: Mapping[str, Any] | None) -> bool:
     )
 _DEFAULT_FAST_REDLINES = (
     "输入为双联图：[左:前视RGB | 右:360°自车居中Ego-BEV(±5m，红圆/橙箭=动态目标与预测位移)]。Prefix B含子目标起点t_0双联图，对比t_0与t_now仅在人员跌倒/受伤/打斗/盗窃/烟火泄漏/物品倾倒等真实险情时设signal=\"ANOMALY\"或\"NEED_INSPECT\"；静态墙/车辆/低净空/常规让行/卡滞一律保持signal=\"NONE\"。",
-    "S0/SCAN在GOTO中自动避静态墙与停放车辆：若action_feasibility.CONT.ok为true且track_deltas无closing=true(ttc_s<=3.0)，必须输出CONT，禁因侧后墙0.5-0.7m或远处静止物误输出HOLD。",
+    "S0/SCAN在GOTO中自动绕行静态墙、停放车辆与路牌（即使GOAL在身后或侧方也会自行掉头）：无动态目标逼近(closing=true且ttc_s<=3.0)且无人员挡路时必须输出CONT，严禁因FWD静态墙/车/牌擅自输出DIAG_LEFT/BACK_LEFT/HOLD打断主路径。",
     "区分逼近冲突与静止阻挡：closing=true且ttc_s<=3.0才短暂HOLD或向safe_m>=0.6扇区让行；静止行人/车辆(v≈0)堵住FWD时优先选observed_free且safe_m>=0.5的DIAG_LEFT/DIAG_RIGHT绕行，避免死锁HOLD。",
 )
 
@@ -242,6 +242,7 @@ class Phase5EmbodiedLiveRunner:
         resume_subgoal_on_preempt: bool | None = None,
         max_subgoal_preempt_resumes: int = 4,
         inline_step_ocr: bool = True,
+        short_hop_ttl_s: float = 4.5,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.capture_dir = self.run_dir / "capture"
@@ -254,6 +255,7 @@ class Phase5EmbodiedLiveRunner:
         self.sentinel_config = sentinel_config
         self.stop_radius_m = float(stop_radius_m)
         self.step_timeout_s = float(step_timeout_s)
+        self.short_hop_ttl_s = max(2.0, float(short_hop_ttl_s))
         self.fast_selector_hz = max(0.5, float(fast_selector_hz))
         self.run_yield_drill = bool(run_yield_drill)
         self.stop_on_exit = bool(stop_on_exit)
@@ -947,6 +949,8 @@ class Phase5EmbodiedLiveRunner:
         action_confirmed = False
         act_res: Mapping[str, Any] | None = None
         c_mode = clamped_goal.get("mode") if clamped_goal is not None else None
+        hop_ttl = self.short_hop_ttl_s
+        hop_wait = max(1.5, hop_ttl - 0.5)
         if not cancel_confirmed:
             maneuver_status = "hold_unconfirmed_cancel_failed"
             unconfirmed_motion_risk = True
@@ -957,7 +961,7 @@ class Phase5EmbodiedLiveRunner:
             t_req = waypoint_mailbox.submit(
                 self.mailbox,
                 action="yaw",
-                ttl_s=4.5,
+                ttl_s=hop_ttl,
                 pose_source=self.pose_source,
                 run_id=run_id,
                 extra={
@@ -970,7 +974,7 @@ class Phase5EmbodiedLiveRunner:
             act_res = self._wait_for_action(
                 int(t_req["seq"]),
                 run_id,
-                timeout_s=4.0,
+                timeout_s=hop_wait,
                 pump_fast_selector=False,
                 allow_preemption=False,
             )
@@ -981,7 +985,7 @@ class Phase5EmbodiedLiveRunner:
                 self.mailbox,
                 action="goto",
                 goal=clamped_goal["xyz_m"],
-                ttl_s=4.5,
+                ttl_s=hop_ttl,
                 pose_source=self.pose_source,
                 run_id=run_id,
                 extra={
@@ -995,7 +999,7 @@ class Phase5EmbodiedLiveRunner:
             act_res = self._wait_for_action(
                 int(g_req["seq"]),
                 run_id,
-                timeout_s=4.0,
+                timeout_s=hop_wait,
                 pump_fast_selector=True,
                 allow_preemption=False,
             )
