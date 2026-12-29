@@ -62,7 +62,7 @@
       "step_timeout_s": 120.0
     },
     "perception_and_curator": {
-      "curator_cooldown_s": 2.4
+      "curator_cooldown_s": 4.5
     },
     "simulation": {
       "operator_resolution_m": 0.12,

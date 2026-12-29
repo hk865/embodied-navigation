@@ -594,11 +594,11 @@ class BackendChangeCurator:
         min_window_sim_s: float = 1.8,
         lookback_target_s: float = 1.0,
         max_wait_sim_s: float = 4.5,
-        max_no_window_sim_s: float = 10.0,
+        max_no_window_sim_s: float = 15.0,
         dispatch_dedup_s: float = 20.0,
         dispatch_dedup_map: dict[tuple[str, str], float] | None = None,
         timeout_s: float = 18.0,
-        max_workers: int = 2,
+        max_workers: int = 1,
     ) -> None:
         self.capture_dir = Path(capture_dir).resolve()
         self.run_dir = Path(run_dir).resolve() if run_dir is not None else self.capture_dir.parent
@@ -1036,24 +1036,35 @@ class BackendChangeCurator:
                     win_to_submit = self._open_window
                     self._open_window = None
             elif self._can_open_window(frame.stamp_s):
+                # 清理已完成任务并统计在途积压，防止后台策展挤爆共享云端 API。
+                self._futures = [f for f in self._futures if not f.done()]
+                in_flight = len(self._futures)
                 patch_hit = has_diff and top2 >= self.top2_threshold and ratio >= self.ratio_threshold
-                local_peak_hit = has_diff and top2 >= max(self.top2_threshold * 1.35, 0.075)
+                local_peak_hit = (
+                    has_diff
+                    and top2 >= max(self.top2_threshold * 1.5, 0.09)
+                    and ratio >= max(2.2, self.ratio_threshold * 0.45)
+                )
                 no_win_ref = self._last_trigger_sim_s if self._last_trigger_sim_s is not None else self.warmup_s
                 coverage_hit = (
                     self.max_no_window_sim_s > 0.0
                     and (frame.stamp_s - no_win_ref) >= self.max_no_window_sim_s
                 )
+                auto_hit = patch_hit or local_peak_hit or coverage_hit
+                if in_flight >= 2 and not self._pending_hints:
+                    auto_hit = False
                 hint_hit: tuple[str, float] | None = (
                     self._pending_hints.popleft() if self._pending_hints else None
                 )
-                if patch_hit or local_peak_hit or coverage_hit or hint_hit is not None:
+                if auto_hit or hint_hit is not None:
                     reasons: list[str] = []
-                    if patch_hit:
-                        reasons.append("patch_salience")
-                    elif local_peak_hit:
-                        reasons.append("local_peak")
-                    if coverage_hit:
-                        reasons.append("coverage_heartbeat")
+                    if auto_hit:
+                        if patch_hit:
+                            reasons.append("patch_salience")
+                        elif local_peak_hit:
+                            reasons.append("local_peak")
+                        if coverage_hit:
+                            reasons.append("coverage_heartbeat")
                     if hint_hit is not None:
                         reasons.append(f"s1_hint:{hint_hit[0]}")
                     onset_frame = frame

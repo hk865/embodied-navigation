@@ -208,9 +208,9 @@ def extract_visual_candidates(
     walk_clr = clearance_m[walk_y, walk_x]
     walk_floor_margin = floor_margin_m[walk_y, walk_x]
 
-    # 优先选择同时满足障碍净空与未知边缘内缩距的锚点（逐级放宽至 0.45m，绝不降至 0）。
-    strict_mask = (walk_clr >= frontier_clearance_m) & (walk_floor_margin >= 0.85)
-    mid_mask = (walk_clr >= frontier_clearance_m) & (walk_floor_margin >= 0.55)
+    # 优先选择同时满足较高离墙净空与未知边缘内缩距的锚点（逐级放宽至 0.45m，绝不降至 0）。
+    strict_mask = (walk_clr >= max(frontier_clearance_m, 0.85)) & (walk_floor_margin >= 0.85)
+    mid_mask = (walk_clr >= max(frontier_clearance_m, 0.65)) & (walk_floor_margin >= 0.55)
     min_mask = (walk_clr >= frontier_clearance_m) & (walk_floor_margin >= 0.45)
     safe_floor_mask = walk_floor_margin >= 0.45
     if np.any(strict_mask):
@@ -313,7 +313,7 @@ def extract_visual_candidates(
             # 沿整条射线严格停留在当前安全 walkable 连通域内，防止穿过狭窄障碍缝隙。
             if not walkable[gy, gx]:
                 break
-            if step_m >= 1.5 and floor_margin_m[gy, gx] >= 0.65:
+            if step_m >= 1.5 and floor_margin_m[gy, gx] >= 0.65 and clearance_m[gy, gx] >= 0.65:
                 furthest = (px, py, float(clearance_m[gy, gx]), float(step_m))
         if furthest is not None:
             px, py, clr, step_m = furthest

@@ -256,6 +256,7 @@ def build_hedged_street_runner(
         provider=provider,
         model=sentinel_model,
         cooldown_s=eff_curator_cd,
+        max_workers=1,
     )
     runner = Phase5EmbodiedLiveRunner(
         run_dir,

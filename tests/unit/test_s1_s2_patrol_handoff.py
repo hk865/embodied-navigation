@@ -889,7 +889,7 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
         self.assertEqual(living_cfg.motion.max_steps, 24)
         self.assertEqual(living_cfg.motion.step_timeout_s, 120.0)
         self.assertEqual(living_cfg.target_travel_m, 55.0)
-        self.assertEqual(living_cfg.perception_and_curator.curator_cooldown_s, 2.4)
+        self.assertEqual(living_cfg.perception_and_curator.curator_cooldown_s, 4.5)
         self.assertEqual(living_cfg.simulation.operator_resolution_m, 0.12)
         self.assertEqual(living_cfg.simulation.lio_threads, 1)
 

@@ -982,6 +982,36 @@ class BackendChangeCuratorTests(unittest.TestCase):
             self.assertAlmostEqual(curator._open_window.onset.stamp_s, 20.2, places=2)
             self.assertEqual(len(curator._open_window.subsequent), 2)
 
+            # 3) 验证 local_peak_hit 需要 ratio 约束：整图均匀平移（ratio≈1.0）不得误触发。
+            curator2 = BackendChangeCurator(
+                run_dir / "capture",
+                out_dir=out_dir,
+                run_dir=run_dir,
+                transport=mock.Mock(),
+                warmup_s=5.0,
+                cooldown_s=2.0,
+                max_no_window_sim_s=30.0,
+            )
+            uniform_a = np.full((54, 96), 40, dtype=np.float32)
+            uniform_b = np.full((54, 96), 140, dtype=np.float32)
+            curator2._process_frame(_make_frame(0, 6.0).__class__(**{**_make_frame(0, 6.0).__dict__, "gray": uniform_a}))
+            curator2._process_frame(_make_frame(1, 9.0).__class__(**{**_make_frame(1, 9.0).__dict__, "gray": uniform_b}))
+            self.assertIsNone(curator2._open_window)
+
+            # 4) 验证在途积压 >= 2 时抑制自动开窗，但仍优先放行 S1 hint。
+            pending_f1 = mock.Mock()
+            pending_f1.done.return_value = False
+            pending_f2 = mock.Mock()
+            pending_f2.done.return_value = False
+            curator2._futures = [pending_f1, pending_f2]
+            curator2._last_trigger_sim_s = 1.0
+            curator2._process_frame(_make_frame(2, 45.0).__class__(**{**_make_frame(2, 45.0).__dict__, "gray": uniform_a}))
+            self.assertIsNone(curator2._open_window)
+            curator2._pending_hints.append(("fall", 44.5))
+            curator2._process_frame(_make_frame(3, 46.0).__class__(**{**_make_frame(3, 46.0).__dict__, "gray": uniform_a}))
+            self.assertIsNotNone(curator2._open_window)
+            self.assertIn("s1_hint:fall", curator2._open_window.trigger_reason)
+
 
 if __name__ == "__main__":
     unittest.main()
