@@ -46,7 +46,7 @@ _ALARM_CATEGORY_MAP: dict[str, str] = {
 
 _ALARM_DEDUP_WINDOW_S = 15.0
 _MAX_EVIDENCE_IMAGES = 6
-_EXAM_TIMEOUT_S = 35.0
+_EXAM_TIMEOUT_S = 45.0
 _EXAM_MAX_TOKENS = 900
 _VALID_QIDS = frozenset(f"q{i:03d}" for i in range(1, 13))
 
@@ -487,20 +487,33 @@ def answer_living_patrol_questionnaire(
         "严禁臆测未见事件；没有证据支持时可省略该题号或按题目说明填 null/空数组。"
         "只回复 1 个以题号 q001..q012 为键的 JSON 对象，不要附加任何解释文本。"
     )
-    user_text = json.dumps(
-        {
-            "questionnaire": public_paper,
-            "sensor_memory": memory_summary,
-            "attached_evidence_images": [p.name for p in evidence_paths],
-        },
-        ensure_ascii=False,
-    )
-    user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-    for img_path in evidence_paths:
-        _assert_no_private_path(img_path)
-        part = encode_image_part(img_path, allowed_roots=(curation_dir,), detail="high")
-        if part is not None:
-            user_content.append(part)
+    def _build_exam_payload(paths: list[Path], detail: str) -> dict[str, Any]:
+        # 重试时允许降级为更少张低细节图片，避免高负载下连续两次超时。
+        user_text = json.dumps(
+            {
+                "questionnaire": public_paper,
+                "sensor_memory": memory_summary,
+                "attached_evidence_images": [p.name for p in paths],
+            },
+            ensure_ascii=False,
+        )
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        for img_path in paths:
+            _assert_no_private_path(img_path)
+            part = encode_image_part(img_path, allowed_roots=(curation_dir,), detail=detail)
+            if part is not None:
+                user_content.append(part)
+        return {
+            "model": resolved_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "max_tokens": _EXAM_MAX_TOKENS,
+            "temperature": 0.0,
+            "stream": True,
+            **extra_body,
+        }
 
     resolved_model = model or str(
         PROVIDER_PRESETS.get(provider, {}).get("default_model", "deepseek-flash")
@@ -510,17 +523,7 @@ def answer_living_patrol_questionnaire(
         if "qwen" in resolved_model.lower()
         else {"thinking": {"type": "disabled"}}
     )
-    payload: dict[str, Any] = {
-        "model": resolved_model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        "max_tokens": _EXAM_MAX_TOKENS,
-        "temperature": 0.0,
-        "stream": True,
-        **extra_body,
-    }
+    payload = _build_exam_payload(evidence_paths, "high")
 
     owns_transport = transport is None
     active_transport = transport
@@ -541,9 +544,14 @@ def answer_living_patrol_questionnaire(
     last_exc: Exception | None = None
     try:
         for attempt in range(2):
+            cur_payload = (
+                payload
+                if attempt == 0
+                else _build_exam_payload(evidence_paths[:4], "low")
+            )
             try:
                 raw_text = active_transport.complete(
-                    payload,
+                    cur_payload,
                     deadline=time.monotonic() + _EXAM_TIMEOUT_S,
                     is_complete=lambda txt: _extract_json_object(txt) is not None,
                 )
@@ -552,7 +560,7 @@ def answer_living_patrol_questionnaire(
             except Exception as exc:
                 last_exc = exc
                 if attempt == 0:
-                    _logger.warning("终局问卷作答请求失败，重试一次: %s", type(exc).__name__)
+                    _logger.warning("终局问卷作答请求失败，降级为 4 张 low 图重试一次: %s", type(exc).__name__)
                     continue
         if last_exc is not None:
             raise last_exc

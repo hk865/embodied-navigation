@@ -449,6 +449,7 @@ def run_single_prompt_street_episode(
                 patrol_deadline_sim_s=patrol_deadline_sim_s,
             )
             agent_report = runner.run(max_steps=cfg.motion.max_steps)
+            episode_holder["agent_report"] = agent_report
             stop_confirmed = (agent_report.get("stop_receipt") or {}).get("event") == "stop_accepted"
             summary.update(
                 {
@@ -469,23 +470,6 @@ def run_single_prompt_street_episode(
                     "stop_receipt": agent_report.get("stop_receipt"),
                 }
             )
-            if living:
-                # 终局报警与问卷异常不得阻断正常停车回执及录包审计。
-                try:
-                    reports = export_living_alarm_reports(episode_dir, agent_report, float(eff_seconds))
-                    summary["living_reports_count"] = len(reports)
-                except Exception as exam_exc:
-                    summary["living_reports_error"] = f"{type(exam_exc).__name__}: {exam_exc}"
-                try:
-                    answers = answer_living_patrol_questionnaire(
-                        episode_dir,
-                        agent_report,
-                        provider=provider,
-                        model=planner_model,
-                    )
-                    summary["living_answers_keys"] = sorted(answers)
-                except Exception as exam_exc:
-                    summary["living_answers_error"] = f"{type(exam_exc).__name__}: {exam_exc}"
             return summary
         except Exception as exc:
             summary["error"] = f"{type(exc).__name__}: {exc}"
@@ -519,10 +503,32 @@ def run_single_prompt_street_episode(
     out: dict[str, Any] = {"episode_dir": episode_dir_str, "ok": bool(ok)}
     if episode_dir_str:
         ep_dir = Path(episode_dir_str)
-        saved = read_json(ep_dir / "embodied_agent_summary.json")
-        if isinstance(saved, dict):
-            out["summary"] = saved
+        summary_path = ep_dir / "embodied_agent_summary.json"
+        saved = read_json(summary_path)
+        summary_obj: dict[str, Any] = dict(saved) if isinstance(saved, dict) else {}
         if ok and living:
+            # 将耗时的终局报警与问卷移至主线程封包后执行，避免超过后台线程 join 宽限拖垮 summary 落盘。
+            report_obj = episode_holder.get("agent_report")
+            if not isinstance(report_obj, dict):
+                loaded_rep = read_json(ep_dir / "native" / "phase5_live_report.json")
+                report_obj = loaded_rep if isinstance(loaded_rep, dict) else None
+            if isinstance(report_obj, dict):
+                try:
+                    reports = export_living_alarm_reports(ep_dir, report_obj, float(eff_seconds))
+                    summary_obj["living_reports_count"] = len(reports)
+                except Exception as exam_exc:
+                    summary_obj["living_reports_error"] = f"{type(exam_exc).__name__}: {exam_exc}"
+                try:
+                    answers = answer_living_patrol_questionnaire(
+                        ep_dir,
+                        report_obj,
+                        provider=provider,
+                        model=planner_model,
+                    )
+                    summary_obj["living_answers_keys"] = sorted(answers)
+                except Exception as exam_exc:
+                    summary_obj["living_answers_error"] = f"{type(exam_exc).__name__}: {exam_exc}"
+                atomic_write_json(summary_path, summary_obj, ensure_ascii=False, indent=2)
             reports_path = ep_dir / "agent_reports.json"
             answers_path = ep_dir / "agent_answers.json"
             if reports_path.is_file() and answers_path.is_file():
@@ -539,6 +545,8 @@ def run_single_prompt_street_episode(
                 )
             else:
                 out["ok"] = False
+        if summary_obj:
+            out["summary"] = summary_obj
     return out
 
 

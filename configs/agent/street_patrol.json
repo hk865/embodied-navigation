@@ -35,7 +35,7 @@
     "anomaly_wakeup_cooldown_s": 15.0
   },
   "slow_brain": {
-    "timeout_s": 15.0,
+    "timeout_s": 22.0,
     "max_tokens": 560,
     "temperature": 0.1,
     "compaction_threshold_tokens": 96000,
