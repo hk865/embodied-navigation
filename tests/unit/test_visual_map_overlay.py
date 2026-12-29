@@ -136,6 +136,85 @@ class VisualMapOverlayTests(unittest.TestCase):
             self.assertGreater(frontiers[0]["xy"][0], 14.0)
             self.assertAlmostEqual(frontiers[0]["xy"][1], -5.0, delta=0.8)
 
+    def test_extract_candidates_recovers_from_speck_fragmented_safe_seed(self) -> None:
+        # 构造大片连通广场（res=0.12m），并用稀疏动态残影柱把机器人周边安全净空带切成小孤岛，
+        # 同时在北侧实体墙后放一间不连通的自由房间。
+        res = 0.12
+        ix_list, iy_list, code_list = [], [], []
+        for gx in range(0, 60):
+            for gy in range(-25, 26):
+                border = (gx == 0) or (gy == -25) or (gy == 25)
+                east_door = gx == 59 and -6 <= gy <= 6
+                if gx == 59 and not east_door:
+                    border = True
+                # 在 gx=12 处间隔布置动态残影点（留出单格自由缝，不构成实墙），切碎 clr>=0.40m 的连通域。
+                speck = (gx == 12) and (-20 <= gy <= 20) and (gy % 5 == 0)
+                if border or speck:
+                    ix_list.append(gx)
+                    iy_list.append(gy)
+                    code_list.append(1)
+                else:
+                    ix_list.append(gx)
+                    iy_list.append(gy)
+                    code_list.append(0)
+        # 北侧封闭房间（与广场不连通）
+        for gx in range(15, 35):
+            for gy in range(30, 42):
+                ix_list.append(gx)
+                iy_list.append(gy)
+                code_list.append(0)
+
+        cands = extract_visual_candidates(
+            np.asarray(ix_list, dtype=np.int64),
+            np.asarray(iy_list, dtype=np.int64),
+            np.asarray(code_list, dtype=np.int64),
+            res,
+            robot_xyz=[6 * res, 0.0, 0.0],
+            level_z_m=0.0,
+        )
+        frontiers = [c for c in cands if c["kind"] == "frontier"]
+        self.assertGreaterEqual(len(frontiers), 1)
+        self.assertTrue(any(f["xy"][0] > 5.0 for f in frontiers))
+        for c in cands:
+            self.assertLess(c["xy"][1], 25 * res)
+
+    def test_extract_candidates_snaps_past_occupied_speck_and_tiny_pocket(self) -> None:
+        # 机器人站立格为单点残影占据格，紧邻 4 格碎片口袋，0.36m 外是大片连通广场，北侧有实墙隔离房间。
+        res = 0.12
+        ix_list, iy_list, code_list = [], [], []
+        # 大片广场: gx in [13, 55], gy in [-20, 20]，东侧留出口通往未知区
+        for gx in range(13, 56):
+            for gy in range(-20, 21):
+                is_wall = (gx == 13) or (gy == -20) or (gy == 20) or (gx == 55 and not (-5 <= gy <= 5))
+                ix_list.append(gx)
+                iy_list.append(gy)
+                code_list.append(1 if is_wall else 0)
+        # 在机器人 (10, 0) 周围构造占据点与 4 格孤立口袋
+        for gx in (9, 10, 11):
+            for gy in (-1, 0, 1):
+                ix_list.append(gx)
+                iy_list.append(gy)
+                code_list.append(0 if (gx == 9 and gy in (0, 1)) or (gx == 10 and gy == 1) or (gx == 11 and gy == 1) else 1)
+        # 把 gx=12 设为未知/空缺，使 0.36m 外的广场 (gx=14, 14*res-10*res=0.48m, 13..14 内取 0.36m) 处于 0.85m 吸附半径内
+        for gx in range(20, 35):
+            for gy in range(26, 36):
+                ix_list.append(gx)
+                iy_list.append(gy)
+                code_list.append(0)
+
+        cands = extract_visual_candidates(
+            np.asarray(ix_list, dtype=np.int64),
+            np.asarray(iy_list, dtype=np.int64),
+            np.asarray(code_list, dtype=np.int64),
+            res,
+            robot_xyz=[10.5 * res, 0.5 * res, 0.0],
+            level_z_m=0.0,
+        )
+        self.assertGreaterEqual(len(cands), 1)
+        self.assertTrue(any(c["kind"] == "frontier" and c["xy"][0] > 4.0 for c in cands))
+        for c in cands:
+            self.assertLess(c["xy"][1], 20 * res)
+
 
 if __name__ == "__main__":
     unittest.main()

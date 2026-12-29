@@ -1220,6 +1220,7 @@ class Phase5EmbodiedLiveRunner:
         fallback_rgb: str | Path | None = None,
         allow_preemption: bool = False,
         resume_goal_xyz: Sequence[float] | None = None,
+        abort_on_deadline: bool = True,
     ) -> dict[str, Any]:
         """等待指定序号动作回执；运动中按 `fast_selector_hz` 泵送快选，非唤醒避让后留在内环续走原目标。"""
         cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
@@ -1252,7 +1253,15 @@ class Phase5EmbodiedLiveRunner:
                         if resumed:
                             continue
                     return preempt_res
-                wake_res = handle_urgent_wakeup_helper(self, run_id, mailbox_mod=waypoint_mailbox)
+                wake_res = handle_urgent_wakeup_helper(
+                    self, run_id, mailbox_mod=waypoint_mailbox, abort_on_deadline=abort_on_deadline
+                )
+                if wake_res is not None:
+                    return wake_res
+            elif abort_on_deadline and self._past_patrol_deadline():
+                wake_res = handle_urgent_wakeup_helper(
+                    self, run_id, mailbox_mod=waypoint_mailbox, abort_on_deadline=True, only_deadline=True
+                )
                 if wake_res is not None:
                     return wake_res
             elif self.hedged_dispatcher is not None:
@@ -1934,6 +1943,9 @@ class Phase5EmbodiedLiveRunner:
                     exec_info = {"seq": req["seq"], ("target_id" if goto_label != "XYZ" else "goal_xyz"): (goto_label if goto_label != "XYZ" else g_round), "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
                     last_feedback = f"goto {goto_label if goto_label != 'XYZ' else g_round} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
                 elif decision.action == "scan":
+                    if self.patrol_deadline_sim_s is not None and s2_sim >= self.patrol_deadline_sim_s - 5.0:
+                        terminal_status = "patrol_time_budget"
+                        break
                     self._action_epoch += 1
                     self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     self.slow_session.update_intent_context(mission_mode="SCAN_ROOM", clear_goal=True)
@@ -1958,6 +1970,10 @@ class Phase5EmbodiedLiveRunner:
                     last_feedback = f"self_recover({e['strategy']},{e['chosen_sector']}) -> {e['status']}"
                 else:
                     last_feedback = f"{decision.action} ({decision.reason})"
+                if decision.action in ("scan", "maneuver", "self_recover") and self._past_patrol_deadline():
+                    terminal_status = "patrol_time_budget"
+                    step_logs.append({"step": step, "floor": "F2" if reached_floor2 else "F1", "robot_xyz": [round(v, 3) for v in robot_xyz], "yaw_deg": round(math.degrees(yaw_rad), 1), "travel_m": round(eff_travel_m, 2), "action": decision.action, "target_id": decision.target_id, "reason": decision.reason, "planner_latency_ms": round(decision.latency_ms, 1), "exec": exec_info})
+                    break
 
                 self._recent_history.append({
                     "step": step,

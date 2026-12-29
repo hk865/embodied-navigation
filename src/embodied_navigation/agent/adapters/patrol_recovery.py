@@ -141,14 +141,32 @@ def execute_patrol_self_recovery(
                     pump_fast=False,
                 )
             else:
-                chosen = chosen or "BACK_FALLBACK"
-                res = runner._run_maneuver_pulse(
-                    run_id,
-                    forward=-0.28,
-                    yaw_rate=(0.15 if step % 2 == 0 else -0.15),
-                    duration_s=1.3,
-                    pump_fast=False,
+                sec4_b = getattr(runner, "_latest_sector_clearance", None) or {}
+                back_c = sec4_b.get("back")
+                back_tight = (
+                    isinstance(back_c, (int, float))
+                    and not isinstance(back_c, bool)
+                    and math.isfinite(float(back_c))
+                    and float(back_c) < 0.75
                 )
+                if back_tight:
+                    chosen = chosen or "TURN_FALLBACK"
+                    res = runner._run_maneuver_pulse(
+                        run_id,
+                        forward=0.0,
+                        yaw_rate=(0.15 if step % 2 == 0 else -0.15),
+                        duration_s=1.4,
+                        pump_fast=False,
+                    )
+                else:
+                    chosen = chosen or "BACK_FALLBACK"
+                    res = runner._run_maneuver_pulse(
+                        run_id,
+                        forward=-0.28,
+                        yaw_rate=(0.15 if step % 2 == 0 else -0.15),
+                        duration_s=1.3,
+                        pump_fast=False,
+                    )
 
     ok = _is_confirmed_success(res)
     _reset_recovery_state(runner)
@@ -307,6 +325,8 @@ def run_panoramic_scan_helper(
     yaw_ttl = float(cfg.motion.yaw_scan_ttl_s) if cfg is not None else 45.0
     yaw_retry_ttl = float(cfg.motion.yaw_scan_retry_ttl_s) if cfg is not None else 40.0
     for _ in range(steps):
+        if getattr(runner, "_past_patrol_deadline", lambda: False)():
+            break
         runner._action_epoch += 1
         req = waypoint_mailbox.submit(
             runner.mailbox,
@@ -327,6 +347,8 @@ def run_panoramic_scan_helper(
         if not step_ok and not did_sidestep:
             did_sidestep = _sidestep_toward_open_sector(runner, run_id)
             if did_sidestep:
+                if getattr(runner, "_past_patrol_deadline", lambda: False)():
+                    break
                 retry_deg = 45.0 if step_deg >= 0 else -45.0
                 runner._action_epoch += 1
                 r_req = waypoint_mailbox.submit(
@@ -482,7 +504,34 @@ def run_maneuver_pulse_helper(
     duration_s: float,
     pump_fast: bool = True,
 ) -> dict[str, Any]:
-    """下发单次有界 `maneuver` 脉冲（用于楼梯直通与脱困）。"""
+    """下发单次有界 `maneuver` 脉冲（用于楼梯直通与脱困），下发前按实测扇区净空钳位。"""
+    fwd = max(-0.45, min(0.50, float(forward)))
+    yr = max(-0.15, min(0.15, float(yaw_rate)))
+    dur = max(0.1, min(2.0, float(duration_s)))
+    sec4 = getattr(runner, "_latest_sector_clearance", None) or {}
+    if isinstance(sec4, dict):
+        if fwd < 0.0:
+            raw_b = sec4.get("back")
+            if isinstance(raw_b, (int, float)) and not isinstance(raw_b, bool) and math.isfinite(float(raw_b)):
+                back_clr = float(raw_b)
+                if back_clr < 0.75:
+                    fwd = 0.0
+                else:
+                    dur = min(dur, max(0.2, (back_clr - 0.55) / abs(fwd)))
+        elif fwd > 0.0:
+            raw_f = sec4.get("front")
+            if isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool) and math.isfinite(float(raw_f)):
+                front_clr = float(raw_f)
+                if front_clr < 0.85:
+                    fwd = 0.0
+                else:
+                    dur = min(dur, max(0.2, (front_clr - 0.60) / abs(fwd)))
+    if abs(fwd) < 1e-6 and abs(yr) < 1e-6:
+        return {
+            "status": "blocked_by_clearance",
+            "success": False,
+            "reason": "maneuver_clearance_clamped",
+        }
     runner._action_epoch += 1
     req = waypoint_mailbox.submit(
         runner.mailbox,
@@ -491,28 +540,40 @@ def run_maneuver_pulse_helper(
         pose_source=runner.pose_source,
         run_id=run_id,
         extra={
-            "body_forward_mps": max(-0.45, min(0.50, float(forward))),
+            "body_forward_mps": fwd,
             "body_lateral_mps": 0.0,
-            "yaw_rate_rps": max(-0.15, min(0.15, float(yaw_rate))),
-            "duration_s": max(0.1, min(2.0, float(duration_s))),
+            "yaw_rate_rps": yr,
+            "duration_s": dur,
             "action_epoch": runner._action_epoch,
         },
     )
     return runner._wait_for_action(
         int(req["seq"]),
         run_id,
-        timeout_s=max(10.0, duration_s + 12.0),
+        timeout_s=max(10.0, dur + 12.0),
         pump_fast_selector=pump_fast,
         allow_preemption=False,
     )
 
 
 def run_stuck_recovery_helper(runner: Any, run_id: str, step: int) -> dict[str, Any]:
-    """航点受阻时优先向已观测自由扇区脱困，缺失栅格信息时退回短距后退微转。"""
+    """航点受阻时优先向已观测自由扇区脱困，缺失栅格信息时退回短距后退微转或原地微转。"""
     feas_raw = getattr(runner, "_latest_action_feasibility", None)
     if isinstance(feas_raw, dict) and _pick_open_sector(feas_raw, tuple(DIRECTION_ANGLES_DEG), min_safe_step_m=0.50):
         return execute_patrol_self_recovery(runner, run_id, step, "escape_open_sector")
     yaw_rate = 0.15 if (step % 2 == 0) else -0.15
+    sec4 = getattr(runner, "_latest_sector_clearance", None) or {}
+    back_c = sec4.get("back") if isinstance(sec4, dict) else None
+    back_tight = (
+        isinstance(back_c, (int, float))
+        and not isinstance(back_c, bool)
+        and math.isfinite(float(back_c))
+        and float(back_c) < 0.75
+    )
+    if back_tight:
+        return runner._run_maneuver_pulse(
+            run_id, forward=0.0, yaw_rate=yaw_rate, duration_s=1.4, pump_fast=False
+        )
     return runner._run_maneuver_pulse(
         run_id, forward=-0.35, yaw_rate=yaw_rate, duration_s=1.2, pump_fast=False
     )

@@ -1266,8 +1266,15 @@ def record_s1_signal_helper(
         if callable(hint_fn):
             hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", extract_sim_time_fn(obs))
     if sig == "SUBGOAL_DONE":
-        if getattr(runner, "_current_goal_xyz", None) is not None:
-            runner._s1_subgoal_done_wakeup = True
+        goal = getattr(runner, "_current_goal_xyz", None)
+        if goal is not None:
+            pose_pair = extract_pose_fn(obs, runner.pose_source)
+            near_goal = (
+                pose_pair is None
+                or math.hypot(pose_pair[0][0] - float(goal[0]), pose_pair[0][1] - float(goal[1])) <= 1.0
+            )
+            if near_goal:
+                runner._s1_subgoal_done_wakeup = True
         return True
     if sig == "ANOMALY" and should_trigger_urgent_s1_wakeup(verdict):
         cfg = getattr(runner, "patrol_config", None)
@@ -1301,12 +1308,14 @@ def handle_urgent_wakeup_helper(
     run_id: str,
     *,
     mailbox_mod: Any,
+    abort_on_deadline: bool = True,
+    only_deadline: bool = False,
 ) -> dict[str, Any] | None:
     """统一处理超时收尾、后端唤醒、险情 `ANOMALY` 抢占及 `SUBGOAL_DONE` 平滑交接。"""
-    past_deadline = bool(getattr(runner, "_past_patrol_deadline", lambda: False)())
-    urgent_backend = bool(getattr(runner, "_urgent_backend_wakeup", False))
-    urgent_s1 = bool(getattr(runner, "_urgent_s1_wakeup", False))
-    subgoal_done = bool(getattr(runner, "_s1_subgoal_done_wakeup", False))
+    past_deadline = abort_on_deadline and bool(getattr(runner, "_past_patrol_deadline", lambda: False)())
+    urgent_backend = (not only_deadline) and bool(getattr(runner, "_urgent_backend_wakeup", False))
+    urgent_s1 = (not only_deadline) and bool(getattr(runner, "_urgent_s1_wakeup", False))
+    subgoal_done = (not only_deadline) and bool(getattr(runner, "_s1_subgoal_done_wakeup", False))
     if not (past_deadline or urgent_backend or urgent_s1 or subgoal_done):
         return None
     runner._action_epoch += 1
@@ -1324,6 +1333,7 @@ def handle_urgent_wakeup_helper(
         timeout_s=1.0,
         pump_fast_selector=False,
         allow_preemption=False,
+        abort_on_deadline=False,
     )
     if past_deadline:
         return {

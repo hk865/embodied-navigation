@@ -178,12 +178,28 @@ def extract_visual_candidates(
     seed_label = 0
     if 0 <= ry_i < h and 0 <= rx_i < w:
         seed_label = int(labeled_free[ry_i, rx_i])
-    if seed_label == 0:
+    if seed_label == 0 or int(np.count_nonzero(labeled_free == seed_label)) < 30:
         fy, fx = np.nonzero(free_mask)
         d2 = (fx + ox + 0.5 - robot_in_grid[0] / res) ** 2 + (fy + oy + 0.5 - robot_in_grid[1] / res) ** 2
-        nearest = int(np.argmin(d2))
-        if d2[nearest] <= (2.5 / res) ** 2:
-            seed_label = int(labeled_free[fy[nearest], fx[nearest]])
+        # 机器人站立格若被动态残影误占或落入极小碎片口袋，优先吸附 0.85m 内最大的自由连通域。
+        near_mask = d2 <= (0.85 / res) ** 2
+        best_near_label = 0
+        if np.any(near_mask):
+            near_labels = labeled_free[fy[near_mask], fx[near_mask]]
+            best_near_size = 0
+            for lbl in np.unique(near_labels):
+                if lbl <= 0:
+                    continue
+                size = int(np.count_nonzero(labeled_free == lbl))
+                if size >= 30 and size > best_near_size:
+                    best_near_size = size
+                    best_near_label = int(lbl)
+        if best_near_label > 0:
+            seed_label = best_near_label
+        else:
+            nearest = int(np.argmin(d2))
+            if d2[nearest] <= (2.5 / res) ** 2:
+                seed_label = int(labeled_free[fy[nearest], fx[nearest]])
     if seed_label == 0:
         return []
 
@@ -201,6 +217,12 @@ def extract_visual_candidates(
         d2_safe = (safe_x + ox + 0.5 - robot_in_grid[0] / res) ** 2 + (safe_y + oy + 0.5 - robot_in_grid[1] / res) ** 2
         safe_seed = int(labeled_safe[safe_y[int(np.argmin(d2_safe))], safe_x[int(np.argmin(d2_safe))]])
     walkable = labeled_safe == safe_seed
+    # 行人残影可能在自由连通域内把安全净空带切碎成小孤岛；若同一自由连通域内存在大块安全区域，
+    # 退回采用整个 reachable_free 内的 safe_reachable（仍保证不跨实墙且锚点满足最小净空）。
+    safe_total = int(np.count_nonzero(safe_reachable))
+    walk_total = int(np.count_nonzero(walkable))
+    if safe_total >= 400 and walk_total < max(400, int(0.15 * safe_total)):
+        walkable = safe_reachable
     walk_y, walk_x = np.nonzero(walkable)
     walk_xy_grid = np.column_stack([(walk_x + ox + 0.5) * res, (walk_y + oy + 0.5) * res])
     walk_clr = clearance_m[walk_y, walk_x]
@@ -266,16 +288,17 @@ def extract_visual_candidates(
         ang = k * (math.pi / 4.0)
         ux, uy = math.cos(ang), math.sin(ang)
         furthest = None
-        for step_m in np.arange(0.5, 4.1, 0.25):
+        for step_m in np.arange(0.5, 6.1, 0.25):
             px = robot_in_grid[0] + ux * step_m
             py = robot_in_grid[1] + uy * step_m
             gx = int(math.floor(px / res)) - ox
             gy = int(math.floor(py / res)) - oy
             if not (0 <= gy < h and 0 <= gx < w):
                 break
-            if not walkable[gy, gx]:
+            # 遇实墙或未知格立即截断射线，但允许穿过起点附近窄缝，仅把安全 walkable 格作为落点。
+            if not reachable_free[gy, gx]:
                 break
-            if step_m >= 1.5:
+            if step_m >= 1.5 and walkable[gy, gx]:
                 furthest = (px, py, float(clearance_m[gy, gx]), float(step_m))
         if furthest is not None:
             px, py, clr, step_m = furthest
