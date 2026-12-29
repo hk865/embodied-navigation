@@ -33,11 +33,25 @@ class AppendOnlySlowBrainSession:
             self._messages.append({"role": "system", "content": self.system_prompt})
         self.last_prompt_tokens: int = 0
         self.last_cache_hit_tokens: int = 0
+        self.total_prompt_tokens: int = 0
+        self.total_cache_hit_tokens: int = 0
+        self.total_completion_tokens: int = 0
+        self.usage_samples: int = 0
         self.turn_count: int = 0
         self.compaction_count: int = 0
         self._intent_context: S1IntentContext = (
             initial_intent if initial_intent is not None else S1IntentContext()
         )
+
+    def ensure_system_prompt(self, system_prompt: str) -> None:
+        """若会话尚未写入系统提示词，则补齐首条不可变 `system` 消息。"""
+        clean_sys = str(system_prompt or "")
+        if not clean_sys:
+            return
+        with self._lock:
+            if not self.system_prompt and not self._messages:
+                self.system_prompt = clean_sys
+                self._messages.append({"role": "system", "content": clean_sys})
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -79,13 +93,24 @@ class AppendOnlySlowBrainSession:
         *,
         prompt_tokens: int | None = None,
         cache_hit_tokens: int | None = None,
+        completion_tokens: int | None = None,
     ) -> None:
-        """记录最近一次 LLM 返回的上下文长度与缓存命中 token 数。"""
+        """记录最近一次与累计 LLM 上下文长度、输出与缓存命中 token 数。"""
         with self._lock:
+            saw_prompt = False
             if prompt_tokens is not None and int(prompt_tokens) >= 0:
-                self.last_prompt_tokens = int(prompt_tokens)
+                p_tok = int(prompt_tokens)
+                self.last_prompt_tokens = p_tok
+                self.total_prompt_tokens += p_tok
+                saw_prompt = True
             if cache_hit_tokens is not None and int(cache_hit_tokens) >= 0:
-                self.last_cache_hit_tokens = int(cache_hit_tokens)
+                c_tok = int(cache_hit_tokens)
+                self.last_cache_hit_tokens = c_tok
+                self.total_cache_hit_tokens += c_tok
+            if completion_tokens is not None and int(completion_tokens) >= 0:
+                self.total_completion_tokens += int(completion_tokens)
+            if saw_prompt:
+                self.usage_samples += 1
 
     def maybe_compact(self, summary_text: str) -> bool:
         """仅当超过阈值时执行一次性检查点压缩，返回是否实际触发压缩。"""
@@ -195,11 +220,21 @@ class AppendOnlySlowBrainSession:
             return self._intent_context
 
     def stats(self) -> dict[str, Any]:
-        """返回会话长度、缓存命中、意图摘要与压缩次数统计。"""
+        """返回会话长度、累计/平均 token、缓存命中、意图摘要与压缩次数统计。"""
         with self._lock:
             hit_rate = (
                 round(100.0 * self.last_cache_hit_tokens / self.last_prompt_tokens, 2)
                 if self.last_prompt_tokens > 0
+                else 0.0
+            )
+            avg_prompt = (
+                round(self.total_prompt_tokens / self.usage_samples, 1)
+                if self.usage_samples > 0
+                else 0.0
+            )
+            overall_hit_rate = (
+                round(100.0 * self.total_cache_hit_tokens / self.total_prompt_tokens, 2)
+                if self.total_prompt_tokens > 0
                 else 0.0
             )
             return {
@@ -209,6 +244,13 @@ class AppendOnlySlowBrainSession:
                 "last_prompt_tokens": self.last_prompt_tokens,
                 "last_cache_hit_tokens": self.last_cache_hit_tokens,
                 "cache_hit_rate_pct": hit_rate,
+                "avg_prompt_tokens": avg_prompt,
+                "total_prompt_tokens": self.total_prompt_tokens,
+                "total_cache_hit_tokens": self.total_cache_hit_tokens,
+                "total_completion_tokens": self.total_completion_tokens,
+                "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
+                "overall_cache_hit_rate_pct": overall_hit_rate,
+                "usage_samples": self.usage_samples,
                 "mission_mode": self._intent_context.mission_mode,
                 "target_hint": getattr(self._intent_context, "target_hint", None),
                 "intent_brief_len": len(self._intent_context.intent_brief),

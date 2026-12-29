@@ -8,9 +8,10 @@ Purely observational: never submits actions or gates navigation.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 import math
 from pathlib import Path
-from typing import Iterable
+from typing import Any
 
 import numpy as np
 from scipy.ndimage import binary_dilation, distance_transform_edt, label
@@ -329,6 +330,9 @@ def _draw_overlay(
     turn_info: dict | None,
     trace_xy: np.ndarray | None,
     candidates: list[dict],
+    event_pins: Sequence[Mapping[str, Any]] = (),
+    obstacle_points_xyz: np.ndarray | None = None,
+    level_z_m: float = 0.0,
     local_half_span_m: float | None = None,
 ) -> None:
     from matplotlib.patches import Circle, Polygon
@@ -338,9 +342,34 @@ def _draw_overlay(
     if len(occ_xy):
         ax.scatter(occ_xy[:, 0], occ_xy[:, 1], c="#152330", s=10 if local_half_span_m else 5, linewidths=0, zorder=2)
 
+    # 可选叠加低/中/高三段实测点云障碍高度带，便于 S2 区分路沿低矮物与墙体/立柱。
+    if isinstance(obstacle_points_xyz, np.ndarray) and obstacle_points_xyz.ndim == 2 and obstacle_points_xyz.shape[0] > 0 and obstacle_points_xyz.shape[1] >= 3:
+        pts = obstacle_points_xyz[:, :3]
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        if pts.shape[0] > 0:
+            if local_half_span_m is not None and robot_xyz is not None:
+                in_win = (
+                    (np.abs(pts[:, 0] - float(robot_xyz[0])) <= local_half_span_m)
+                    & (np.abs(pts[:, 1] - float(robot_xyz[1])) <= local_half_span_m)
+                )
+                pts = pts[in_win]
+            floor_z = (float(robot_xyz[2]) - 0.35) if robot_xyz is not None else (float(level_z_m) - 0.35)
+            rel_z = pts[:, 2] - floor_z
+            sz = 6 if local_half_span_m else 3
+            for band_mask, color, alpha in (
+                ((rel_z >= 0.15) & (rel_z < 0.55), "#d97706", 0.55),
+                ((rel_z >= 0.55) & (rel_z < 1.35), "#0f766e", 0.50),
+                (rel_z >= 1.35, "#152330", 0.45),
+            ):
+                bpts = pts[band_mask]
+                if bpts.shape[0] > 800:
+                    bpts = bpts[:: max(1, bpts.shape[0] // 800)]
+                if bpts.shape[0] > 0:
+                    ax.scatter(bpts[:, 0], bpts[:, 1], c=color, s=sz, alpha=alpha, linewidths=0, zorder=2.5)
+
     if trace_xy is not None and len(trace_xy) >= 2:
-        ax.plot(trace_xy[:, 0], trace_xy[:, 1], color="#b23a9e", linewidth=1.6, alpha=0.85, zorder=4, label="visited path")
-        ax.scatter(trace_xy[0, 0], trace_xy[0, 1], marker="s", s=30, color="#6d1c60", zorder=5)
+        ax.plot(trace_xy[:, 0], trace_xy[:, 1], color="#2563eb", linewidth=2.0, alpha=0.90, zorder=4, label="visited path")
+        ax.scatter(trace_xy[0, 0], trace_xy[0, 1], marker="s", s=34, color="#1d4ed8", zorder=5)
 
     for item in candidates:
         cx, cy = item["xy"]
@@ -361,6 +390,50 @@ def _draw_overlay(
             color="#111111",
             bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=color, alpha=0.88, lw=0.9),
             zorder=8,
+        )
+
+    # 绘制历史事件（E#）与静态标识/地标锚点（A#）pin，便于跨时间 4D 空间回忆与重访核验。
+    for pin in event_pins:
+        if not isinstance(pin, Mapping):
+            continue
+        xyz = pin.get("xyz")
+        if not isinstance(xyz, (list, tuple)) or len(xyz) < 2:
+            continue
+        px, py = float(xyz[0]), float(xyz[1])
+        if local_half_span_m is not None and robot_xyz is not None:
+            if abs(px - robot_xyz[0]) > local_half_span_m or abs(py - robot_xyz[1]) > local_half_span_m:
+                continue
+        pin_id = str(pin.get("id") or "E?")
+        is_event = str(pin.get("pin_kind") or "event") == "event" or pin_id.startswith("E")
+        if is_event:
+            sev = str(pin.get("severity") or "info").lower()
+            p_color = "#dc2626" if sev == "critical" else ("#d97706" if sev == "warning" else "#7c3aed")
+            p_marker = "^"
+            z_ord = 8.5
+        else:
+            p_color = "#059669"
+            p_marker = "s"
+            z_ord = 8.2
+        ax.scatter(
+            px,
+            py,
+            c=p_color,
+            marker=p_marker,
+            s=82 if local_half_span_m else 56,
+            edgecolors="white",
+            linewidths=1.0,
+            zorder=z_ord,
+        )
+        ax.annotate(
+            pin_id,
+            (px, py),
+            textcoords="offset points",
+            xytext=(6, -12),
+            fontsize=8.5 if local_half_span_m else 7.5,
+            fontweight="bold",
+            color=p_color,
+            bbox=dict(boxstyle="round,pad=0.16", fc="white", ec=p_color, alpha=0.92, lw=1.0),
+            zorder=z_ord + 0.1,
         )
 
     if robot_xyz is not None and yaw is not None:
@@ -427,6 +500,8 @@ def render_annotated_2d_maps(
     transform_se3: np.ndarray | None = None,
     turn_radius_m: float = GO2_TURN_RADIUS_M,
     local_half_span_m: float = 6.0,
+    event_pins: Sequence[Mapping[str, Any]] = (),
+    obstacle_points_xyz: np.ndarray | None = None,
 ) -> dict:
     """Render annotated global + local 2D occupancy PNGs and return visual summary & candidates."""
     import matplotlib
@@ -494,12 +569,15 @@ def render_annotated_2d_maps(
         turn_info=turn_info,
         trace_xy=trace_xy,
         candidates=candidates,
+        event_pins=event_pins,
+        obstacle_points_xyz=obstacle_points_xyz,
+        level_z_m=level_z_m,
         local_half_span_m=None,
     )
     ax.set(
         xlabel="map x (m)",
         ylabel="map y (m)",
-        title=f"{title}{turn_note}\nOrange F#=unvisited frontier, Blue W#=open direction, Purple=path",
+        title=f"{title}{turn_note}\nOrange F#=frontier, Blue W#=open dir, Blue line=path, E#=event pin, A#=anchor pin",
     )
     ax.set_aspect("equal", adjustable="datalim")
     ax.grid(alpha=0.3)
@@ -525,6 +603,9 @@ def render_annotated_2d_maps(
             turn_info=turn_info,
             trace_xy=trace_xy,
             candidates=candidates,
+            event_pins=event_pins,
+            obstacle_points_xyz=obstacle_points_xyz,
+            level_z_m=level_z_m,
             local_half_span_m=local_half_span_m,
         )
         ax_l.set(

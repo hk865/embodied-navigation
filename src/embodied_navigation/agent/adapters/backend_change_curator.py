@@ -24,6 +24,8 @@ import uuid
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from embodied_navigation.agent.adapters.ego_bev_renderer import load_recent_measured_points
+from embodied_navigation.agent.adapters.s1_patrol_handoff import estimate_target_event_xyz
 from embodied_navigation.agent.runtime.llm_transport import JsonDecisionTransport
 from embodied_navigation.common.llm_config import (
     LlmClientConfig,
@@ -137,6 +139,7 @@ class _SensorFrame:
     gray: np.ndarray
     pose_xyz: list[float] | None
     floor_id: str
+    yaw_rad: float = 0.0
     jpeg_bytes: bytes | None = None
 
 
@@ -259,28 +262,34 @@ def _extract_stamp_s(rec: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _extract_estimated_pose_xyz(
+def _extract_estimated_pose_xyz_yaw(
     obs: Mapping[str, Any] | None,
     pose_source: str,
-) -> list[float] | None:
-    """从邮箱观测中提取有限 3D 估计位置（不含真值）。"""
+) -> tuple[list[float] | None, float]:
+    """从邮箱观测中提取有限 3D 估计位置与偏航角（不含真值）。"""
     if not isinstance(obs, Mapping):
-        return None
+        return None, 0.0
     poses = obs.get("poses")
     entry = poses.get(pose_source) if isinstance(poses, Mapping) else None
     if not isinstance(entry, Mapping):
         entry = obs.get("pose") if isinstance(obs.get("pose"), Mapping) else None
     if not isinstance(entry, Mapping):
-        return None
+        return None, 0.0
     xyz = entry.get("position_xyz_m") or entry.get("xyz")
     if not isinstance(xyz, (list, tuple)) or len(xyz) < 3:
-        return None
+        return None, 0.0
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in xyz[:3]):
-        return None
+        return None, 0.0
     vals = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
     if not all(math.isfinite(v) for v in vals):
-        return None
-    return [round(v, 3) for v in vals]
+        return None, 0.0
+    yaw_raw = entry.get("yaw_rad", 0.0)
+    yaw_val = (
+        float(yaw_raw)
+        if isinstance(yaw_raw, (int, float)) and not isinstance(yaw_raw, bool) and math.isfinite(float(yaw_raw))
+        else 0.0
+    )
+    return [round(v, 3) for v in vals], yaw_val
 
 
 def _aligned_abs_diff(ref_gray: np.ndarray, cur_gray: np.ndarray) -> np.ndarray:
@@ -873,7 +882,7 @@ class BackendChangeCurator:
             self._source_cadence = "still_2s"
             base_dir = self.index_path.parent
         obs = waypoint_mailbox.read_observation(self.mailbox)
-        pose_xyz = _extract_estimated_pose_xyz(obs, self.pose_source)
+        pose_xyz, yaw_rad = _extract_estimated_pose_xyz_yaw(obs, self.pose_source)
         if pose_xyz is not None and self._origin_z is None:
             self._origin_z = pose_xyz[2]
         floor_id = (
@@ -922,6 +931,7 @@ class BackendChangeCurator:
                 gray=gray,
                 pose_xyz=(list(pose_xyz) if pose_xyz is not None else None),
                 floor_id=floor_id,
+                yaw_rad=yaw_rad,
                 jpeg_bytes=jpeg_bytes,
             )
             self._process_frame(frame)
@@ -1091,6 +1101,17 @@ class BackendChangeCurator:
             self._strips_rendered += 1
             self._roi_strips_rendered += 1
 
+        measured_pts, _m_stamp = load_recent_measured_points(self.run_dir, window_s=2.0)
+        event_xyz = (
+            estimate_target_event_xyz(
+                win.onset.pose_xyz,
+                win.onset.yaw_rad,
+                roi_box_norm=roi_box_norm,
+                measured_points_xyz=measured_pts,
+            )
+            if win.onset.pose_xyz is not None
+            else None
+        )
         meta = {
             "win_id": win.win_id,
             "strip_path": strip_path,
@@ -1104,6 +1125,7 @@ class BackendChangeCurator:
             "after_sim_s": f_after.stamp_s,
             "floor_id": win.onset.floor_id,
             "pose_xyz": win.onset.pose_xyz,
+            "event_xyz": event_xyz,
             "trigger_reason": win.trigger_reason,
             "trigger_metrics": dict(win.trigger_metrics),
         }
@@ -1217,6 +1239,7 @@ class BackendChangeCurator:
             "confidence": finding["confidence"],
             "floor_id": str(meta["floor_id"]),
             "robot_xyz": (list(meta["pose_xyz"]) if meta.get("pose_xyz") is not None else []),
+            "event_xyz": (list(meta["event_xyz"]) if meta.get("event_xyz") is not None else None),
         }
         with self._curation_lock:
             self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1248,6 +1271,7 @@ class BackendChangeCurator:
         onset_sim_s = round(float(meta["onset_sim_s"]), 3)
         floor_id = str(meta["floor_id"])
         pose_xyz = meta["pose_xyz"]
+        event_xyz = meta.get("event_xyz") or pose_xyz
         win_id = int(meta["win_id"])
         kind = str(finding["change_kind"])
         severity = str(finding["severity"])
@@ -1263,7 +1287,7 @@ class BackendChangeCurator:
                 receipt = self._ledger.record_event(
                     event_type=kind,
                     summary=summary,
-                    xyz_m=(tuple(pose_xyz) if pose_xyz is not None else None),
+                    xyz_m=(tuple(event_xyz) if event_xyz is not None else None),
                     floor_id=floor_id,
                     room_id=floor_id,
                     evidence_ref=strip_path_str,
@@ -1289,6 +1313,7 @@ class BackendChangeCurator:
                 "sim_time_s": onset_sim_s,
                 "floor_id": floor_id,
                 "robot_xyz": (list(pose_xyz) if pose_xyz is not None else []),
+                "event_xyz": (list(event_xyz) if event_xyz is not None else None),
                 "receipt": receipt,
             }
             self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -1354,6 +1379,7 @@ class BackendChangeCurator:
                 "sampled_frames": sampled_frames,
                 "floor_id": floor_id,
                 "robot_xyz": (list(pose_xyz) if pose_xyz is not None else None),
+                "event_xyz": (list(event_xyz) if event_xyz is not None else None),
                 "evidence_ref": strip_path_str,
                 "roi_evidence_ref": roi_ref,
                 "confidence": finding["confidence"],
@@ -1664,12 +1690,12 @@ def execute_memory_recall_helper(runner: Any, query: str) -> tuple[dict[str, Any
                 episodic_events.append(ev_dict)
     ledger = getattr(runner, "curation_ledger", None)
     if ledger is not None and hasattr(ledger, "query_events"):
-        for ev in ledger.query_events(max_results=20).get("events", []):
+        for ev in ledger.query_events(max_results=30).get("events", []):
             if not isinstance(ev, Mapping):
                 continue
             hay = (
                 f"{ev.get('event_type', '')} {ev.get('summary', '')} "
-                f"{ev.get('floor_id', '')} {ev.get('room_id', '')}"
+                f"{ev.get('track_id', '')} {ev.get('floor_id', '')} {ev.get('room_id', '')}"
             ).lower()
             if not q_low or q_low in hay or any(tok in hay for tok in q_tokens):
                 ev_dict = dict(ev)
@@ -1677,6 +1703,32 @@ def execute_memory_recall_helper(runner: Any, query: str) -> tuple[dict[str, Any
                 if key not in seen_ep_keys:
                     seen_ep_keys.add(key)
                     episodic_events.append(ev_dict)
+    run_dir_raw = getattr(runner, "run_dir", None)
+    if run_dir_raw is not None:
+        digest_file = Path(run_dir_raw) / "backend_curation" / "episodic_digests.jsonl"
+        if digest_file.is_file():
+            try:
+                lines = digest_file.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+            except OSError:
+                lines = []
+            for raw_line in reversed(lines):
+                if not raw_line.strip():
+                    continue
+                try:
+                    ev = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, Mapping):
+                    continue
+                hay = (
+                    f"{ev.get('change_kind', '')} {ev.get('summary', '')} "
+                    f"{ev.get('signage_text', '')} {ev.get('benign_activity', '')} {ev.get('floor_id', '')}"
+                ).lower()
+                if not q_low or q_low in hay or any(tok in hay for tok in q_tokens):
+                    key = (ev.get("evidence_ref") or "", ev.get("change_kind") or "", ev.get("summary") or "")
+                    if key not in seen_ep_keys:
+                        seen_ep_keys.add(key)
+                        episodic_events.append(dict(ev))
     episodic_events = episodic_events[:5]
     for ev in episodic_events:
         for ref_key in ("evidence_ref", "roi_evidence_ref"):

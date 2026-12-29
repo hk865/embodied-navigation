@@ -50,6 +50,13 @@ from embodied_navigation.agent.adapters.patrol_recovery import (
     run_stuck_recovery_helper,
     run_yield_drill_helper,
 )
+from embodied_navigation.agent.adapters.s1_patrol_handoff import (
+    S1SubgoalKeyframeBuffer,
+    build_sandtable_and_revisit_cards,
+    handle_s1_verdict_side_effects,
+    ingest_s2_signage_observations,
+    maybe_resume_goto_after_preempt,
+)
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
     DEFAULT_TACTICAL_PLAYBOOKS,
@@ -133,9 +140,9 @@ def _is_action_confirmed_success(res: Mapping[str, Any] | None) -> bool:
         and res.get("success") is True
     )
 _DEFAULT_FAST_REDLINES = (
-    "输入图像为双联图：[左: 前视 RGB (~85° 视野) | 右: 360° 自车居中 SLAM BEV 俯视图 (±5m，车头朝上，黑=静态墙，白=可通行空地，红圆/橙箭=动态物体与1.5s预测位移，绿色三角=自车)]。",
-    "Prefix B 附带当前子目标开始时刻 t_0 锚点双联图，Delta Tail 附带当前 t_now 双联图；对比 t_0 与 t_now 以识别人员安全隐患（跌倒/异常躺倒/通道新阻断）或显著场景状态异常（物体被移走/位移），发现异常立刻设 signal=\"ANOMALY\"（疑似需复核设 \"NEED_INSPECT\"）并填简短 ASCII signal_note（<=32 字符）。",
-    "结合双联图与 Delta JSON 中的 robot_state（GOTO 或 IDLE_NO_GOAL）、sector_clearance_m（前/左/右/后静态墙距）、track_deltas（含 bearing_deg/dist_m/closing/ttc_s）及 action_progress 做 360° 避障决策：即使前视为空或处于 IDLE_NO_GOAL，只要任一方向（含侧后方）出现逼近动态目标(ttc_s<=3.0 或 dist_m<=2.2)，优先选择净空>=0.8m 的开阔方向避让（YIELD_LEFT/YIELD_RIGHT/STEP_BACK）或 HOLD_WAIT（risk>=2），严禁朝净空<0.5m 的墙面退让；四周无逼近目标且无异常时输出 CONT (risk=0)。",
+    "输入为双联图：[左:前视RGB | 右:360°自车居中Ego-BEV(±5m，红圆/橙箭=动态目标与预测位移)]。Prefix B含子目标起点t_0双联图，对比t_0与t_now识别跌倒/异常/物体移位并设signal=\"ANOMALY\"或\"NEED_INSPECT\"。",
+    "S0/SCAN在GOTO中自动避静态墙与停放车辆：若action_feasibility.CONT.ok为true且track_deltas无closing=true(ttc_s<=3.0)，必须输出CONT，禁因侧后墙0.5-0.7m或远处静止物误输出HOLD。",
+    "区分逼近冲突与静止阻挡：closing=true且ttc_s<=3.0才短暂HOLD或向safe_m>=0.6扇区让行；静止行人/车辆(v≈0)堵住FWD时优先选observed_free且safe_m>=0.5的DIAG_LEFT/DIAG_RIGHT绕行，避免死锁HOLD。",
 )
 
 
@@ -229,6 +236,9 @@ class Phase5EmbodiedLiveRunner:
         hedged_dispatcher: HedgedFastDispatcher | None = None,
         fast_action_schema: str = "legacy_playbooks",
         backend_curator: Any = None,
+        resume_subgoal_on_preempt: bool | None = None,
+        max_subgoal_preempt_resumes: int = 4,
+        inline_step_ocr: bool = True,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.capture_dir = self.run_dir / "capture"
@@ -279,7 +289,22 @@ class Phase5EmbodiedLiveRunner:
         self.curation_ledger = FourDCurationLedger(
             recent_lidar_support_fn=self._check_recent_static_support
         )
-        self.slow_session = AppendOnlySlowBrainSession()
+        self.slow_session = AppendOnlySlowBrainSession(
+            system_prompt=str(getattr(planner, "system_prompt", "") or "")
+        )
+        self.resume_subgoal_on_preempt = (
+            bool(resume_subgoal_on_preempt)
+            if resume_subgoal_on_preempt is not None
+            else (fast_action_schema in ("direction8", "direction12"))
+        )
+        self.max_subgoal_preempt_resumes = max(0, int(max_subgoal_preempt_resumes))
+        self.inline_step_ocr = bool(inline_step_ocr)
+        self._s1_keyframe_buf = S1SubgoalKeyframeBuffer(self.frames_dir)
+        self._inner_loop_resumes = 0
+        self._consecutive_boxed_holds = 0
+        self._last_measured_pts: np.ndarray | None = None
+        self._current_step_index = 0
+        self._current_floor_id = "F1"
         self.slow_session.update_intent_context(
             mission_mode="PATROL_WATCH" if self.two_floor_explore else "NAVIGATE",
             intent_brief=self.task_instruction[:200],
@@ -752,7 +777,7 @@ class Phase5EmbodiedLiveRunner:
             if callable(hint_fn):
                 sim_s = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
                 hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", sim_s)
-        if sig == "SUBGOAL_DONE" or (sig == "ANOMALY" and int(getattr(verdict, "risk", 0) or 0) >= 3):
+        if sig in ("SUBGOAL_DONE", "ANOMALY"):
             if (now - self._last_s1_wakeup_mono) >= 12.0:
                 self._urgent_s1_wakeup = True
                 self._last_s1_wakeup_mono = now
@@ -1127,29 +1152,55 @@ class Phase5EmbodiedLiveRunner:
         if isinstance(verdict, FastSelectorVerdict) and verdict.frame_seq > self._last_preempt_verdict_seq:
             self._last_preempt_verdict_seq = verdict.frame_seq
             self._record_s1_signal(verdict)
+            obs_now = waypoint_mailbox.read_observation(self.mailbox)
+            arb_verdict, arb_tag = handle_s1_verdict_side_effects(
+                verdict=verdict,
+                active_goto=active_goto,
+                resume_subgoal_on_preempt=self.resume_subgoal_on_preempt,
+                pose_now=_extract_pose(obs_now, self.pose_source),
+                sim_time_s=extract_observation_sim_time_s(obs_now),
+                floor_id=self._current_floor_id,
+                rgb_path=self._last_fast_rgb_path,
+                keyframe_buf=self._s1_keyframe_buf,
+                ledger=self.curation_ledger,
+                curation_lock=self._curation_lock,
+                curator=self.backend_curator,
+                dynamic_tracks_body=self._latest_dynamic_tracks_body,
+                action_feasibility=self._latest_action_feasibility,
+                measured_points_xyz=self._last_measured_pts,
+                static_grid=self._latest_static_grid,
+            )
+            if arb_tag == "suppressed_false_static_hold":
+                self._consec_preempt_hits = 0
+                self._consecutive_boxed_holds = 0
+                return None
             if not self.enable_fast_preemption:
                 return None
-            if verdict.direction_act is not None:
+            if arb_verdict.direction_act is not None:
                 is_preempt_verdict = (
-                    verdict.direction_act not in ("CONT", "FWD")
-                    or (verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2)
+                    arb_verdict.direction_act not in ("CONT", "FWD")
+                    or (arb_verdict.playbook_id in _PREEMPT_PLAYBOOKS and arb_verdict.risk >= 2)
                 )
-                is_continue_verdict = verdict.direction_act in ("CONT", "FWD") and not is_preempt_verdict
+                is_continue_verdict = arb_verdict.direction_act in ("CONT", "FWD") and not is_preempt_verdict
             else:
-                is_preempt_verdict = verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2
-                is_continue_verdict = verdict.playbook_id in ("CONT", "NOOP")
+                is_preempt_verdict = arb_verdict.playbook_id in _PREEMPT_PLAYBOOKS and arb_verdict.risk >= 2
+                is_continue_verdict = arb_verdict.playbook_id in ("CONT", "NOOP")
 
             if is_preempt_verdict:
                 self._consec_preempt_hits += 1
             elif is_continue_verdict:
                 self._consec_preempt_hits = 0
+                self._consecutive_boxed_holds = 0
 
             if (
-                self._consec_preempt_hits >= (1 if verdict.risk >= 3 else self.preemption_min_hits)
+                self._consec_preempt_hits >= (1 if arb_verdict.risk >= 3 else self.preemption_min_hits)
                 and is_preempt_verdict
                 and (now - self._last_preempt_time) >= self.preemption_cooldown_s
             ):
-                return self._execute_preemption(run_id, verdict, active_goto=active_goto)
+                res = self._execute_preemption(run_id, arb_verdict, active_goto=active_goto)
+                res["verdict"] = arb_verdict
+                res["arb_tag"] = arb_tag
+                return res
         return None
 
     def _wait_for_action(
@@ -1161,12 +1212,14 @@ class Phase5EmbodiedLiveRunner:
         pump_fast_selector: bool = False,
         fallback_rgb: str | Path | None = None,
         allow_preemption: bool = False,
+        resume_goal_xyz: Sequence[float] | None = None,
     ) -> dict[str, Any]:
-        """等待指定序号动作回执；运动中按 `fast_selector_hz` 泵送云端快选并在高风险时抢占避让。"""
+        """等待指定序号动作回执；运动中按 `fast_selector_hz` 泵送快选，非唤醒避让后留在内环续走原目标。"""
         cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
         deadline = time.monotonic() + float(timeout_s)
         period_s = 1.0 / self.fast_selector_hz
         last_pump = 0.0
+        resume_count = 0
         while time.monotonic() < deadline:
             waypoint_mailbox.write_heartbeat(self.mailbox)
             receipts = cursor.poll()
@@ -1181,6 +1234,16 @@ class Phase5EmbodiedLiveRunner:
             if allow_preemption:
                 preempt_res = self._poll_and_preempt_if_needed(run_id, active_goto=True)
                 if preempt_res is not None:
+                    if self.resume_subgoal_on_preempt and resume_goal_xyz is not None:
+                        resumed, seq, resume_count, done_res = maybe_resume_goto_after_preempt(
+                            runner=self, preempt_res=preempt_res, seq=seq, run_id=run_id,
+                            deadline=deadline, resume_count=resume_count, resume_goal_xyz=resume_goal_xyz,
+                            extract_pose_fn=_extract_pose, mailbox_mod=waypoint_mailbox,
+                        )
+                        if done_res is not None:
+                            return done_res
+                        if resumed:
+                            continue
                     return preempt_res
                 if self._urgent_s1_wakeup or self._urgent_backend_wakeup:
                     wake_reason = (
@@ -1275,6 +1338,7 @@ class Phase5EmbodiedLiveRunner:
         )
         self._latest_static_grid = grid
         recent_pts, pts_stamp_ns = load_recent_measured_points(self.run_dir, window_s=0.60)
+        self._last_measured_pts = recent_pts
         stamp_s = (pts_stamp_ns / 1e9) if pts_stamp_ns is not None else (stamp_ns / 1e9)
         overlays = self._live_track_extractor.update(
             recent_pts,
@@ -1593,8 +1657,10 @@ class Phase5EmbodiedLiveRunner:
                         "frontier_cells": 100,
                     }]
 
-                # 云端 VLM OCR 识字（零本地 OCR 依赖）
-                if self.ocr_backend is not None and rgb_path:
+                self._current_step_index = step
+                self._current_floor_id = "F2" if reached_floor2 else "F1"
+                # 云端 VLM OCR 识字（inline_step_ocr=False 时改由 S2 signage_texts + 后台策展读取）
+                if self.inline_step_ocr and self.ocr_backend is not None and rgb_path:
                     t_ocr = time.perf_counter()
                     det = self.ocr_backend.read_text(rgb_path)
                     ocr_ms = (time.perf_counter() - t_ocr) * 1000.0
@@ -1662,38 +1728,79 @@ class Phase5EmbodiedLiveRunner:
                     effective_feedback = f"{last_feedback}; s1_signals=[{sig_summary}]"
                 if any(n.get("request_safety_hold") for n in backend_notes):
                     effective_feedback = f"{effective_feedback}; backend_safety_hold_requested=true"
-                self.slow_session.append_user_turn(
-                    f"step={step} xyz={[round(v, 2) for v in robot_xyz]} "
-                    f"yaw_deg={round(math.degrees(yaw_rad), 1)} "
-                    f"travel_m={round(eff_travel_m, 2)} feedback={effective_feedback[:200]}"
-                )
-                decision = self.planner.decide(
-                    task_instruction=self.task_instruction,
-                    step_index=step,
+                s1_captions, s1_kf_paths = self._s1_keyframe_buf.drain_handoff()
+                s2_sim_now = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
+                sandtable_map_path, revisit_cards, revisit_imgs = build_sandtable_and_revisit_cards(
+                    run_dir=self.run_dir,
+                    frames_dir=self.frames_dir,
+                    step=step,
                     robot_xyz=robot_xyz,
                     yaw_rad=yaw_rad,
-                    candidates=candidates,
-                    memory_l0=self.memory.l0_global_topology(),
-                    target_label=self.target_label,
-                    stop_radius_m=self.stop_radius_m,
-                    estimated_travel_m=eff_travel_m,
-                    last_feedback=effective_feedback,
-                    tool_recall_result=self._last_recall_result,
-                    rgb_path=rgb_path,
-                    local_map_path=local_map_path,
-                    extra_rgb_paths=self._last_recall_images,
-                    recent_history=self._recent_history[-6:],
-                    signage_ocr_notes=self._signage_ocr_notes[-8:],
-                    dynamic_events=dynamic_events,
-                    sector_clearance_m=self._latest_sector_clearance,
+                    sim_time_s=s2_sim_now,
+                    floor_id=self._current_floor_id,
+                    visited_xyz=self._visited_xyz,
+                    ledger=self.curation_ledger,
+                    anchor_index=self.anchor_index,
+                    active_chart_npz=self._active_chart_npz,
+                    fallback_local_map_path=local_map_path,
+                    static_grid=self._latest_static_grid,
                 )
+                extra_s2_imgs = [*revisit_imgs, *self._last_recall_images]
+                is_opencode_planner = isinstance(self.planner, OpenCodeTaskPlanner)
+                if not is_opencode_planner:
+                    self.slow_session.append_user_turn(
+                        f"step={step} xyz={[round(v, 2) for v in robot_xyz]} "
+                        f"yaw_deg={round(math.degrees(yaw_rad), 1)} "
+                        f"travel_m={round(eff_travel_m, 2)} feedback={effective_feedback[:200]}"
+                    )
+                decide_kw: dict[str, Any] = {
+                    "task_instruction": self.task_instruction,
+                    "step_index": step,
+                    "robot_xyz": robot_xyz,
+                    "yaw_rad": yaw_rad,
+                    "candidates": candidates,
+                    "memory_l0": self.memory.l0_global_topology(),
+                    "target_label": self.target_label,
+                    "stop_radius_m": self.stop_radius_m,
+                    "estimated_travel_m": eff_travel_m,
+                    "last_feedback": effective_feedback,
+                    "tool_recall_result": self._last_recall_result,
+                    "rgb_path": rgb_path,
+                    "local_map_path": sandtable_map_path,
+                    "extra_rgb_paths": extra_s2_imgs,
+                    "recent_history": self._recent_history[-6:],
+                    "signage_ocr_notes": self._signage_ocr_notes[-8:],
+                    "dynamic_events": dynamic_events,
+                    "sector_clearance_m": self._latest_sector_clearance,
+                }
+                if is_opencode_planner:
+                    decide_kw.update(
+                        {
+                            "s1_enroute_keyframes": s1_captions,
+                            "s1_keyframe_paths": s1_kf_paths,
+                            "revisit_state_cards": revisit_cards,
+                            "slow_session": self.slow_session,
+                            "compaction_summary": f"step={step} floor={self._current_floor_id} travel={eff_travel_m:.1f}m signs={len(self._signage_ocr_notes)}",
+                        }
+                    )
+                decision = self.planner.decide(**decide_kw)
                 self._ingest_planner_observations(
                     step,
                     robot_xyz,
                     yaw_rad,
                     rgb_path,
                     decision,
-                    floor_id=("F2" if reached_floor2 else "F1"),
+                    floor_id=self._current_floor_id,
+                )
+                ingest_s2_signage_observations(
+                    self,
+                    decision,
+                    step=step,
+                    robot_xyz=robot_xyz,
+                    yaw_rad=yaw_rad,
+                    rgb_path=rgb_path,
+                    floor_id=self._current_floor_id,
+                    ocr_events=ocr_events,
                 )
                 with self._curation_lock:
                     ingest_s2_curation_and_intent(
@@ -1702,37 +1809,22 @@ class Phase5EmbodiedLiveRunner:
                         step=step,
                         sim_time_s=extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox)),
                         robot_xyz=robot_xyz,
-                        floor_id=("F2" if reached_floor2 else "F1"),
+                        floor_id=self._current_floor_id,
                     )
                 # 单步内至多执行 1 次真实 query_memory 召回，随后立即再决策一次。
                 if decision.action == "query_memory":
                     recall, recall_imgs = self._execute_memory_recall(decision.query or self.target_label or "")
                     self._last_recall_result = recall
                     self._last_recall_images = recall_imgs
-                    self.slow_session.append_assistant_and_tool_results(
-                        {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)},
-                        [{"role": "tool", "name": "query_memory", "content": json.dumps(recall, ensure_ascii=False)[:1200]}],
-                    )
-                    decision = self.planner.decide(
-                        task_instruction=self.task_instruction,
-                        step_index=step,
-                        robot_xyz=robot_xyz,
-                        yaw_rad=yaw_rad,
-                        candidates=candidates,
-                        memory_l0=self.memory.l0_global_topology(),
-                        target_label=self.target_label,
-                        stop_radius_m=self.stop_radius_m,
-                        estimated_travel_m=eff_travel_m,
-                        last_feedback=f"query_memory({decision.query or self.target_label}) completed",
-                        tool_recall_result=self._last_recall_result,
-                        rgb_path=rgb_path,
-                        local_map_path=local_map_path,
-                        extra_rgb_paths=self._last_recall_images,
-                        recent_history=self._recent_history[-6:],
-                        signage_ocr_notes=self._signage_ocr_notes[-8:],
-                        dynamic_events=dynamic_events,
-                        sector_clearance_m=self._latest_sector_clearance,
-                    )
+                    if not is_opencode_planner:
+                        self.slow_session.append_assistant_and_tool_results(
+                            {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)},
+                            [{"role": "tool", "name": "query_memory", "content": json.dumps(recall, ensure_ascii=False)[:1200]}],
+                        )
+                    decide_kw["last_feedback"] = f"query_memory({decision.query or self.target_label}) completed"
+                    decide_kw["tool_recall_result"] = self._last_recall_result
+                    decide_kw["extra_rgb_paths"] = [*revisit_imgs, *self._last_recall_images]
+                    decision = self.planner.decide(**decide_kw)
                 if delivered_signals:
                     consumed_ids = {id(item) for item in delivered_signals}
                     self._pending_s1_signals = [
@@ -1756,9 +1848,10 @@ class Phase5EmbodiedLiveRunner:
                     self._consecutive_scans = 0
                 if decision.action == "stop_claim":
                     if self.target_travel_m is None or eff_travel_m >= self.target_travel_m:
-                        self.slow_session.append_assistant_and_tool_results(
-                            {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
-                        )
+                        if not is_opencode_planner:
+                            self.slow_session.append_assistant_and_tool_results(
+                                {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
+                            )
                         self.slow_session.update_intent_context(
                             mission_mode="NAVIGATE",
                             clear_goal=True,
@@ -1777,105 +1870,63 @@ class Phase5EmbodiedLiveRunner:
                             latency_ms=decision.latency_ms,
                         )
 
-                self.slow_session.append_assistant_and_tool_results(
-                    {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
-                )
-                dec_usage = getattr(decision, "usage", None)
-                if isinstance(dec_usage, dict):
-                    self.slow_session.record_usage(
-                        prompt_tokens=dec_usage.get("prompt_tokens"),
-                        cache_hit_tokens=dec_usage.get("cache_hit_tokens"),
+                if not is_opencode_planner:
+                    self.slow_session.append_assistant_and_tool_results(
+                        {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
                     )
+                    dec_usage = getattr(decision, "usage", None)
+                    if isinstance(dec_usage, dict):
+                        self.slow_session.record_usage(
+                            prompt_tokens=dec_usage.get("prompt_tokens"),
+                            cache_hit_tokens=dec_usage.get("cache_hit_tokens"),
+                        )
 
                 s2_sim = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
+                goto_goal_xyz: list[float] | None = None
+                goto_label = ""
                 if decision.action == "goto_candidate" and decision.target_id in cand_map:
                     cand = cand_map[decision.target_id]
-                    goal_xyz = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
-                    self._current_robot_state = f"GOTO_{decision.target_id}"
-                    self._current_goal_xyz = [float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])]
-                    self.slow_session.update_intent_context(
-                        mission_mode="NAVIGATE",
-                        goal_rel_m=self._relative_goal_body(robot_xyz, yaw_rad, self._current_goal_xyz),
-                        target_hint=self.target_label or decision.target_label or "",
-                    )
-                    self._consec_preempt_hits = 0
-                    self._action_epoch += 1
-                    self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
-                    if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
-                    req = waypoint_mailbox.submit(
-                        self.mailbox,
-                        action="goto",
-                        goal=[float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])],
-                        ttl_s=self.step_timeout_s,
-                        pose_source=self.pose_source,
-                        run_id=run_id,
-                        extra={"action_epoch": self._action_epoch},
-                    )
-                    accepted_goals += 1
-                    res = self._wait_for_action(
-                        int(req["seq"]),
-                        run_id,
-                        timeout_s=self.step_timeout_s,
-                        pump_fast_selector=True,
-                        fallback_rgb=rgb_path,
-                        allow_preemption=True,
-                    )
-                    self._current_robot_state = "IDLE_NO_GOAL"
-                    self._current_goal_xyz = None
-                    self.slow_session.update_intent_context(clear_goal=True)
-                    if res.get("success"):
-                        reached_goals += 1
-                    elif not res.get("preempted"):
-                        self._blacklist[str(decision.target_id)] = step + 3
-                        self._run_stuck_recovery(run_id, step)
-                    exec_info = {"seq": req["seq"], "target_id": decision.target_id, "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
-                    last_feedback = f"goto {decision.target_id} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
+                    raw_g = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
+                    goto_goal_xyz = [float(raw_g[0]), float(raw_g[1]), float(raw_g[2])]
+                    goto_label = str(decision.target_id)
                 elif decision.action == "goto_xyz" and decision.xyz is not None and len(decision.xyz) == 3:
-                    goal_xyz = [float(decision.xyz[0]), float(decision.xyz[1]), float(decision.xyz[2])]
-                    self._current_robot_state = "GOTO_XYZ"
-                    self._current_goal_xyz = list(goal_xyz)
+                    goto_goal_xyz = [float(decision.xyz[0]), float(decision.xyz[1]), float(decision.xyz[2])]
+                    goto_label = "XYZ"
+                if goto_goal_xyz is not None:
+                    self._current_robot_state = f"GOTO_{goto_label}"
+                    self._current_goal_xyz = list(goto_goal_xyz)
                     self.slow_session.update_intent_context(
                         mission_mode="NAVIGATE",
-                        goal_rel_m=self._relative_goal_body(robot_xyz, yaw_rad, goal_xyz),
+                        goal_rel_m=self._relative_goal_body(robot_xyz, yaw_rad, goto_goal_xyz),
                         target_hint=self.target_label or decision.target_label or "",
                     )
                     self._consec_preempt_hits = 0
+                    self._consecutive_boxed_holds = 0
                     self._action_epoch += 1
+                    self._s1_keyframe_buf.reset(step_index=step, start_xyz=robot_xyz, start_yaw_rad=yaw_rad, start_sim_s=s2_sim)
                     self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
-                    req = waypoint_mailbox.submit(
-                        self.mailbox,
-                        action="goto",
-                        goal=goal_xyz,
-                        ttl_s=self.step_timeout_s,
-                        pose_source=self.pose_source,
-                        run_id=run_id,
-                        extra={"action_epoch": self._action_epoch},
-                    )
+                    req = waypoint_mailbox.submit(self.mailbox, action="goto", goal=goto_goal_xyz, ttl_s=self.step_timeout_s, pose_source=self.pose_source, run_id=run_id, extra={"action_epoch": self._action_epoch})
                     accepted_goals += 1
-                    res = self._wait_for_action(
-                        int(req["seq"]),
-                        run_id,
-                        timeout_s=self.step_timeout_s,
-                        pump_fast_selector=True,
-                        fallback_rgb=rgb_path,
-                        allow_preemption=True,
-                    )
+                    res = self._wait_for_action(int(req["seq"]), run_id, timeout_s=self.step_timeout_s, pump_fast_selector=True, fallback_rgb=rgb_path, allow_preemption=True, resume_goal_xyz=goto_goal_xyz)
                     self._current_robot_state = "IDLE_NO_GOAL"
                     self._current_goal_xyz = None
                     self.slow_session.update_intent_context(clear_goal=True)
                     if res.get("success"):
                         reached_goals += 1
                     elif not res.get("preempted"):
+                        if goto_label != "XYZ":
+                            self._blacklist[goto_label] = step + 3
                         self._run_stuck_recovery(run_id, step)
-                    exec_info = {"seq": req["seq"], "goal_xyz": [round(v, 3) for v in goal_xyz], "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
-                    last_feedback = f"goto_xyz {exec_info['goal_xyz']} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
+                    g_round = [round(v, 3) for v in goto_goal_xyz]
+                    exec_info = {"seq": req["seq"], ("target_id" if goto_label != "XYZ" else "goal_xyz"): (goto_label if goto_label != "XYZ" else g_round), "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
+                    last_feedback = f"goto {goto_label if goto_label != 'XYZ' else g_round} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
                 elif decision.action == "scan":
                     self._action_epoch += 1
                     self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     self.slow_session.update_intent_context(mission_mode="SCAN_ROOM", clear_goal=True)
                     self._update_mode_progress(yaw_rad)
-                    ok_cnt = self._run_panoramic_scan(run_id, steps=1, step_deg=60.0)
+                    ok_cnt = self._run_panoramic_scan(run_id, steps=1, step_deg=45.0)
                     exec_info = {"status": "completed" if ok_cnt else "failed", "success": bool(ok_cnt)}
                     last_feedback = f"scan -> {exec_info['status']}"
                 elif decision.action == "maneuver":
@@ -1979,6 +2030,9 @@ class Phase5EmbodiedLiveRunner:
             "curation_events": curation_snapshot,
             "dispatch_contacts": dispatch_snapshot,
             "preemption_events": list(self._preemption_events),
+            "s1_inner_loop_resumes": self._inner_loop_resumes,
+            "s1_keyframe_digests": self._s1_keyframe_buf.export_episode_digests(),
+            "slow_session": self.slow_session.stats(),
             "stair_climb": self._stair_climb_summary,
             "floor_summary": {
                 "min_z_m": (round(min_z_m, 3) if min_z_m is not None else None),

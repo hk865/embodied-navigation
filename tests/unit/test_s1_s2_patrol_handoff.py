@@ -1,0 +1,595 @@
+"""S1 内环续航、沿途关键帧交接、S2 只追加会话、4D 台账折叠与沙盘重访卡单元测试。"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+from embodied_navigation.agent.adapters.backend_change_curator import (
+    BackendChangeCurator,
+    execute_memory_recall_helper,
+)
+from embodied_navigation.agent.adapters.dynanav_phase5_runner import Phase5EmbodiedLiveRunner
+from embodied_navigation.agent.adapters.dynanav_streaming import (
+    OpenCodeTaskPlanner,
+    TaskDecision,
+)
+from embodied_navigation.agent.adapters.ego_bev_renderer import (
+    StaticFloorGrid,
+    compute_action_feasibility,
+)
+from embodied_navigation.agent.adapters.living_patrol_exam import (
+    build_memory_summary,
+)
+from embodied_navigation.agent.adapters.patrol_recovery import run_panoramic_scan_helper
+from embodied_navigation.agent.adapters.s1_patrol_handoff import (
+    S1SubgoalKeyframeBuffer,
+    arbitrate_s1_verdict_for_inner_loop,
+    build_sandtable_and_revisit_cards,
+    estimate_target_event_xyz,
+    ingest_s2_signage_observations,
+    record_s1_event_to_ledger_and_curator,
+)
+from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
+from embodied_navigation.agent.runtime.append_only_slow_session import AppendOnlySlowBrainSession
+from embodied_navigation.agent.tools.embodied_tools.four_d_curation import FourDCurationLedger
+from embodied_navigation.common.llm_config import LlmClientConfig
+from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts import (
+    MemoryAnchorRecord,
+)
+from embodied_navigation.planning.exploration import waypoint_mailbox
+
+
+def _make_open_grid(*, half_cells: int = 30, res: float = 0.10, level_z_m: float = 0.0) -> StaticFloorGrid:
+    """构造以原点为中心的均匀空地占据栅格。"""
+    xs, ys = np.meshgrid(
+        np.arange(-half_cells, half_cells + 1, dtype=np.int32),
+        np.arange(-half_cells, half_cells + 1, dtype=np.int32),
+    )
+    return StaticFloorGrid(
+        ix=xs.ravel(),
+        iy=ys.ravel(),
+        code=np.zeros(xs.size, dtype=np.int32),
+        resolution_m=res,
+        level_z_m=level_z_m,
+    )
+
+
+def _init_mailbox(run_dir: Path, *, sim_s: float = 10.0, xyz=(0.0, 0.0, 0.0), yaw_rad: float = 0.0) -> tuple[Path, str]:
+    """初始化包含新鲜位姿与仿真时间戳的桩邮箱。"""
+    mailbox = waypoint_mailbox.mailbox_for(run_dir / "capture")
+    mailbox.mkdir(parents=True, exist_ok=True)
+    run_id = waypoint_mailbox.run_id_for(mailbox)
+    (mailbox / "observation.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "sim_s": sim_s,
+                "poses": {"backend_corrected": {"position_xyz_m": list(xyz), "yaw_rad": yaw_rad}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return mailbox, run_id
+
+
+class _StubPlanner:
+    """最小确定性慢脑桩。"""
+
+    def __init__(self, decisions: list[TaskDecision] | None = None) -> None:
+        self.allowed_image_roots = None
+        self.system_prompt = "STUB_SYS"
+        self.decisions = list(decisions or [TaskDecision(action="stop_claim", reason="done")])
+        self.calls: list[dict] = []
+
+    def decide(self, **kwargs) -> TaskDecision:
+        self.calls.append(kwargs)
+        if self.decisions:
+            return self.decisions.pop(0)
+        return TaskDecision(action="stop_claim", reason="done")
+
+
+class _SequencePoller:
+    """按队列顺序返回指定快选裁决的离线桩。"""
+
+    def __init__(self, items: list[FastSelectorVerdict]) -> None:
+        self._items = list(items)
+        self._last_epoch = 1
+
+    def submit(self, _payload, *, action_epoch=0, frame_seq=0) -> bool:
+        del frame_seq
+        self._last_epoch = int(action_epoch)
+        return True
+
+    def poll_latest(self) -> FastSelectorVerdict | None:
+        if not self._items:
+            return None
+        raw = self._items.pop(0)
+        return FastSelectorVerdict(
+            playbook_id=raw.playbook_id,
+            risk=raw.risk,
+            target_id=raw.target_id,
+            reason_code=raw.reason_code,
+            action_epoch=self._last_epoch,
+            state_epoch=raw.state_epoch,
+            frame_seq=raw.frame_seq,
+            capture_time_s=time.monotonic(),
+            latency_ms=raw.latency_ms,
+            escalate=raw.escalate,
+            pace=raw.pace,
+            direction_act=raw.direction_act,
+            signal=raw.signal,
+            signal_note=raw.signal_note,
+        )
+
+    def metrics(self) -> dict:
+        return {}
+
+    def shutdown(self) -> None:
+        return None
+
+
+class S1S2PatrolHandoffTests(unittest.TestCase):
+    """覆盖 S1 内环续航、沿途关键帧、S2 只追加会话、4D 台账折叠与沙盘重访卡。"""
+
+    def test_s1_arbitration_suppresses_static_hold_and_bypasses_stationary_blocker(self) -> None:
+        open_grid = _make_open_grid()
+        feas_open = compute_action_feasibility(open_grid, (), (0.0, 0.0, 0.0), 0.0, turning_circle_safe=True)
+        hold_v = FastSelectorVerdict(
+            playbook_id="HOLD_WAIT", risk=2, direction_act="HOLD", pace="cautious", reason_code="rear_wall_0.6m", frame_seq=1
+        )
+        # 1) 无逼近动态目标且前向空旷 -> 抑制误报静态墙 HOLD
+        v_cont, tag_cont = arbitrate_s1_verdict_for_inner_loop(
+            hold_v, active_goto=True, dynamic_tracks_body=[], action_feasibility=feas_open
+        )
+        self.assertEqual(tag_cont, "suppressed_false_static_hold")
+        self.assertEqual(v_cont.direction_act, "CONT")
+        self.assertEqual(v_cont.risk, 0)
+
+        # 2) 动态逼近冲突（closing=True, ttc<=3.0）-> 保留短暂 HOLD
+        v_close, tag_close = arbitrate_s1_verdict_for_inner_loop(
+            hold_v,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T1", "dist_m": 2.0, "bearing_deg": 5.0, "rel_speed_mps": 1.0, "closing": True, "ttc_s": 1.5}],
+            action_feasibility=feas_open,
+        )
+        self.assertEqual(tag_close, "closing_conflict_hold")
+        self.assertEqual(v_close.direction_act, "HOLD")
+
+        # 3) 前方左侧静止行人阻挡 -> 改写为右侧斜前绕行短跳
+        v_byp, tag_byp = arbitrate_s1_verdict_for_inner_loop(
+            hold_v,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T2", "dist_m": 1.5, "bearing_deg": 10.0, "rel_speed_mps": 0.02, "closing": False, "ttc_s": None}],
+            action_feasibility=feas_open,
+        )
+        self.assertEqual(tag_byp, "stationary_lateral_bypass")
+        self.assertEqual(v_byp.direction_act, "DIAG_RIGHT")
+        self.assertEqual(v_byp.playbook_id, "YIELD_RIGHT")
+
+    def test_s1_inner_loop_resumes_goto_and_keeps_prefix_b_pinned_then_wakes_on_anomaly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+            rgb_path = run_dir / "rgb.jpg"
+            Image.new("RGB", (64, 48), (110, 120, 130)).save(rgb_path)
+            receipts_path = mailbox / "receipts.jsonl"
+            stop_evt = threading.Event()
+            seen_actions: list[str] = []
+
+            def _responder() -> None:
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.005)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            act = str(req.get("action"))
+                            seen_actions.append(act)
+                            if act == "goto":
+                                # 确定性挂起首个 goto (seq=1) 等待 S1 避让；续走的新 goto (seq>=3) 立即完成
+                                if seq == 1:
+                                    continue
+                                ev = "waypoint_reached"
+                            elif act == "cancel":
+                                ev = "cancel_accepted"
+                            elif act == "stop":
+                                ev = "stop_accepted"
+                            else:
+                                ev = "maneuver_complete"
+                            with receipts_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"run_id": run_id, "seq": seq, "event": ev}) + "\n")
+                    time.sleep(0.005)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            planner = _StubPlanner(
+                decisions=[
+                    TaskDecision(action="goto_candidate", target_id="F1", reason="go_f1"),
+                    TaskDecision(action="stop_claim", reason="done"),
+                ]
+            )
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Patrol",
+                    planner=planner,  # type: ignore[arg-type]
+                    run_yield_drill=False,
+                    stop_on_exit=True,
+                    enable_fast_preemption=True,
+                    preemption_cooldown_s=0.0,
+                    step_timeout_s=8.0,
+                    fast_action_schema="direction12",
+                    snapshot_fn=lambda _tag: {
+                        "products": {
+                            "rgb": str(rgb_path),
+                            "height_charts": [{"z_center_m": 0.0, "candidates": [{"id": "F1", "xy": [4.0, 0.0], "z": 0.0}]}],
+                        }
+                    },
+                )
+                runner._latest_dynamic_tracks_body = [
+                    {"track_id": "T1", "center_xyz": [1.8, 0.0, 0.0], "dist_m": 1.8, "bearing_deg": 0.0, "rel_speed_mps": 0.8, "closing": True, "ttc_s": 1.5}
+                ]
+                runner._fast_runner = _SequencePoller(  # type: ignore[assignment]
+                    [
+                        FastSelectorVerdict(
+                            playbook_id="HOLD_WAIT",
+                            risk=2,
+                            direction_act="HOLD",
+                            pace="cautious",
+                            reason_code="ped_closing",
+                            frame_seq=1,
+                        )
+                    ]
+                )
+                # 提前冻结一个 S2 锚点以验证内环续走不覆写 _s2_subgoal_epoch
+                report = runner.run(max_steps=2)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+            self.assertIn("cancel", seen_actions)
+            self.assertIn("stop", seen_actions)
+            self.assertGreaterEqual(seen_actions.count("goto"), 1)
+            self.assertEqual(report["terminal_status"], "stop_claim")
+            self.assertEqual(report["accepted_goals"], 1)
+            self.assertEqual(report["reached_goals"], 1)
+            self.assertEqual(report["s1_inner_loop_resumes"], 1)
+            # 验证 S2 子目标锚点仅创建一次且未被内环续走覆盖
+            anchors = sorted((run_dir / "phase5_frames").glob("anchor_ep_*.jpg"))
+            self.assertEqual(len(anchors), 1)
+
+    def test_narrow_gap_scan_sidesteps_before_yaw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+            receipts_path = mailbox / "receipts.jsonl"
+            stop_evt = threading.Event()
+            seen_actions: list[str] = []
+
+            def _responder() -> None:
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.01)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            act = str(req.get("action"))
+                            seen_actions.append(act)
+                            ev = {"goto": "waypoint_reached", "yaw": "yaw_complete"}.get(act, "maneuver_complete")
+                            with receipts_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"run_id": run_id, "seq": seq, "event": ev}) + "\n")
+                    time.sleep(0.01)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Patrol",
+                    planner=_StubPlanner(),  # type: ignore[arg-type]
+                    run_yield_drill=False,
+                    stop_on_exit=False,
+                )
+                runner._last_turning_circle_safe = False
+                runner._latest_sector_clearance = {"front": 0.45, "left": 2.0, "right": 2.0, "back": 1.0}
+                runner._latest_action_feasibility = {
+                    "DIAG_LEFT": {"status": "observed_free", "safe_step_m": 0.8},
+                }
+                ok = run_panoramic_scan_helper(runner, run_id, steps=1, step_deg=45.0)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+            self.assertEqual(ok, 1)
+            self.assertEqual(seen_actions, ["goto", "yaw"])
+
+    def test_s1_keyframe_buffer_and_s2_signage_ingestion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            frames_dir = run_dir / "phase5_frames"
+            rgb_path = run_dir / "live.jpg"
+            Image.new("RGB", (320, 180), (80, 120, 160)).save(rgb_path)
+            buf = S1SubgoalKeyframeBuffer(frames_dir, max_keyframes=4, baseline_dist_m=3.2)
+            buf.reset(step_index=1, start_xyz=(0.0, 0.0, 0.0), start_yaw_rad=0.0, start_sim_s=10.0)
+
+            # 第 1 帧：基线未达阈值，不采样
+            v_cont = FastSelectorVerdict(playbook_id="CONT", risk=0, direction_act="CONT", frame_seq=1)
+            self.assertIsNone(
+                buf.maybe_sample(rgb_path=rgb_path, verdict=v_cont, robot_xyz=(0.5, 0.0, 0.0), yaw_rad=0.0, sim_time_s=10.5)
+            )
+            # 第 2 帧：非 CONT 动作变化触发采样
+            v_byp = FastSelectorVerdict(playbook_id="YIELD_LEFT", risk=2, direction_act="DIAG_LEFT", reason_code="static_person", frame_seq=2)
+            s1 = buf.maybe_sample(rgb_path=rgb_path, verdict=v_byp, robot_xyz=(0.6, 0.0, 0.0), yaw_rad=0.0, sim_time_s=11.0)
+            self.assertIsNotNone(s1)
+            # 第 3 帧：同一动作在 4s/1.2m 内去重跳过
+            self.assertIsNone(
+                buf.maybe_sample(rgb_path=rgb_path, verdict=v_byp, robot_xyz=(0.8, 0.0, 0.0), yaw_rad=0.0, sim_time_s=12.0)
+            )
+            # 第 4 帧：位移 >= 3.2m 触发基线采样
+            s2 = buf.maybe_sample(rgb_path=rgb_path, verdict=v_cont, robot_xyz=(4.0, 0.0, 0.0), yaw_rad=0.0, sim_time_s=14.0)
+            self.assertIsNotNone(s2)
+
+            captions, paths = buf.drain_handoff()
+            self.assertEqual(len(captions), 2)
+            self.assertEqual(len(paths), 2)
+            self.assertTrue(all(p.is_file() for p in paths))
+
+            # 验证 S2 signage_texts 去重写入 AnchorIndex
+            _init_mailbox(run_dir)
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol",
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                inline_step_ocr=False,
+            )
+            ocr_events: list[dict] = []
+            dec = TaskDecision(
+                action="goto_xyz",
+                xyz=(2.0, 0.0, 0.0),
+                signage_texts=("TIDELINE PHARMACY", "TIDELINE PHARMACY"),
+                observed_objects=({"label": "pharmacy sign", "dist_m": 3.0, "bearing_deg": 15.0, "confidence": 0.9},),
+            )
+            added = ingest_s2_signage_observations(
+                runner, dec, step=1, robot_xyz=(0.0, 0.0, 0.0), yaw_rad=0.0, rgb_path=rgb_path, floor_id="F1", ocr_events=ocr_events
+            )
+            self.assertEqual(added, 1)
+            self.assertEqual(len(ocr_events), 1)
+            self.assertEqual(runner.anchor_index.size, 1)
+
+    def test_s1_events_fold_into_ledger_hint_curator_and_exam_reads_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            _init_mailbox(run_dir)
+            ledger = FourDCurationLedger()
+            lock = threading.Lock()
+            hints: list[tuple[str, float]] = []
+
+            class _FakeCurator:
+                def attach_runner_sinks(self, **_kw) -> None:
+                    return None
+
+                def notify_external_hint(self, reason: str, sim_s: float) -> None:
+                    hints.append((reason, sim_s))
+
+                def query_episodic_memory(self, _q: str = "", top_k: int = 5):
+                    del top_k
+                    return []
+
+            curator = _FakeCurator()
+            # 安全 CONT 绝不写入台账
+            self.assertIsNone(
+                record_s1_event_to_ledger_and_curator(
+                    ledger=ledger,
+                    curation_lock=lock,
+                    curator=curator,
+                    verdict=FastSelectorVerdict(playbook_id="CONT", risk=0, direction_act="CONT", frame_seq=1),
+                    sim_time_s=10.0,
+                    robot_xyz=(0.0, 0.0, 0.0),
+                    yaw_rad=0.0,
+                    floor_id="F1",
+                )
+            )
+            self.assertEqual(len(ledger.events), 0)
+
+            track = [{"track_id": "T3", "center_xyz": [2.2, 0.6, 0.2], "dist_m": 2.28, "bearing_deg": 15.2, "closing": False}]
+            v_hold = FastSelectorVerdict(playbook_id="HOLD_WAIT", risk=2, direction_act="HOLD", reason_code="person_crouch_box", frame_seq=2)
+            r1 = record_s1_event_to_ledger_and_curator(
+                ledger=ledger, curation_lock=lock, curator=curator, verdict=v_hold,
+                sim_time_s=12.0, robot_xyz=(0.0, 0.0, 0.0), yaw_rad=0.0, floor_id="F1", dynamic_tracks_body=track,
+            )
+            r2 = record_s1_event_to_ledger_and_curator(
+                ledger=ledger, curation_lock=lock, curator=curator, verdict=v_hold,
+                sim_time_s=15.0, robot_xyz=(0.2, 0.0, 0.0), yaw_rad=0.0, floor_id="F1", dynamic_tracks_body=track,
+            )
+            assert r1 is not None and r2 is not None
+            self.assertFalse(r1["deduplicated"])
+            self.assertTrue(r2["deduplicated"])
+            self.assertEqual(len(ledger.events), 1)
+            self.assertEqual(ledger.events[0]["repeat_count"], 2)
+            self.assertEqual(ledger.events[0]["track_id"], "T3")
+            # 投影目标坐标应落在 [2.2, 0.6, 0.2] 而非自车 [0, 0, 0]
+            self.assertEqual(ledger.events[0]["xyz_m"], [2.2, 0.6, 0.2])
+            self.assertEqual(len(hints), 1)
+            self.assertIn("2.3m", hints[0][0])
+
+            # 校验 query_memory 读取折叠台账与磁盘 episodic_digests.jsonl
+            bc_dir = run_dir / "backend_curation"
+            bc_dir.mkdir(parents=True, exist_ok=True)
+            (bc_dir / "episodic_digests.jsonl").write_text(
+                json.dumps({"win_id": 1, "change_kind": "routine_pedestrian", "summary": "worker crouching near bench", "floor_id": "F1", "event_xyz": [2.2, 0.6, 0.2]}) + "\n",
+                encoding="utf-8",
+            )
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol",
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                backend_curator=curator,
+            )
+            runner.curation_ledger = ledger
+            recall, _imgs = execute_memory_recall_helper(runner, "T3")
+            self.assertTrue(any(ev.get("track_id") == "T3" for ev in recall["episodic_events"]))
+            recall_disk, _imgs2 = execute_memory_recall_helper(runner, "bench")
+            self.assertTrue(any("bench" in str(ev.get("summary", "")) for ev in recall_disk["episodic_events"]))
+
+            # 校验终局问卷记忆摘要包含 s1_keyframe_digests 与 event_xyz
+            exam_mem = build_memory_summary(
+                {"curation_events": ledger.query_events(), "s1_keyframe_digests": [{"kf_tag": "S1_KF1", "act": "DIAG_RIGHT"}]},
+                [{"win_id": 1, "event_xyz": [2.2, 0.6, 0.2], "change_kind": "routine_pedestrian"}],
+            )
+            self.assertEqual(len(exam_mem["s1_keyframe_digests"]), 1)
+            self.assertEqual(exam_mem["episodic_digests"][0]["event_xyz"], [2.2, 0.6, 0.2])
+
+    def test_append_only_slow_session_wired_into_opencode_planner_and_compacts(self) -> None:
+        cfg = LlmClientConfig(
+            provider="deepseek_official",
+            api_key="sk-test",
+            timeout_s=10.0,
+            supports_vision=False,
+        )
+        planner = OpenCodeTaskPlanner(cfg)
+        session = AppendOnlySlowBrainSession(compaction_threshold_tokens=5000)
+        captured_requests: list[list[dict]] = []
+        usage_seq = [
+            {"prompt_tokens": 1000, "completion_tokens": 60, "cache_hit_tokens": 0, "total_tokens": 1060},
+            {"prompt_tokens": 1800, "completion_tokens": 60, "cache_hit_tokens": 900, "total_tokens": 1860},
+            {"prompt_tokens": 6000, "completion_tokens": 60, "cache_hit_tokens": 1700, "total_tokens": 6060},
+        ]
+
+        def _fake_stream(messages: list[dict]) -> str:
+            captured_requests.append(json.loads(json.dumps(messages)))
+            planner.transport.last_usage = usage_seq[len(captured_requests) - 1]
+            return json.dumps({"action": "scan", "reason": f"step_{len(captured_requests)}"})
+
+        with mock.patch.object(planner, "stream_completion", side_effect=_fake_stream):
+            for idx in range(1, 4):
+                dec = planner.decide(
+                    task_instruction="Patrol street",
+                    step_index=idx,
+                    robot_xyz=(float(idx), 0.0, 0.0),
+                    yaw_rad=0.0,
+                    candidates=[],
+                    slow_session=session,
+                )
+                self.assertEqual(dec.action, "scan")
+
+        # 第 2、3 轮必须严格追加于前轮消息前缀之后，字节完全一致
+        self.assertEqual(captured_requests[1][: len(captured_requests[0])], captured_requests[0])
+        self.assertEqual(captured_requests[2][: len(captured_requests[1])], captured_requests[1])
+        st = session.stats()
+        self.assertEqual(st["turn_count"], 3)
+        self.assertEqual(st["total_cache_hit_tokens"], 2600)
+        self.assertGreater(st["overall_cache_hit_rate_pct"], 0.0)
+        self.assertEqual(st["compaction_count"], 0)
+
+        # 第 4 轮应因上一轮 prompt_tokens=6000 >= 5000 触发一次检查点压缩
+        self.assertTrue(session.maybe_compact("checkpoint after step 3"))
+        self.assertEqual(session.compaction_count, 1)
+        self.assertIn("[COMPACTION_CHECKPOINT #1]", session.messages[1]["content"])
+
+    def test_sandtable_overlay_event_xyz_and_revisit_card(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            frames_dir = run_dir / "phase5_frames"
+            ev_img = run_dir / "strip_001.jpg"
+            Image.new("RGB", (64, 48), (120, 60, 60)).save(ev_img)
+
+            # 验证基于点云锥体的 3D 目标坐标投影
+            pts = np.array(
+                [
+                    [3.0, 0.1, 0.5],
+                    [3.1, -0.1, 0.6],
+                    [3.2, 0.0, 0.7],
+                    [3.3, 0.2, 0.4],
+                    [0.2, 3.0, 0.8],
+                ],
+                dtype=np.float64,
+            )
+            proj = estimate_target_event_xyz(
+                (0.0, 0.0, 0.0), 0.0, roi_box_norm=(0.35, 0.35, 0.65, 0.65), measured_points_xyz=pts
+            )
+            self.assertIsNotNone(proj)
+            assert proj is not None
+            self.assertGreater(proj[0], 2.5)
+            self.assertLess(abs(proj[1]), 0.5)
+
+            ledger = FourDCurationLedger()
+            ledger.record_event(
+                event_type="person_fall",
+                summary="Person fell near shop",
+                xyz_m=(3.0, 1.0, 0.2),
+                floor_id="F1",
+                room_id="F1",
+                evidence_ref=str(ev_img),
+                severity="critical",
+                sim_time_s=15.0,
+            )
+            _init_mailbox(run_dir)
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol",
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+            )
+            runner.anchor_index.upsert_anchor(
+                MemoryAnchorRecord(
+                    anchor_id="sign_1",
+                    anchor_kind="signage",
+                    room_id="F1",
+                    floor_id="F1",
+                    label="CAFE",
+                    world_center_xyz=(2.0, -1.0, 0.8),
+                    world_extent_xyz=(0.4, 0.1, 0.3),
+                    best_keyframe_id="kf_1",
+                    ocr_text="CAFE",
+                )
+            )
+            grid = _make_open_grid(half_cells=35, res=0.10, level_z_m=0.0)
+            sandtable_path, cards, revisit_imgs = build_sandtable_and_revisit_cards(
+                run_dir=run_dir,
+                frames_dir=frames_dir,
+                step=5,
+                robot_xyz=(0.5, 0.0, 0.0),
+                yaw_rad=0.0,
+                sim_time_s=45.0,
+                floor_id="F1",
+                visited_xyz=[(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (1.0, 0.5, 0.0)],
+                ledger=ledger,
+                anchor_index=runner.anchor_index,
+                static_grid=grid,
+            )
+            self.assertIsNotNone(sandtable_path)
+            self.assertTrue(Path(str(sandtable_path)).is_file())
+            self.assertTrue((frames_dir / "sandtable_step_005_global.png").is_file())
+            self.assertTrue(any(c["pin_id"] == "E1" and float(c["dist_now_m"]) < 8.0 for c in cards))
+            self.assertEqual(revisit_imgs, [str(ev_img)])
+
+
+if __name__ == "__main__":
+    unittest.main()

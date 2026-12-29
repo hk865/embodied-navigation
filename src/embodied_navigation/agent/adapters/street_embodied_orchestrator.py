@@ -136,7 +136,7 @@ def build_hedged_street_runner(
     stagger_ms: float = 100.0,
     step_timeout_s: float = 55.0,
     opening_scan: bool = False,
-    preemption_cooldown_s: float = 4.0,
+    preemption_cooldown_s: float = 2.5,
     preemption_min_hits: int = 2,
     fast_selector_hz: float = 2.5,
     target_label: str | None = None,
@@ -259,6 +259,7 @@ def build_hedged_street_runner(
         fast_action_schema="direction12",
         target_travel_m=target_travel_m,
         backend_curator=backend_curator,
+        inline_step_ocr=False,
     )
     if runner.bridge.fast_probe is not None:
         runner.bridge.fast_probe.stuck_watch_s = 3.5
@@ -430,6 +431,8 @@ def run_single_prompt_street_episode(
                     "backend_curator_stats": agent_report.get("backend_curator_stats"),
                     "curation_events": agent_report.get("curation_events"),
                     "dispatch_contacts": agent_report.get("dispatch_contacts"),
+                    "slow_session": agent_report.get("slow_session"),
+                    "s1_inner_loop_resumes": agent_report.get("s1_inner_loop_resumes"),
                     "stop_receipt": agent_report.get("stop_receipt"),
                 }
             )

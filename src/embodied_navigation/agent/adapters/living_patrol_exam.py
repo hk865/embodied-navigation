@@ -321,7 +321,7 @@ def _select_curation_images(curation_dir: Path, digests: list[dict[str, Any]]) -
     return prioritized
 
 
-def _build_memory_summary(
+def build_memory_summary(
     agent_report: Mapping[str, Any],
     digests: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -360,14 +360,17 @@ def _build_memory_summary(
             "outcome_note": d.get("outcome_note", ""),
             "notify_s2": d.get("notify_s2"),
             "robot_xyz": d.get("robot_xyz"),
+            "event_xyz": d.get("event_xyz"),
         }
         for d in digests
     ]
+    s1_kf_digests = agent_report.get("s1_keyframe_digests")
     return {
         "vlm_ocr_events": list(ocr_events) if isinstance(ocr_events, list) else [],
         "curation_events": agent_report.get("curation_events"),
         "dispatch_contacts": list(agent_report.get("dispatch_contacts") or []),
         "episodic_digests": digests_compact,
+        "s1_keyframe_digests": list(s1_kf_digests)[-24:] if isinstance(s1_kf_digests, list) else [],
         "steps_trajectory": steps_compact,
     }
 
@@ -385,7 +388,7 @@ def answer_living_patrol_questionnaire(
     curation_dir = _assert_no_private_path(ep_dir / "native" / "backend_curation")
     digests = _read_jsonl_records(curation_dir / "episodic_digests.jsonl")
     evidence_paths = _select_curation_images(curation_dir, digests)
-    memory_summary = _build_memory_summary(agent_report, digests)
+    memory_summary = build_memory_summary(agent_report, digests)
     public_paper = questionnaire()
 
     system_prompt = (
@@ -554,6 +557,7 @@ def run_living_scorecard_subprocess(
 
 __all__ = [
     "answer_living_patrol_questionnaire",
+    "build_memory_summary",
     "export_living_alarm_reports",
     "run_living_scorecard_subprocess",
     "sanitize_living_answers",

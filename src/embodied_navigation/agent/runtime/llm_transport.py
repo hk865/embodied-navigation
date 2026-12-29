@@ -1859,6 +1859,7 @@ class JsonDecisionTransport:
         self._stats_lock = threading.Lock()
         self.total_requests: int = 0
         self.reused_connections: int = 0
+        self.last_usage: dict[str, int] = {}
 
     def close(self) -> None:
         """关闭并清理连接池中的所有空闲 HTTP/HTTPS 连接。"""
@@ -2086,30 +2087,66 @@ class JsonDecisionTransport:
         cancel_token: RequestCancelToken | None,
         is_complete: Callable[[str], bool],
     ) -> tuple[str, bool]:
-        """读取 SSE 流直至 `[DONE]`、流结束或 `is_complete` 满足，返回 `(文本, 是否已见DONE)`。"""
+        """读取 SSE 流直至 `[DONE]`、流结束或 `is_complete` 满足（顺带短暂捕获末尾 `usage`）。"""
         content = ""
         pending = b""
+        saw_done = False
+        complete_seen = False
+        grace_deadline: float | None = None
+        usage_found: dict[str, int] = {}
+        self.last_usage = {}
         chunks = self._response_chunks(conn, resp, deadline, cancel_token)
         # 最后的换行也结算以连接关闭而非换行结束的末条 SSE 记录。
-        for chunk in chain(chunks, (b"\n",)):
-            lines = (pending + chunk).split(b"\n")
-            pending = lines.pop()
-            for line in lines:
-                data = line.strip()
-                if not data.startswith(b"data:"):
-                    continue
-                payload = data[5:].strip()
-                if payload == b"[DONE]":
-                    return content, True
-                try:
-                    chunk_obj = json.loads(payload.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(chunk_obj, dict):
-                    content += _extract_sse_delta_content(chunk_obj)
-                    if is_complete(content):
-                        return content, False
-        return content, False
+        try:
+            for chunk in chain(chunks, (b"\n",)):
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()
+                for line in lines:
+                    data = line.strip()
+                    if not data.startswith(b"data:"):
+                        continue
+                    payload = data[5:].strip()
+                    if payload == b"[DONE]":
+                        saw_done = True
+                        self.last_usage = usage_found
+                        return content, True
+                    try:
+                        chunk_obj = json.loads(payload.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(chunk_obj, dict):
+                        if isinstance(chunk_obj.get("usage"), dict):
+                            u = _extract_usage(chunk_obj.get("usage"), latency_ms=0.0)
+                            usage_found = {
+                                "prompt_tokens": int(u.prompt_tokens),
+                                "completion_tokens": int(u.completion_tokens),
+                                "cache_hit_tokens": int(u.cached_tokens),
+                                "total_tokens": int(u.prompt_tokens + u.completion_tokens),
+                            }
+                        if not complete_seen:
+                            content += _extract_sse_delta_content(chunk_obj)
+                            if is_complete(content):
+                                complete_seen = True
+                                grace_deadline = min(deadline, self._clock_fn() + 0.12)
+                if complete_seen:
+                    if usage_found or saw_done or (grace_deadline is not None and self._clock_fn() >= grace_deadline):
+                        self.last_usage = usage_found
+                        return content, saw_done
+                    if conn.sock is not None and grace_deadline is not None:
+                        rem_grace = max(0.005, grace_deadline - self._clock_fn())
+                        try:
+                            conn.sock.settimeout(rem_grace)
+                        except OSError:
+                            self.last_usage = usage_found
+                            return content, saw_done
+        except (TimeoutError, socket.timeout, OSError, http.client.HTTPException):
+            # 正文 JSON 已完整闭合时，仅宽容吞掉用于读取尾包 usage 的短暂超时/断流。
+            if complete_seen:
+                self.last_usage = usage_found
+                return content, saw_done
+            raise
+        self.last_usage = usage_found
+        return content, saw_done
 
     def _read_json_text(
         self,
@@ -2120,6 +2157,17 @@ class JsonDecisionTransport:
         cancel_token: RequestCancelToken | None,
     ) -> str:
         raw = b"".join(self._response_chunks(conn, resp, deadline, cancel_token)).decode("utf-8")
-        return _extract_choice_content(json.loads(raw))
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("usage"), dict):
+            u = _extract_usage(parsed.get("usage"), latency_ms=0.0)
+            self.last_usage = {
+                "prompt_tokens": int(u.prompt_tokens),
+                "completion_tokens": int(u.completion_tokens),
+                "cache_hit_tokens": int(u.cached_tokens),
+                "total_tokens": int(u.prompt_tokens + u.completion_tokens),
+            }
+        else:
+            self.last_usage = {}
+        return _extract_choice_content(parsed)
 
 _is_same_model_family = is_same_model_family

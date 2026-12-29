@@ -71,14 +71,14 @@ _TASK_PLANNER_SYSTEM_PROMPT = (
     "Images attached (when present): image 1 = front RGB camera (may carry color-coded "
     "local vision-tool masks/boxes like '[V1] bed 1.4m (0.88)' grounded by real depth); "
     "image 2 = annotated "
-    "2D occupancy map with robot footprint, turning circle (green=safe to scan, red=tight), "
-    "and numbered frontier/waypoint candidates (F1..F*, M1..M*, W1..W*). Additional images "
-    "(if any) are Top-K L3 historical keyframe RGBs recalled for selective visual disambiguation.\n"
+    "2D 4D-sandtable occupancy map with robot footprint, turning circle (green=safe to scan, red=tight), "
+    "blue traversed path, colored E#/A# historical event/anchor pins, and numbered frontier/waypoint candidates (F1..F*, M1..M*, W1..W*). Additional images "
+    "(if any) are S1 en-route keyframes (matched by s1_enroute_keyframes captions), revisit BEFORE images, or Top-K L3 historical keyframe RGBs.\n"
     "Output ONLY ONE compact JSON object matching:\n"
     '{"action":"goto_candidate"|"goto_xyz"|"maneuver"|"scan"|"query_memory"|"self_recover"|"stop_claim",'
     '"target_id":"M1"|"F1"|null,"xyz":[x,y,z]|null,"forward":0.0,"yaw_rate":0.0,"duration":1.0,'
     '"query":null,"target_label":null,"room_type":"","scene_description":"",'
-    '"visible_surfaces":[],"observed_objects":[],"mission_mode":null,'
+    '"visible_surfaces":[],"observed_objects":[],"signage_texts":[],"mission_mode":null,'
     '"events_to_log":[],"ghost_flags":[],"recovery_strategy":null,"contacts_to_send":[],"reason":"short"}\n\n'
     "## [SKILL]\n"
     "1. Memory-first approach: If an M* candidate (memory_target) matches the task goal and is "
@@ -96,8 +96,10 @@ _TASK_PLANNER_SYSTEM_PROMPT = (
     "+left, -right), plus concise room_type, scene_description (note small items on tables/counters), "
     "and visible_surfaces (e.g. desk, table, bed, counter) to power future coarse-to-fine search.\n"
     "5. Use live context fields in [INTERMEDIATE_STATE]/[TOOL_RESULTS] when present: "
-    "signage_ocr (room plates/signs read so far), recent_history (your previous steps and outcomes — "
-    "do not repeat failed moves), sector_clearance_m (360-degree wall clearances), and "
+    "signage_ocr (room plates/signs read so far; also report newly readable storefront/room signs in signage_texts), "
+    "recent_history (your previous steps and outcomes — do not repeat failed moves), sector_clearance_m (360-degree wall clearances), "
+    "s1_enroute_keyframes (first-person keyframes captured by S1 during transit), "
+    "revisit_state_cards (Before->After cards when revisiting <8m of a historical E#/A# pin), and "
     "dynamic_and_fast_events (recent pedestrian encounters/System 1 preemptions).\n"
     "6. Anti-trapping & stairs: Use maneuver (forward in [-0.45,0.50], yaw_rate in [-0.15,0.15], "
     "duration in [0.5,2.0]) for door jams or stair climbing.\n"
@@ -122,6 +124,9 @@ _TASK_PLANNER_SYSTEM_PROMPT = (
     "action=\"self_recover\" (recovery_strategy: \"escape_open_sector\"|\"back_and_turn\"|"
     "\"realign_scan\"|\"clear_blacklist_replan\") to unstick yourself and continue completing the patrol."
 )
+
+
+SYSTEM_PROMPT = _TASK_PLANNER_SYSTEM_PROMPT
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -183,6 +188,8 @@ class TaskDecision:
     ghost_flags: tuple[dict[str, Any], ...] = ()
     recovery_strategy: str | None = None
     contacts_to_send: tuple[dict[str, Any], ...] = ()
+    signage_texts: tuple[str, ...] = ()
+    usage: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -215,6 +222,8 @@ class TaskDecision:
             out["recovery_strategy"] = self.recovery_strategy
         if self.contacts_to_send:
             out["contacts_to_send"] = list(self.contacts_to_send)
+        if self.signage_texts:
+            out["signage_texts"] = list(self.signage_texts)
         return out
 
 
@@ -435,6 +444,15 @@ def parse_task_decision(
             if cleaned is not None:
                 contacts_clean.append(cleaned)
 
+    signage_clean: list[str] = []
+    raw_signage = obj.get("signage_texts")
+    if isinstance(raw_signage, list):
+        for s in raw_signage[:6]:
+            if isinstance(s, str):
+                st = s.strip()[:80]
+                if st and st not in signage_clean:
+                    signage_clean.append(st)
+
     return TaskDecision(
         action=action,
         target_id=target_id,
@@ -461,6 +479,7 @@ def parse_task_decision(
         ghost_flags=tuple(ghost_clean),
         recovery_strategy=recovery_clean,
         contacts_to_send=tuple(contacts_clean),
+        signage_texts=tuple(signage_clean),
     )
 
 
@@ -747,6 +766,7 @@ class OpenCodeTaskPlanner:
     ) -> None:
         self.config = config
         self.transport = JsonDecisionTransport(config)
+        self.system_prompt = _TASK_PLANNER_SYSTEM_PROMPT
         self.image_detail = str(image_detail or "low").strip().lower()
         self.allowed_image_roots: tuple[Path, ...] | None = (
             tuple(Path(r).resolve() for r in allowed_image_roots)
@@ -783,6 +803,9 @@ class OpenCodeTaskPlanner:
         signage_ocr_notes: Sequence[dict[str, Any]] = (),
         dynamic_events: Sequence[dict[str, Any]] = (),
         sector_clearance_m: dict[str, float | None] | None = None,
+        s1_enroute_keyframes: Sequence[dict[str, Any]] = (),
+        s1_keyframe_paths: Sequence[str | Path] = (),
+        revisit_state_cards: Sequence[dict[str, Any]] = (),
     ) -> list[dict[str, Any]]:
         compact_cands = [
             {
@@ -830,6 +853,10 @@ class OpenCodeTaskPlanner:
             tool_block["recent_history"] = list(recent_history)[-6:]
         if dynamic_events:
             tool_block["dynamic_and_fast_events"] = list(dynamic_events)[-6:]
+        if s1_enroute_keyframes:
+            tool_block["s1_enroute_keyframes"] = list(s1_enroute_keyframes)[:4]
+        if revisit_state_cards:
+            tool_block["revisit_state_cards"] = list(revisit_state_cards)[:4]
         if tool_recall_result is not None:
             tool_block["memory_tool_recall"] = tool_recall_result
         elif memory_l1 or (memory_l2 and (memory_l2.get("objects") or memory_l2.get("failures"))):
@@ -856,8 +883,10 @@ class OpenCodeTaskPlanner:
 
         self.last_rejected_images = []
         parts: list[dict[str, Any]] = [{"type": "text", "text": text_payload}]
-        for img in [rgb_path, local_map_path, *list(extra_rgb_paths)[:2]]:
-            if img is None:
+        img_queue = [rgb_path, local_map_path, *list(s1_keyframe_paths)[:3], *list(extra_rgb_paths)[:2]]
+        attached = 0
+        for img in img_queue:
+            if img is None or attached >= 6:
                 continue
             resolved, reject_reason = validate_image_path(
                 img, allowed_roots=self.allowed_image_roots
@@ -874,6 +903,7 @@ class OpenCodeTaskPlanner:
             )
             if part is not None:
                 parts.append(part)
+                attached += 1
         return [
             {"role": "system", "content": _TASK_PLANNER_SYSTEM_PROMPT},
             {"role": "user", "content": parts},
@@ -919,11 +949,16 @@ class OpenCodeTaskPlanner:
         signage_ocr_notes: Sequence[dict[str, Any]] = (),
         dynamic_events: Sequence[dict[str, Any]] = (),
         sector_clearance_m: dict[str, float | None] | None = None,
+        s1_enroute_keyframes: Sequence[dict[str, Any]] = (),
+        s1_keyframe_paths: Sequence[str | Path] = (),
+        revisit_state_cards: Sequence[dict[str, Any]] = (),
+        slow_session: Any | None = None,
+        compaction_summary: str = "",
     ) -> TaskDecision:
         valid_ids = [
             str(c["id"]) for c in candidates if isinstance(c, dict) and c.get("id")
         ]
-        messages = self.build_messages(
+        turn_msgs = self.build_messages(
             task_instruction=task_instruction,
             step_index=step_index,
             robot_xyz=robot_xyz,
@@ -946,7 +981,23 @@ class OpenCodeTaskPlanner:
             signage_ocr_notes=signage_ocr_notes,
             dynamic_events=dynamic_events,
             sector_clearance_m=sector_clearance_m,
+            s1_enroute_keyframes=s1_enroute_keyframes,
+            s1_keyframe_paths=s1_keyframe_paths,
+            revisit_state_cards=revisit_state_cards,
         )
+        user_msg = turn_msgs[-1]
+        if slow_session is not None:
+            # 严格只追加：先确保不可变系统前缀，再按阈值触发一次性检查点压缩，绝不原地改写旧轮消息
+            if hasattr(slow_session, "ensure_system_prompt"):
+                slow_session.ensure_system_prompt(self.system_prompt)
+            if hasattr(slow_session, "maybe_compact"):
+                slow_session.maybe_compact(
+                    compaction_summary or memory_summary or f"Patrol step={step_index}, travel_m={estimated_travel_m:.1f}"
+                )
+            prefix_msgs = slow_session.export_forkable_prefix_messages()
+            messages = [*prefix_msgs, user_msg] if prefix_msgs else turn_msgs
+        else:
+            messages = turn_msgs
         t0 = time.perf_counter()
         raw_text = ""
         last_exc: Exception | None = None
@@ -971,6 +1022,7 @@ class OpenCodeTaskPlanner:
                     break
                 # 非瞬时逻辑错误直接向上抛出，避免静默吞错掩盖程序缺陷。
                 raise
+        usage_map = dict(getattr(self.transport, "last_usage", None) or {})
         if last_exc is not None:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self._latencies_ms.append(dt_ms)
@@ -995,9 +1047,30 @@ class OpenCodeTaskPlanner:
             )
         dt_ms = (time.perf_counter() - t0) * 1000.0
         self._latencies_ms.append(dt_ms)
-        return parse_task_decision(
+        parsed = parse_task_decision(
             raw_text, valid_candidate_ids=valid_ids, latency_ms=dt_ms
         )
+        if usage_map:
+            object.__setattr__(parsed, "usage", usage_map)
+        if slow_session is not None:
+            u_content = user_msg.get("content")
+            if isinstance(u_content, list):
+                u_text = str(u_content[0].get("text", "")) if u_content and isinstance(u_content[0], dict) else ""
+                u_imgs = [p for p in u_content[1:] if isinstance(p, dict)]
+            else:
+                u_text = str(u_content or "")
+                u_imgs = []
+            slow_session.append_user_turn(u_text, u_imgs)
+            slow_session.append_assistant_and_tool_results(
+                {"role": "assistant", "content": raw_text.strip() or json.dumps(parsed.to_dict(), ensure_ascii=False)}
+            )
+            if usage_map:
+                slow_session.record_usage(
+                    prompt_tokens=usage_map.get("prompt_tokens"),
+                    cache_hit_tokens=usage_map.get("cache_hit_tokens"),
+                    completion_tokens=usage_map.get("completion_tokens"),
+                )
+        return parsed
 
     @property
     def latencies_ms(self) -> list[float]:

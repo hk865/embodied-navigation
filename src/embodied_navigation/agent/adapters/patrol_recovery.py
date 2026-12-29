@@ -224,6 +224,50 @@ def align_yaw_helper(
     return False
 
 
+def _sidestep_toward_open_sector(runner: Any, run_id: str) -> bool:
+    """在窄缝中原地旋转受限或失败时，先向已观测自由扇区短距横移再重试转向。"""
+    feas_raw = getattr(runner, "_latest_action_feasibility", None)
+    feas = feas_raw if isinstance(feas_raw, dict) else {}
+    chosen = _pick_open_sector(
+        feas,
+        ("DIAG_LEFT", "DIAG_RIGHT", "FWD", "LEFT", "RIGHT", "BACK_LEFT", "BACK_RIGHT"),
+        min_safe_step_m=0.50,
+    )
+    if chosen is None:
+        return False
+    pose = runner._wait_for_pose(timeout_s=2.0)
+    if pose is None:
+        return False
+    raw_safe = feas[chosen].get("safe_step_m", 0.55)
+    step_m = max(0.45, min(0.75, float(raw_safe)))
+    ang_rad = float(pose[2]) + math.radians(DIRECTION_ANGLES_DEG[chosen])
+    gx = float(pose[1][0]) + step_m * math.cos(ang_rad)
+    gy = float(pose[1][1]) + step_m * math.sin(ang_rad)
+    gz = float(pose[1][2]) if len(pose[1]) >= 3 else 0.0
+    runner._action_epoch += 1
+    req = waypoint_mailbox.submit(
+        runner.mailbox,
+        action="goto",
+        goal=[round(gx, 3), round(gy, 3), round(gz, 3)],
+        ttl_s=6.0,
+        pose_source=runner.pose_source,
+        run_id=run_id,
+        extra={
+            "action_epoch": runner._action_epoch,
+            "pace": "cautious",
+            "speed_limit_mps": 0.45,
+        },
+    )
+    res = runner._wait_for_action(
+        int(req["seq"]),
+        run_id,
+        timeout_s=6.5,
+        pump_fast_selector=False,
+        allow_preemption=False,
+    )
+    return _is_confirmed_success(res)
+
+
 def run_panoramic_scan_helper(
     runner: Any,
     run_id: str,
@@ -231,14 +275,23 @@ def run_panoramic_scan_helper(
     steps: int = 6,
     step_deg: float = 60.0,
 ) -> int:
-    """在净空安全处原地分段旋转 360° 以补全建图与回环锚点。"""
+    """在净空安全处分段旋转以补全建图；窄缝转向失败时自动向开阔扇区短移后重试一次。"""
     ok = 0
+    did_sidestep = False
+    sec4 = getattr(runner, "_latest_sector_clearance", None) or {}
+    min_sec = min(
+        (float(v) for v in sec4.values() if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))),
+        default=99.0,
+    )
+    if (not getattr(runner, "_last_turning_circle_safe", True)) or min_sec < 0.58:
+        did_sidestep = _sidestep_toward_open_sector(runner, run_id)
+
     for _ in range(steps):
         runner._action_epoch += 1
         req = waypoint_mailbox.submit(
             runner.mailbox,
             action="yaw",
-            ttl_s=12.0,
+            ttl_s=22.0,
             pose_source=runner.pose_source,
             run_id=run_id,
             extra={"delta_yaw_rad": math.radians(step_deg), "action_epoch": runner._action_epoch},
@@ -246,12 +299,34 @@ def run_panoramic_scan_helper(
         res = runner._wait_for_action(
             int(req["seq"]),
             run_id,
-            timeout_s=14.0,
+            timeout_s=24.0,
             pump_fast_selector=True,
             allow_preemption=False,
         )
+        step_ok = _is_confirmed_success(res)
+        if not step_ok and not did_sidestep:
+            did_sidestep = _sidestep_toward_open_sector(runner, run_id)
+            if did_sidestep:
+                retry_deg = 45.0 if step_deg >= 0 else -45.0
+                runner._action_epoch += 1
+                r_req = waypoint_mailbox.submit(
+                    runner.mailbox,
+                    action="yaw",
+                    ttl_s=20.0,
+                    pose_source=runner.pose_source,
+                    run_id=run_id,
+                    extra={"delta_yaw_rad": math.radians(retry_deg), "action_epoch": runner._action_epoch},
+                )
+                r_res = runner._wait_for_action(
+                    int(r_req["seq"]),
+                    run_id,
+                    timeout_s=22.0,
+                    pump_fast_selector=False,
+                    allow_preemption=False,
+                )
+                step_ok = _is_confirmed_success(r_res)
         ok += int(
-            _is_confirmed_success(res)
+            step_ok
             or _is_confirmed_success(
                 runner._run_maneuver_pulse(
                     run_id,
@@ -413,7 +488,10 @@ def run_maneuver_pulse_helper(
 
 
 def run_stuck_recovery_helper(runner: Any, run_id: str, step: int) -> dict[str, Any]:
-    """航点受阻时执行一次短距后退微转脱困脉冲。"""
+    """航点受阻时优先向已观测自由扇区脱困，缺失栅格信息时退回短距后退微转。"""
+    feas_raw = getattr(runner, "_latest_action_feasibility", None)
+    if isinstance(feas_raw, dict) and _pick_open_sector(feas_raw, tuple(DIRECTION_ANGLES_DEG), min_safe_step_m=0.50):
+        return execute_patrol_self_recovery(runner, run_id, step, "escape_open_sector")
     yaw_rate = 0.15 if (step % 2 == 0) else -0.15
     return runner._run_maneuver_pulse(
         run_id, forward=-0.35, yaw_rate=yaw_rate, duration_s=1.2, pump_fast=False
@@ -426,13 +504,21 @@ def filter_exploration_candidates_helper(
     robot_xyz: list[float],
     step: int,
 ) -> list[dict[str, Any]]:
-    """在长程探索中剔除短期失败黑名单并优先保留远离近期轨迹的未访问前沿。"""
-    if not runner.two_floor_explore or not candidates:
+    """统一标记黑名单并优先保留远离近期轨迹的未访问前沿，避免单层与双层探索反复卡死旧目标。"""
+    if not candidates:
         return candidates
     active_bl = {k for k, exp in runner._blacklist.items() if exp >= step}
-    non_bl = [c for c in candidates if str(c.get("id", "")) not in active_bl]
-    pool = non_bl if non_bl else candidates
-    recent = runner._visited_xyz[-6:]
+    annotated: list[dict[str, Any]] = []
+    for cand in candidates:
+        item = dict(cand)
+        item["blacklisted"] = str(item.get("id", "")) in active_bl
+        annotated.append(item)
+    if not active_bl and len(runner._visited_xyz) < 2 and not runner.two_floor_explore:
+        return annotated
+
+    non_bl = [c for c in annotated if not c["blacklisted"]]
+    pool = non_bl if non_bl else annotated
+    recent = runner._visited_xyz[-8:]
     fresh: list[dict[str, Any]] = []
     for cand in pool:
         goal = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
@@ -444,11 +530,15 @@ def filter_exploration_candidates_helper(
     pool_out = fresh if fresh else pool
     pool_out.sort(
         key=lambda c: (
-            0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 7.5) else 1,
+            0 if (2.0 <= float(c.get("dist_m", 0.0) or 0.0) <= 8.5) else 1,
             -int(c.get("frontier_cells", 0) or 0),
         )
     )
-    return pool_out
+    if runner.two_floor_explore:
+        return pool_out
+    # 单层巡查保留其余候选置于尾部，确保 S2 可见完整列表且不误选黑名单项
+    seen_ids = {id(c) for c in pool_out}
+    return [*pool_out, *(c for c in annotated if id(c) not in seen_ids)]
 
 
 __all__ = [
