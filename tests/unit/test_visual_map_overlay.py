@@ -215,6 +215,31 @@ class VisualMapOverlayTests(unittest.TestCase):
         for c in cands:
             self.assertLess(c["xy"][1], 20 * res)
 
+    def test_extract_candidates_pulls_far_frontier_into_supported_range(self) -> None:
+        # 构造一条 17m 长走廊（res=0.12m），远端通向未知区，验证前沿锚点回拉至 [7.0, 11.0]m 内。
+        res = 0.12
+        ix_list, iy_list, code_list = [], [], []
+        max_gx = int(round(17.0 / res))
+        for gx in range(0, max_gx + 1):
+            for gy in range(-10, 11):
+                is_wall = (gx == 0) or (gy == -10) or (gy == 10)
+                ix_list.append(gx)
+                iy_list.append(gy)
+                code_list.append(1 if is_wall else 0)
+        cands = extract_visual_candidates(
+            np.asarray(ix_list, dtype=np.int64),
+            np.asarray(iy_list, dtype=np.int64),
+            np.asarray(code_list, dtype=np.int64),
+            res,
+            robot_xyz=[1.0, 0.0, 0.0],
+            level_z_m=0.0,
+        )
+        frontiers = [c for c in cands if c["kind"] == "frontier"]
+        self.assertGreaterEqual(len(frontiers), 1)
+        self.assertLessEqual(frontiers[0]["dist_m"], 11.0)
+        self.assertGreaterEqual(frontiers[0]["dist_m"], 7.0)
+        self.assertGreaterEqual(frontiers[0]["clearance_m"], 0.40)
+
 
 if __name__ == "__main__":
     unittest.main()

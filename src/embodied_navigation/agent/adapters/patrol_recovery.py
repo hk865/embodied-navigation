@@ -59,6 +59,7 @@ def _reset_recovery_state(runner: Any) -> None:
     runner._consec_preempt_hits = 0
     runner._urgent_s1_wakeup = False
     runner._s1_subgoal_done_wakeup = False
+    runner._consecutive_stalled_preempts = 0
     bridge = getattr(runner, "bridge", None)
     fast_probe = getattr(bridge, "fast_probe", None) if bridge is not None else None
     if fast_probe is not None:
@@ -526,6 +527,17 @@ def run_maneuver_pulse_helper(
                     fwd = 0.0
                 else:
                     dur = min(dur, max(0.2, (front_clr - 0.60) / abs(fwd)))
+    # 若近身 1.25m 内存在实测动态轨迹，禁止开环平移脉冲，仅保留原地微转。
+    dyn_tracks = getattr(runner, "_latest_dynamic_tracks_body", None) or ()
+    if abs(fwd) > 1e-6 and isinstance(dyn_tracks, (list, tuple)):
+        for tr in dyn_tracks:
+            if not isinstance(tr, dict):
+                continue
+            raw_d = tr.get("dist_m")
+            if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool) and math.isfinite(float(raw_d)):
+                if float(raw_d) < 1.25:
+                    fwd = 0.0
+                    break
     if abs(fwd) < 1e-6 and abs(yr) < 1e-6:
         return {
             "status": "blocked_by_clearance",
@@ -616,7 +628,7 @@ def filter_exploration_candidates_helper(
             heading_tier = 0 if heading_err <= 60.0 else (1 if heading_err <= 90.0 else 2)
         else:
             heading_tier = 0
-        if is_frontier and 5.0 <= dist_m <= 12.0:
+        if is_frontier and 4.5 <= dist_m <= 10.8:
             reach_tier = 0
         elif 2.0 <= dist_m <= 12.0:
             reach_tier = 1

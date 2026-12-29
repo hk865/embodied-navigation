@@ -54,11 +54,13 @@ from embodied_navigation.agent.adapters.patrol_recovery import (
 from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     S1SubgoalKeyframeBuffer,
     build_sandtable_and_revisit_cards,
+    extract_sanitized_step_candidates_helper,
     handle_s1_verdict_side_effects,
     handle_urgent_wakeup_helper,
     ingest_s2_signage_observations,
     maybe_resume_goto_after_preempt,
     record_s1_signal_helper,
+    record_step_log_entry,
 )
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
@@ -321,6 +323,7 @@ class Phase5EmbodiedLiveRunner:
         )
         self._inner_loop_resumes = 0
         self._consecutive_boxed_holds = 0
+        self._consecutive_stalled_preempts = 0
         self._last_measured_pts: np.ndarray | None = None
         self._current_step_index = 0
         self._current_floor_id = "F1"
@@ -1636,6 +1639,9 @@ class Phase5EmbodiedLiveRunner:
                 chart_npz = active_chart.get("npz") or active_chart.get("npz_path") if isinstance(active_chart, dict) else None
                 if chart_npz:
                     self._active_chart_npz = chart_npz
+                    raw_candidates = extract_sanitized_step_candidates_helper(
+                        self, chart_npz, robot_xyz=robot_xyz, raw_candidates=raw_candidates
+                    )
                 # 在 IDLE_NO_GOAL 阶段（已有快选帧流且非首步冷启动）同样检查 360° 避让，消除原地盲区。
                 self._current_robot_state = "IDLE_NO_GOAL"
                 self._current_goal_xyz = None
@@ -1913,6 +1919,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._consec_preempt_hits = 0
                     self._consecutive_boxed_holds = 0
+                    self._consecutive_stalled_preempts = 0
                     self._s1_subgoal_done_wakeup = False
                     self._action_epoch += 1
                     self._s1_keyframe_buf.reset(step_index=step, start_xyz=robot_xyz, start_yaw_rad=yaw_rad, start_sim_s=s2_sim)
@@ -1926,7 +1933,7 @@ class Phase5EmbodiedLiveRunner:
                     self.slow_session.update_intent_context(clear_goal=True)
                     if res.get("status") == "patrol_time_budget":
                         terminal_status = "patrol_time_budget"
-                        step_logs.append({"step": step, "floor": "F2" if reached_floor2 else "F1", "robot_xyz": [round(v, 3) for v in robot_xyz], "yaw_deg": round(math.degrees(yaw_rad), 1), "travel_m": round(eff_travel_m, 2), "action": decision.action, "target_id": decision.target_id, "reason": decision.reason, "planner_latency_ms": round(decision.latency_ms, 1), "exec": {"seq": req["seq"], "status": "patrol_time_budget", "success": False, "reason": res.get("reason")}})
+                        record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info={"seq": req["seq"], "status": "patrol_time_budget", "success": False, "reason": res.get("reason")})
                         break
                     end_pair = _extract_pose(waypoint_mailbox.read_observation(self.mailbox), self.pose_source)
                     leg_disp = math.dist(robot_xyz[:2], end_pair[0][:2]) if end_pair else 0.0
@@ -1972,7 +1979,7 @@ class Phase5EmbodiedLiveRunner:
                     last_feedback = f"{decision.action} ({decision.reason})"
                 if decision.action in ("scan", "maneuver", "self_recover") and self._past_patrol_deadline():
                     terminal_status = "patrol_time_budget"
-                    step_logs.append({"step": step, "floor": "F2" if reached_floor2 else "F1", "robot_xyz": [round(v, 3) for v in robot_xyz], "yaw_deg": round(math.degrees(yaw_rad), 1), "travel_m": round(eff_travel_m, 2), "action": decision.action, "target_id": decision.target_id, "reason": decision.reason, "planner_latency_ms": round(decision.latency_ms, 1), "exec": exec_info})
+                    record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info=exec_info)
                     break
 
                 self._recent_history.append({
@@ -1984,18 +1991,7 @@ class Phase5EmbodiedLiveRunner:
                     "success": exec_info.get("success"),
                     "reason": exec_info.get("reason") or decision.reason,
                 })
-                step_logs.append({
-                    "step": step,
-                    "floor": "F2" if reached_floor2 else "F1",
-                    "robot_xyz": [round(v, 3) for v in robot_xyz],
-                    "yaw_deg": round(math.degrees(yaw_rad), 1),
-                    "travel_m": round(eff_travel_m, 2),
-                    "action": decision.action,
-                    "target_id": decision.target_id,
-                    "reason": decision.reason,
-                    "planner_latency_ms": round(decision.latency_ms, 1),
-                    "exec": exec_info,
-                })
+                record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info=exec_info)
         finally:
             fast_metrics: dict[str, Any] = {}
             if self._fast_runner is not None:

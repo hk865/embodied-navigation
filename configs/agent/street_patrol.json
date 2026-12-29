@@ -5,14 +5,14 @@
     "max_steps": 16,
     "step_timeout_s": 120.0,
     "progress_min_disp_m": 0.6,
-    "short_hop_ttl_s": 13.5,
+    "short_hop_ttl_s": 7.5,
     "yaw_scan_ttl_s": 45.0,
     "yaw_scan_retry_ttl_s": 40.0,
     "pose_wait_timeout_s": 55.0,
     "stop_margin_s": 15.0,
-    "route_yaw_rate_rps": 0.38,
+    "route_yaw_rate_rps": 0.35,
     "route_lateral_mps": 0.08,
-    "route_smooth_turn_max_error_deg": 40.0,
+    "route_smooth_turn_max_error_deg": 35.0,
     "route_yaw_kp": 1.0,
     "route_lookahead_m": 0.55
   },
@@ -25,8 +25,8 @@
     "temperature": 0.1,
     "preemption_cooldown_s": 4.5,
     "preemption_min_hits": 2,
-    "max_subgoal_preempt_resumes": 4,
-    "nearby_track_dist_m": 2.4,
+    "max_subgoal_preempt_resumes": 3,
+    "nearby_track_dist_m": 2.6,
     "nearby_track_max_bearing_deg": 100.0,
     "keyframe_baseline_dist_m": 3.2,
     "keyframe_baseline_yaw_deg": 60.0,
@@ -57,7 +57,7 @@
   },
   "living_defaults": {
     "motion": {
-      "speed_mps": 0.75,
+      "speed_mps": 0.70,
       "max_steps": 24,
       "step_timeout_s": 120.0
     },

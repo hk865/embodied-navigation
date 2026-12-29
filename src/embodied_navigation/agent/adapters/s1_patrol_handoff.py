@@ -18,8 +18,10 @@ from PIL import Image
 
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
     StaticFloorGrid,
+    load_measured_map_points_and_stamps,
     load_recent_measured_points,
     load_static_grid_for_floor,
+    sanitize_static_grid_with_live_points,
 )
 from embodied_navigation.agent.contracts.fast_harness import (
     DEFAULT_TACTICAL_PLAYBOOKS,
@@ -29,6 +31,7 @@ from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts 
     MemoryAnchorRecord,
 )
 from embodied_navigation.planning.exploration.visual_map_overlay import (
+    extract_visual_candidates,
     render_annotated_2d_maps,
 )
 
@@ -361,6 +364,19 @@ def arbitrate_s1_verdict_for_inner_loop(
     has_forward_stationary_track = bool(fwd_stationary_bearings)
     combined_text = f"{verdict.signal_note or ''} {verdict.reason_code or ''}".lower()
     mentions_dynamic_agent = any(tok in combined_text for tok in _DYNAMIC_AGENT_KEYWORDS)
+    # 若文本显式指向后方且无逼近冲突，或所有实测轨迹都在后方且未逼近，则不视为前向阻挡。
+    behind_only = (
+        (not has_closing_conflict)
+        and (
+            ("behind" in combined_text)
+            or (
+                bool(dynamic_tracks_body)
+                and not (has_forward_stationary_track or has_any_nearby_track)
+            )
+        )
+    )
+    if behind_only:
+        mentions_dynamic_agent = False
 
     if not is_hold:
         if (
@@ -482,6 +498,7 @@ def should_handoff_preempt_to_s2(
     resume_count: int,
     max_resumes: int,
     consecutive_boxed_holds: int,
+    consecutive_stalled_preempts: int = 0,
 ) -> tuple[bool, str]:
     """判定 S1 避让/短跳后是否需要结束当前子目标并移交 S2，否则留在内环续走原 `goto`。"""
     if preempt_res.get("unconfirmed_motion_risk") is True:
@@ -498,6 +515,8 @@ def should_handoff_preempt_to_s2(
         return True, "playbook_wakes_slow_brain"
     if int(consecutive_boxed_holds) >= 2:
         return True, "stationary_boxed_in_escalate"
+    if int(consecutive_stalled_preempts) >= 2:
+        return True, "s1_short_hop_stalled_escalate"
     if int(resume_count) >= int(max_resumes):
         return True, "subgoal_preempt_budget_exhausted"
     return False, "resume_goto_in_s1_loop"
@@ -1382,6 +1401,18 @@ def maybe_resume_goto_after_preempt(
     runner._consecutive_boxed_holds = (
         runner._consecutive_boxed_holds + 1 if arb_tag == "stationary_boxed_in_hold" else 0
     )
+    m_status = str(preempt_res.get("maneuver_status") or "")
+    disp_val = preempt_res.get("displacement_m")
+    disp_m = (
+        float(disp_val)
+        if isinstance(disp_val, (int, float)) and not isinstance(disp_val, bool) and math.isfinite(float(disp_val))
+        else 0.0
+    )
+    prev_stalled = int(getattr(runner, "_consecutive_stalled_preempts", 0) or 0)
+    if m_status in ("timeout", "failed") and disp_m < 0.08:
+        runner._consecutive_stalled_preempts = prev_stalled + 1
+    else:
+        runner._consecutive_stalled_preempts = 0
     cur_pose = extract_pose_fn(mailbox_mod.read_observation(runner.mailbox), runner.pose_source)
     if cur_pose is not None and math.hypot(
         cur_pose[0][0] - float(resume_goal_xyz[0]),
@@ -1404,6 +1435,7 @@ def maybe_resume_goto_after_preempt(
         resume_count=resume_count,
         max_resumes=runner.max_subgoal_preempt_resumes,
         consecutive_boxed_holds=runner._consecutive_boxed_holds,
+        consecutive_stalled_preempts=int(getattr(runner, "_consecutive_stalled_preempts", 0) or 0),
     )
     rem_s = deadline - time.monotonic()
     if not handoff and rem_s >= 2.5:
@@ -1426,6 +1458,94 @@ def maybe_resume_goto_after_preempt(
     return False, seq, resume_count, None
 
 
+def extract_sanitized_step_candidates_helper(
+    runner: Any,
+    active_chart_npz: str | Path | None,
+    *,
+    robot_xyz: Sequence[float],
+    raw_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """用近期实测 LiDAR 点清洗静态高度层中的行人残影后再重提候选，避免高密人群路段 `nc=0` 瘫痪。"""
+    if not active_chart_npz:
+        return raw_candidates
+    npz_path = Path(active_chart_npz)
+    if not npz_path.is_file():
+        return raw_candidates
+    try:
+        all_pts, all_stamps = load_measured_map_points_and_stamps(runner.run_dir)
+        if all_pts.shape[0] <= 0:
+            return raw_candidates
+        with np.load(npz_path) as data:
+            if not all(k in data.files for k in ("ix", "iy", "code")):
+                return raw_candidates
+            ix = np.asarray(data["ix"], dtype=np.int32)
+            iy = np.asarray(data["iy"], dtype=np.int32)
+            code = np.asarray(data["code"], dtype=np.int8)
+        cfg = getattr(runner, "patrol_config", None)
+        res = (
+            float(cfg.simulation.operator_resolution_m)
+            if cfg is not None and cfg.simulation.operator_resolution_m is not None
+            else 0.12
+        )
+        pc = cfg.perception_and_curator if cfg is not None else None
+        grid = StaticFloorGrid(ix=ix, iy=iy, code=code, resolution_m=res, level_z_m=float(robot_xyz[2]))
+        clean = sanitize_static_grid_with_live_points(
+            grid,
+            all_pts,
+            all_stamps,
+            robot_xyz=robot_xyz,
+            recent_window_s=(pc.scrub_recent_window_s if pc is not None else 1.8),
+            max_scrub_radius_m=8.0,
+            near_blind_radius_m=(pc.near_blind_radius_m if pc is not None else 1.65),
+        )
+        visited = getattr(runner, "_visited_xyz", None) or []
+        trace_xy = (
+            np.asarray([[float(p[0]), float(p[1])] for p in visited[-120:] if len(p) >= 2], dtype=np.float64)
+            if visited
+            else None
+        )
+        sanitized = extract_visual_candidates(
+            clean.ix,
+            clean.iy,
+            clean.code,
+            clean.resolution_m,
+            robot_xyz=robot_xyz,
+            level_z_m=clean.level_z_m,
+            trace_xy=trace_xy if (trace_xy is not None and trace_xy.shape[0] > 0) else None,
+        )
+        return sanitized if sanitized else raw_candidates
+    except (OSError, ValueError, KeyError):
+        return raw_candidates
+
+
+def record_step_log_entry(
+    step_logs: list[dict[str, Any]],
+    *,
+    step: int,
+    reached_floor2: bool,
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    travel_m: float,
+    decision: Any,
+    exec_info: Mapping[str, Any],
+) -> None:
+    """统一追加结构化慢脑步骤日志，保持主运行器文件精简。"""
+    step_logs.append(
+        {
+            "step": step,
+            "floor": "F2" if reached_floor2 else "F1",
+            "robot_xyz": [round(float(v), 3) for v in robot_xyz],
+            "yaw_deg": round(math.degrees(float(yaw_rad)), 1),
+            "travel_m": round(float(travel_m), 2),
+            "action": decision.action,
+            "target_id": decision.target_id,
+            "reason": decision.reason,
+            "planner_latency_ms": round(float(decision.latency_ms), 1),
+            "exec": dict(exec_info),
+        }
+    )
+
+
 def append_s1_event_jsonl(run_dir: Path, payload: Mapping[str, Any]) -> None:
     """可选将重要 S1 折叠记录安全追加至 `run_dir/s1_folded_events.jsonl`。"""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1439,6 +1559,7 @@ __all__ = [
     "arbitrate_s1_verdict_for_inner_loop",
     "build_sandtable_and_revisit_cards",
     "estimate_target_event_xyz",
+    "extract_sanitized_step_candidates_helper",
     "handle_s1_verdict_side_effects",
     "handle_urgent_wakeup_helper",
     "has_emergency_hazard_keyword",
@@ -1447,6 +1568,7 @@ __all__ = [
     "maybe_resume_goto_after_preempt",
     "record_s1_event_to_ledger_and_curator",
     "record_s1_signal_helper",
+    "record_step_log_entry",
     "should_handoff_preempt_to_s2",
     "should_trigger_urgent_s1_wakeup",
 ]

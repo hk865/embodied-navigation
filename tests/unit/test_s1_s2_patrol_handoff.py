@@ -50,6 +50,7 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     handle_urgent_wakeup_helper,
     ingest_s2_signage_observations,
     is_navigation_chatter_anomaly,
+    maybe_resume_goto_after_preempt,
     record_s1_event_to_ledger_and_curator,
     record_s1_signal_helper,
     should_trigger_urgent_s1_wakeup,
@@ -866,9 +867,10 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
         self.assertEqual(base_cfg.motion.step_timeout_s, 120.0)
 
         living_cfg = load_street_patrol_config(living="living_patrol_full_loop")
-        self.assertEqual(living_cfg.motion.speed_mps, 0.75)
+        self.assertEqual(living_cfg.motion.speed_mps, 0.70)
         self.assertEqual(living_cfg.motion.stop_margin_s, 15.0)
-        self.assertEqual(living_cfg.motion.route_yaw_rate_rps, 0.38)
+        self.assertEqual(living_cfg.motion.route_yaw_rate_rps, 0.35)
+        self.assertEqual(living_cfg.motion.short_hop_ttl_s, 7.5)
         self.assertEqual(living_cfg.motion.max_steps, 24)
         self.assertEqual(living_cfg.motion.step_timeout_s, 120.0)
         self.assertEqual(living_cfg.target_travel_m, 55.0)
@@ -1301,6 +1303,89 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             self.assertEqual(seen_actions, ["stop"])
             self.assertIsNotNone(report["stop_receipt"])
             self.assertEqual(report["stop_receipt"]["event"], "stop_accepted")
+
+    def test_behind_only_person_suppressed_and_stalled_short_hops_escalate(self) -> None:
+        v_behind = FastSelectorVerdict(
+            playbook_id="YIELD_RIGHT",
+            risk=1,
+            target_id=None,
+            reason_code="static person behind, back-right free",
+            action_epoch=1,
+            state_epoch=1,
+            frame_seq=1,
+            capture_time_s=10.0,
+            latency_ms=10.0,
+            direction_act="BACK_RIGHT",
+            signal="NONE",
+        )
+        out_b, tag_b = arbitrate_s1_verdict_for_inner_loop(
+            v_behind,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T24", "dist_m": 1.46, "bearing_deg": 166.7, "closing": False}],
+            action_feasibility={"FWD": {"status": "observed_free", "safe_step_m": 2.0}},
+        )
+        self.assertEqual(tag_b, "suppressed_false_static_hold")
+        self.assertEqual(out_b.direction_act, "CONT")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+
+            class _ResumeRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self._consecutive_boxed_holds = 0
+                    self._consecutive_stalled_preempts = 0
+                    self._urgent_s1_wakeup = False
+                    self._urgent_backend_wakeup = False
+                    self._s1_subgoal_done_wakeup = False
+                    self.max_subgoal_preempt_resumes = 3
+                    self._inner_loop_resumes = 0
+                    self._action_epoch = 1
+                    self.bridge = type("_B", (), {"fast_probe": None})()
+
+            def _pose_fn(obs: dict[str, object], src: str):
+                p = (obs.get("poses") or {}).get(src)  # type: ignore[union-attr]
+                return (p["position_xyz_m"], p["yaw_rad"]) if isinstance(p, dict) else None
+
+            rr = _ResumeRunner()
+            stall_ev = {"maneuver_status": "timeout", "displacement_m": 0.02, "arb_tag": "passthrough"}
+            resumed1, _s1, _c1, _d1 = maybe_resume_goto_after_preempt(
+                runner=rr, preempt_res=stall_ev, seq=1, run_id=run_id, deadline=time.monotonic() + 20.0,
+                resume_count=0, resume_goal_xyz=[10.0, 0.0, 0.0], extract_pose_fn=_pose_fn, mailbox_mod=waypoint_mailbox,
+            )
+            self.assertTrue(resumed1)
+            self.assertEqual(rr._consecutive_stalled_preempts, 1)
+            resumed2, _s2, _c2, _d2 = maybe_resume_goto_after_preempt(
+                runner=rr, preempt_res=stall_ev, seq=2, run_id=run_id, deadline=time.monotonic() + 20.0,
+                resume_count=1, resume_goal_xyz=[10.0, 0.0, 0.0], extract_pose_fn=_pose_fn, mailbox_mod=waypoint_mailbox,
+            )
+            self.assertFalse(resumed2)
+            self.assertEqual(rr._consecutive_stalled_preempts, 2)
+
+    def test_maneuver_pulse_clamps_forward_when_dynamic_track_nearby(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+
+            class _DynRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self._action_epoch = 0
+                    self._latest_sector_clearance = {"front": 3.0, "back": 3.0}
+                    self._latest_dynamic_tracks_body = [{"track_id": "T1", "dist_m": 1.05}]
+                    self.submitted: list[dict[str, object]] = []
+
+                def _wait_for_action(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+                    self.submitted.append(json.loads((mailbox / "request.json").read_text(encoding="utf-8")))
+                    return {"status": "completed", "success": True}
+
+            dr = _DynRunner()
+            run_maneuver_pulse_helper(dr, run_id, forward=0.35, yaw_rate=0.15, duration_s=1.0)
+            self.assertEqual(dr.submitted[-1]["body_forward_mps"], 0.0)
+            self.assertEqual(dr.submitted[-1]["yaw_rate_rps"], 0.15)
 
 
 if __name__ == "__main__":

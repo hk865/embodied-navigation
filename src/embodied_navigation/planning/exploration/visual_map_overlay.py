@@ -258,6 +258,27 @@ def extract_visual_candidates(
         clr = float(anchor_clr[best_i])
         nav_xy = apply_se3_xy(np.array([[ax_g, ay_g]]), level_z_m, T_grid_to_nav)[0]
         dist_robot = float(math.hypot(nav_xy[0] - robot[0], nav_xy[1] - robot[1]))
+        if dist_robot > 11.0 and anchor_xy_grid.shape[0] > 0:
+            # 远于 11m 的前沿点易超出当前 LiDAR 地面密度而报 goal_support_unobserved；
+            # 沿 robot->frontier 方向回拉至 walkable 中轴线的 [7.0, 10.5]m 区间。
+            rel = anchor_xy_grid - robot_in_grid[:2]
+            d_all = np.hypot(rel[:, 0], rel[:, 1])
+            band = (d_all >= 7.0) & (d_all <= 10.5)
+            if np.any(band):
+                seg = np.array([ax_g - robot_in_grid[0], ay_g - robot_in_grid[1]], dtype=np.float64)
+                seg_norm2 = float(np.dot(seg, seg))
+                if seg_norm2 > 1e-6:
+                    cand_pts = anchor_xy_grid[band]
+                    cand_clr = anchor_clr[band]
+                    cand_rel = cand_pts - robot_in_grid[:2]
+                    t = np.clip((cand_rel @ seg) / seg_norm2, 0.0, 1.0)
+                    proj = robot_in_grid[:2] + t[:, None] * seg
+                    perp_d = np.hypot(cand_pts[:, 0] - proj[:, 0], cand_pts[:, 1] - proj[:, 1])
+                    pick = int(np.argmin(perp_d))
+                    ax_g, ay_g = float(cand_pts[pick, 0]), float(cand_pts[pick, 1])
+                    clr = float(cand_clr[pick])
+                    nav_xy = apply_se3_xy(np.array([[ax_g, ay_g]]), level_z_m, T_grid_to_nav)[0]
+                    dist_robot = float(math.hypot(nav_xy[0] - robot[0], nav_xy[1] - robot[1]))
         if dist_robot < 0.8:
             continue
         if trace_arr is not None:
