@@ -55,6 +55,7 @@ class StorefrontCameraTests(unittest.TestCase):
             publish_depth_and_info=lambda t, z, include_info: calls.append(("depth", t, include_info)))
         pipeline.gt_diagnostic = False
         pipeline.target_speed = 0
+        pipeline.experiment = {}
         pipeline._process_rtx_frame(0.3, 0.315, self.pixels[:, :, :3], SimpleNamespace(get_data=lambda: self.pixels),
                                     rows, camera_depth=self.depth)
         self.assertEqual(calls, [("scan", 0.315), ("rgb", 0.3), ("depth", 0.3, False)])

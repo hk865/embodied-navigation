@@ -344,6 +344,8 @@ def run_panoramic_scan_helper(
             pump_fast_selector=True,
             allow_preemption=False,
         )
+        if res.get("status") in ("patrol_time_budget", "cancel_unconfirmed"):
+            break
         step_ok = _is_confirmed_success(res)
         if not step_ok and not did_sidestep:
             did_sidestep = _sidestep_toward_open_sector(runner, run_id)
@@ -367,6 +369,8 @@ def run_panoramic_scan_helper(
                     pump_fast_selector=False,
                     allow_preemption=False,
                 )
+                if r_res.get("status") in ("patrol_time_budget", "cancel_unconfirmed"):
+                    break
                 step_ok = _is_confirmed_success(r_res)
         ok += int(
             step_ok
@@ -510,15 +514,18 @@ def run_maneuver_pulse_helper(
     yr = max(-0.15, min(0.15, float(yaw_rate)))
     dur = max(0.1, min(2.0, float(duration_s)))
     sec4 = getattr(runner, "_latest_sector_clearance", None) or {}
-    if isinstance(sec4, dict):
+    if isinstance(sec4, dict) and sec4:
         if fwd < 0.0:
             raw_b = sec4.get("back")
             if isinstance(raw_b, (int, float)) and not isinstance(raw_b, bool) and math.isfinite(float(raw_b)):
                 back_clr = float(raw_b)
-                if back_clr < 0.75:
+                if back_clr < 0.85:
                     fwd = 0.0
                 else:
                     dur = min(dur, max(0.2, (back_clr - 0.55) / abs(fwd)))
+            else:
+                # 已有扇区遥测但 back 缺失或非有限时禁止盲倒车。
+                fwd = 0.0
         elif fwd > 0.0:
             raw_f = sec4.get("front")
             if isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool) and math.isfinite(float(raw_f)):
@@ -527,6 +534,8 @@ def run_maneuver_pulse_helper(
                     fwd = 0.0
                 else:
                     dur = min(dur, max(0.2, (front_clr - 0.60) / abs(fwd)))
+    if abs(fwd) < 1e-6 and abs(yr) > 1e-6 and not bool(getattr(runner, "_last_turning_circle_safe", True)):
+        yr = 0.0
     # 若近身 1.25m 内存在实测动态轨迹，禁止开环平移脉冲，仅保留原地微转。
     dyn_tracks = getattr(runner, "_latest_dynamic_tracks_body", None) or ()
     if abs(fwd) > 1e-6 and isinstance(dyn_tracks, (list, tuple)):
@@ -575,17 +584,24 @@ def run_stuck_recovery_helper(runner: Any, run_id: str, step: int) -> dict[str, 
         return execute_patrol_self_recovery(runner, run_id, step, "escape_open_sector")
     yaw_rate = 0.15 if (step % 2 == 0) else -0.15
     sec4 = getattr(runner, "_latest_sector_clearance", None) or {}
-    back_c = sec4.get("back") if isinstance(sec4, dict) else None
-    back_tight = (
+    has_sec4 = isinstance(sec4, dict) and bool(sec4)
+    back_c = sec4.get("back") if has_sec4 else None
+    back_known_safe = (
         isinstance(back_c, (int, float))
         and not isinstance(back_c, bool)
         and math.isfinite(float(back_c))
-        and float(back_c) < 0.75
+        and float(back_c) >= 0.85
     )
-    if back_tight:
-        return runner._run_maneuver_pulse(
-            run_id, forward=0.0, yaw_rate=yaw_rate, duration_s=1.4, pump_fast=False
-        )
+    if has_sec4 and not back_known_safe:
+        if bool(getattr(runner, "_last_turning_circle_safe", True)):
+            return runner._run_maneuver_pulse(
+                run_id, forward=0.0, yaw_rate=yaw_rate, duration_s=1.4, pump_fast=False
+            )
+        return {
+            "status": "blocked_by_clearance",
+            "success": False,
+            "reason": "unknown_or_tight_back_clearance",
+        }
     return runner._run_maneuver_pulse(
         run_id, forward=-0.35, yaw_rate=yaw_rate, duration_s=1.2, pump_fast=False
     )

@@ -536,7 +536,9 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         result = planner.plan(start, goal, **plan_kwargs)
         if cancel_event is not None and cancel_event.is_set():
             return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance=result.get('provenance', {}))
-        if (not result['found'] and result.get('reason') == 'start_support_unobserved'
+        initial_reason = result.get('reason')
+        local_recovery_reason = None
+        if (not result['found'] and initial_reason == 'start_support_unobserved'
                 and recent_points is not None and len(recent_points) > 0 and len(recent_points) < len(points)):
             local_source = dict(source, local_recovery_window_s=local_recovery_window_s,
                                 local_recovery_point_count=int(len(recent_points)))
@@ -548,12 +550,17 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             local_result = local_planner.plan(start, goal, **local_kwargs)
             if cancel_event is not None and cancel_event.is_set():
                 return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance=local_result.get('provenance', {}))
+            local_recovery_reason = local_result.get('reason')
             if local_result['found']:
                 result = local_result
+        provenance = dict(result.get('provenance') or {})
+        if initial_reason is not None and local_recovery_reason is not None:
+            provenance.setdefault('initial_reason', initial_reason)
+            provenance['local_recovery_reason'] = local_recovery_reason
         return dict(status=('ready' if result['found'] else
                     'pending' if result.get('reason') == 'no_measured_support' else 'failed'),
                     points_xyz_m=result['body_path_xyz'], reason=result.get('reason'),
-                    provenance=result['provenance'])
+                    provenance=provenance)
     plan_coordinator = PctPlanCoordinator(plan_snapshot, max_workers=1, retry_interval_s=1.0)
     snapshot_pool = ThreadPoolExecutor(max_workers=1)
     state = dict(request=None, child=None, revision=0, vio=None, pair=None, reference_stamp=None,

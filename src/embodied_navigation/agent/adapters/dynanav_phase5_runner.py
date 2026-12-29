@@ -41,6 +41,13 @@ from embodied_navigation.agent.adapters.ego_bev_renderer import (
     sanitize_static_grid_with_live_points,
 )
 from embodied_navigation.agent.adapters.midterm_harness_bridge import MidtermHarnessBridge
+from embodied_navigation.agent.adapters.patrol_action_lifecycle import (
+    PREEMPT_PLAYBOOKS as _PREEMPT_PLAYBOOKS,
+    execute_preemption_helper,
+    is_action_confirmed_success as _is_action_confirmed_success,
+    poll_and_preempt_helper,
+    wait_for_action_helper,
+)
 from embodied_navigation.agent.adapters.patrol_recovery import (
     align_yaw_helper,
     climb_stairs_to_floor2_helper,
@@ -134,16 +141,6 @@ def _resize_rgb_for_fast_selector(src_path: str | Path, dst_path: Path) -> Path 
         return None
 
 
-_PREEMPT_PLAYBOOKS = ("HOLD_WAIT", "YIELD_LEFT", "YIELD_RIGHT", "STEP_BACK")
-
-
-def _is_action_confirmed_success(res: Mapping[str, Any] | None) -> bool:
-    """仅当邮箱回执显式返回 completed 且 success 为布尔 True 时确认成功。"""
-    return (
-        isinstance(res, Mapping)
-        and str(res.get("status")) == "completed"
-        and res.get("success") is True
-    )
 _DEFAULT_FAST_REDLINES = (
     "输入为双联图：[左:前视RGB | 右:360°自车居中Ego-BEV(±5m，红圆/橙箭=动态目标与预测位移)]。Prefix B含子目标起点t_0双联图，对比t_0与t_now仅在人员跌倒/受伤/打斗/盗窃/烟火泄漏/物品倾倒等真实险情时设signal=\"ANOMALY\"或\"NEED_INSPECT\"；静态墙/车辆/低净空/常规让行/卡滞一律保持signal=\"NONE\"。",
     "S0/SCAN在GOTO中自动绕行静态墙、停放车辆与路牌（即使GOAL在身后或侧方也会自行掉头）：无动态目标逼近(closing=true且ttc_s<=3.0)且无人员挡路时必须输出CONT，严禁因FWD静态墙/车/牌擅自输出DIAG_LEFT/BACK_LEFT/HOLD打断主路径。",
@@ -346,6 +343,7 @@ class Phase5EmbodiedLiveRunner:
         self._latest_sector8_clearance: dict[str, float | None] = {}
         self._latest_action_feasibility: dict[str, dict[str, Any]] = {}
         self._latest_min_static_clearance_m: float | None = None
+        self._prev_robot_pose_sample: tuple[float, float, float] | None = None
         self._latest_dynamic_tracks_body: list[dict[str, Any]] = []
         self._latest_fast_bundle_snapshot: tuple[list[dict[str, Any]], int, float] | None = None
         self._mode_start_mono = time.monotonic()
@@ -816,320 +814,8 @@ class Phase5EmbodiedLiveRunner:
         *,
         active_goto: bool = True,
     ) -> dict[str, Any]:
-        """收到高风险快选指令后经统一仲裁器收紧安全约束并执行有界避让。"""
-        effective_pb_id = self._select_safe_preempt_playbook(verdict.playbook_id)
-        pb = DEFAULT_TACTICAL_PLAYBOOKS[effective_pb_id]
-        upstream_tightened_to_hold = (
-            verdict.playbook_id != "HOLD_WAIT" and effective_pb_id == "HOLD_WAIT"
-        )
-        # 未被上游收紧为 HOLD_WAIT 且位姿可用时，CONT 必须在 cancel 之前直接放行
-        if (
-            not upstream_tightened_to_hold
-            and effective_pb_id != "HOLD_WAIT"
-            and verdict.direction_act == "CONT"
-        ):
-            pre_before = self._wait_for_pose(timeout_s=0.5)
-            if pre_before is not None:
-                pre_clamped = clamp_direction_action_to_safe_goal(
-                    verdict.direction_act,
-                    verdict.pace,
-                    self._latest_sector8_clearance,
-                    pre_before[1],
-                    pre_before[2],
-                    action_feasibility=(self._latest_action_feasibility or None),
-                    turning_circle_safe=self._last_turning_circle_safe,
-                )
-                if pre_clamped.get("mode") == "continue":
-                    self._preemption_events.append(
-                        {
-                            "status": "no_preempt_continue",
-                            "playbook_id": effective_pb_id,
-                            "requested_playbook_id": verdict.playbook_id,
-                            "direction_act": verdict.direction_act,
-                            "pace": verdict.pace,
-                            "clamped_goal": pre_clamped,
-                            "risk": verdict.risk,
-                            "reason_code": verdict.reason_code,
-                            "frame_seq": verdict.frame_seq,
-                        }
-                    )
-                    return {
-                        "status": "no_preempt_continue",
-                        "success": True,
-                        "preempted": False,
-                        "playbook_id": effective_pb_id,
-                        "reason": f"no_preempt_continue:{verdict.reason_code}",
-                    }
-
-        self._last_preempt_time = time.monotonic()
-        self._consec_preempt_hits = 0
-        self._action_epoch += 1
-        cancel_status = "skipped_idle"
-        cancel_confirmed = not active_goto
-        if active_goto:
-            cancel_req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="cancel",
-                ttl_s=5.0,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={"action_epoch": self._action_epoch},
-            )
-            cancel_res = self._wait_for_action(
-                int(cancel_req["seq"]),
-                run_id,
-                timeout_s=3.5,
-                pump_fast_selector=False,
-                allow_preemption=False,
-            )
-            cancel_status = str(cancel_res.get("status") or cancel_res.get("event") or "unknown")
-            cancel_confirmed = _is_action_confirmed_success(cancel_res)
-        before = self._wait_for_pose(timeout_s=2.0)
-        stale_after_wait = not self._is_verdict_time_fresh(verdict, max_age_s=2.0)
-        clamped_goal: dict[str, Any] | None = None
-        if not cancel_confirmed:
-            # 取消未确认时严禁继续下发任何新运动指令
-            clamped_goal = {
-                "mode": "hold",
-                "direction": "HOLD",
-                "pace": verdict.pace,
-                "duration_s": 0.0,
-                "redirected_from": verdict.direction_act,
-                "reason": "cancel_unconfirmed_abort",
-            }
-        elif upstream_tightened_to_hold or before is None or stale_after_wait:
-            # 统一执行仲裁（P0-3）：上游收紧、阻塞等待后过期或位姿缺失时强制 HOLD
-            clamped_goal = {
-                "mode": "hold",
-                "direction": "HOLD",
-                "pace": verdict.pace,
-                "duration_s": pb.duration_s,
-                "redirected_from": verdict.direction_act,
-                "reason": (
-                    "upstream_hold_wait_override"
-                    if upstream_tightened_to_hold
-                    else ("stale_verdict_after_wait" if stale_after_wait else "pose_unavailable_hold")
-                ),
-            }
-        elif verdict.direction_act is not None:
-            clamped_goal = clamp_direction_action_to_safe_goal(
-                verdict.direction_act,
-                verdict.pace,
-                self._latest_sector8_clearance,
-                before[1],
-                before[2],
-                action_feasibility=(self._latest_action_feasibility or None),
-                turning_circle_safe=self._last_turning_circle_safe,
-            )
-            c_mode_check = clamped_goal.get("mode")
-            is_safe_explicit_turn = (
-                not upstream_tightened_to_hold
-                and c_mode_check == "turn"
-                and self._last_turning_circle_safe
-            )
-            if c_mode_check == "continue" or (
-                effective_pb_id == "HOLD_WAIT"
-                and c_mode_check != "hold"
-                and not is_safe_explicit_turn
-            ):
-                clamped_goal = {
-                    "mode": "hold",
-                    "direction": "HOLD",
-                    "pace": verdict.pace,
-                    "duration_s": pb.duration_s,
-                    "redirected_from": verdict.direction_act,
-                    "reason": "upstream_hold_wait_override",
-                }
-
-        maneuver_status = "hold_complete"
-        dispatched = False
-        short_hop = False
-        unconfirmed_motion_risk = False
-        action_confirmed = False
-        act_res: Mapping[str, Any] | None = None
-        c_mode = clamped_goal.get("mode") if clamped_goal is not None else None
-        hop_ttl = self.short_hop_ttl_s
-        hop_wait = max(1.5, hop_ttl - 0.5)
-        if not cancel_confirmed:
-            maneuver_status = "hold_unconfirmed_cancel_failed"
-            unconfirmed_motion_risk = True
-            action_confirmed = False
-        elif c_mode == "turn" and not upstream_tightened_to_hold and not stale_after_wait and self._last_turning_circle_safe and clamped_goal is not None:
-            # waypoint_mailbox 对 maneuver 限幅为 ±0.15 rad/s / 2.0s，原地 ±45° 旋转统一走有界 yaw 动作
-            yaw_deg = float(clamped_goal.get("yaw_deg", 45.0))
-            t_req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="yaw",
-                ttl_s=hop_ttl,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={
-                    "delta_yaw_rad": math.radians(yaw_deg),
-                    "action_epoch": self._action_epoch,
-                },
-            )
-            dispatched = True
-            short_hop = True
-            act_res = self._wait_for_action(
-                int(t_req["seq"]),
-                run_id,
-                timeout_s=hop_wait,
-                pump_fast_selector=False,
-                allow_preemption=False,
-            )
-            maneuver_status = str(act_res.get("status") or act_res.get("event") or "unknown")
-        elif c_mode == "local_waypoint" and not upstream_tightened_to_hold and not stale_after_wait and clamped_goal is not None:
-            # 本短跳闭环内关闭再次抢占（allow_preemption=False），防止递归重入死循环
-            g_req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="goto",
-                goal=clamped_goal["xyz_m"],
-                ttl_s=hop_ttl,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={
-                    "action_epoch": self._action_epoch,
-                    "pace": clamped_goal["pace"],
-                    "speed_limit_mps": clamped_goal["speed_limit_mps"],
-                },
-            )
-            dispatched = True
-            short_hop = True
-            act_res = self._wait_for_action(
-                int(g_req["seq"]),
-                run_id,
-                timeout_s=hop_wait,
-                pump_fast_selector=True,
-                allow_preemption=False,
-            )
-            maneuver_status = str(act_res.get("status") or act_res.get("event") or "unknown")
-        elif c_mode == "maneuver" and not upstream_tightened_to_hold and not stale_after_wait and clamped_goal is not None:
-            m_req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="maneuver",
-                ttl_s=4.5,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra={
-                    "body_forward_mps": clamped_goal["forward_mps"],
-                    "body_lateral_mps": 0.0,
-                    "yaw_rate_rps": clamped_goal["yaw_rate_rps"],
-                    "duration_s": clamped_goal["duration_s"],
-                    "action_epoch": self._action_epoch,
-                },
-            )
-            dispatched = True
-            short_hop = True
-            act_res = self._wait_for_action(
-                int(m_req["seq"]),
-                run_id,
-                timeout_s=4.0,
-                pump_fast_selector=False,
-                allow_preemption=False,
-            )
-            maneuver_status = str(act_res.get("status") or act_res.get("event") or "unknown")
-        elif c_mode == "hold" or upstream_tightened_to_hold or before is None or stale_after_wait or effective_pb_id == "HOLD_WAIT":
-            hold_dur = float(clamped_goal.get("duration_s", pb.duration_s)) if clamped_goal else pb.duration_s
-            hold_end = time.monotonic() + max(0.2, hold_dur)
-            dispatched = True
-            while time.monotonic() < hold_end:
-                waypoint_mailbox.write_heartbeat(self.mailbox)
-                time.sleep(0.1)
-            action_confirmed = True
-        else:
-            extra = pb.to_maneuver_params()
-            extra.pop("reverse", None)
-            extra["action_epoch"] = self._action_epoch
-            m_req = waypoint_mailbox.submit(
-                self.mailbox,
-                action="maneuver",
-                ttl_s=10.0,
-                pose_source=self.pose_source,
-                run_id=run_id,
-                extra=extra,
-            )
-            dispatched = True
-            act_res = self._wait_for_action(
-                int(m_req["seq"]),
-                run_id,
-                timeout_s=12.0,
-                pump_fast_selector=False,
-                allow_preemption=False,
-            )
-            maneuver_status = str(act_res.get("status") or act_res.get("event") or "unknown")
-            action_confirmed = _is_action_confirmed_success(act_res)
-            unconfirmed_motion_risk = not action_confirmed
-
-        timeout_cancel_status: str | None = None
-        if short_hop:
-            if _is_action_confirmed_success(act_res):
-                action_confirmed = True
-            else:
-                tc_req = waypoint_mailbox.submit(
-                    self.mailbox,
-                    action="cancel",
-                    ttl_s=2.0,
-                    pose_source=self.pose_source,
-                    run_id=run_id,
-                    extra={"action_epoch": self._action_epoch},
-                )
-                tc_res = self._wait_for_action(
-                    int(tc_req["seq"]),
-                    run_id,
-                    timeout_s=1.0,
-                    pump_fast_selector=False,
-                    allow_preemption=False,
-                )
-                timeout_cancel_status = str(tc_res.get("status") or tc_res.get("event") or "unknown")
-                unconfirmed_motion_risk = not _is_action_confirmed_success(tc_res)
-                action_confirmed = False
-        if not cancel_confirmed:
-            unconfirmed_motion_risk = True
-
-        if (
-            dispatched
-            and self.hedged_dispatcher is not None
-            and cancel_confirmed
-            and action_confirmed
-            and not stale_after_wait
-        ):
-            self.hedged_dispatcher.commit_executed_obs_seq(verdict.frame_seq)
-
-        after = self._wait_for_pose(timeout_s=2.0)
-        disp_m = round(math.dist(before[1], after[1]), 4) if (before and after) else None
-        dyaw_deg = round(math.degrees(_angle_diff(after[2], before[2])), 2) if (before and after) else None
-        event = {
-            "playbook_id": effective_pb_id,
-            "requested_playbook_id": verdict.playbook_id,
-            "direction_act": verdict.direction_act,
-            "pace": verdict.pace,
-            "clamped_goal": clamped_goal,
-            "risk": verdict.risk,
-            "reason_code": verdict.reason_code,
-            "frame_seq": verdict.frame_seq,
-            "latency_ms": round(verdict.latency_ms, 1),
-            "rgb_path": self._last_fast_rgb_path,
-            "turning_circle_safe": self._last_turning_circle_safe,
-            "active_goto": active_goto,
-            "sector_clearance_m": dict(self._latest_sector_clearance),
-            "cancel_status": cancel_status,
-            "maneuver_status": maneuver_status,
-            "timeout_cancel_status": timeout_cancel_status,
-            "unconfirmed_motion_risk": unconfirmed_motion_risk,
-            "stale_after_wait": stale_after_wait,
-            "displacement_m": disp_m,
-            "delta_yaw_deg": dyaw_deg,
-            "robot_xyz": ([round(v, 3) for v in after[1]] if after else None),
-        }
-        self._preemption_events.append(event)
-        return {
-            "status": "preempted",
-            "success": False,
-            "preempted": True,
-            "playbook_id": effective_pb_id,
-            "unconfirmed_motion_risk": unconfirmed_motion_risk,
-            "reason": f"preempted:{effective_pb_id}:{verdict.reason_code}",
-        }
+        """委托 `patrol_action_lifecycle.execute_preemption_helper` 执行安全避让抢占。"""
+        return execute_preemption_helper(self, run_id, verdict, active_goto=active_goto)
 
     def _poll_and_preempt_if_needed(
         self,
@@ -1137,81 +823,10 @@ class Phase5EmbodiedLiveRunner:
         *,
         active_goto: bool,
     ) -> dict[str, Any] | None:
-        """检查最新异步快选结论；登记 S1 信号并在满足连续命中与冷却时执行避让。"""
-        if self._fast_runner is None and self.hedged_dispatcher is None:
-            return None
-        now = time.monotonic()
-        verdict: FastSelectorVerdict | None = None
-        if self.hedged_dispatcher is not None:
-            outcome = self.hedged_dispatcher.poll_latest_outcome()
-            if outcome is not None and outcome.verdict is not None:
-                verdict = outcome.verdict
-                self._fast_verdicts.append(verdict)
-        elif self._fast_runner is not None:
-            polled = self._fast_runner.poll_latest()
-            if isinstance(polled, FastSelectorVerdict):
-                verdict = polled
-
-        if isinstance(verdict, FastSelectorVerdict):
-            if verdict.action_epoch != self._action_epoch:
-                return None
-            if not self._is_verdict_time_fresh(verdict, max_age_s=2.0):
-                return None
-        if isinstance(verdict, FastSelectorVerdict) and verdict.frame_seq > self._last_preempt_verdict_seq:
-            self._last_preempt_verdict_seq = verdict.frame_seq
-            self._record_s1_signal(verdict)
-            obs_now = waypoint_mailbox.read_observation(self.mailbox)
-            arb_verdict, arb_tag = handle_s1_verdict_side_effects(
-                verdict=verdict,
-                active_goto=active_goto,
-                resume_subgoal_on_preempt=self.resume_subgoal_on_preempt,
-                pose_now=_extract_pose(obs_now, self.pose_source),
-                sim_time_s=extract_observation_sim_time_s(obs_now),
-                floor_id=self._current_floor_id,
-                rgb_path=self._last_fast_rgb_path,
-                keyframe_buf=self._s1_keyframe_buf,
-                ledger=self.curation_ledger,
-                curation_lock=self._curation_lock,
-                curator=self.backend_curator,
-                dynamic_tracks_body=self._latest_dynamic_tracks_body,
-                action_feasibility=self._latest_action_feasibility,
-                measured_points_xyz=self._last_measured_pts,
-                static_grid=self._latest_static_grid,
-                nearby_track_dist_m=(self.patrol_config.fast_brain.nearby_track_dist_m if self.patrol_config else 2.4),
-                nearby_track_max_bearing_deg=(self.patrol_config.fast_brain.nearby_track_max_bearing_deg if self.patrol_config else 100.0),
-            )
-            if arb_tag == "suppressed_false_static_hold":
-                self._consec_preempt_hits = 0
-                self._consecutive_boxed_holds = 0
-                return None
-            if not self.enable_fast_preemption:
-                return None
-            if arb_verdict.direction_act is not None:
-                is_preempt_verdict = (
-                    arb_verdict.direction_act not in ("CONT", "FWD")
-                    or (arb_verdict.playbook_id in _PREEMPT_PLAYBOOKS and arb_verdict.risk >= 2)
-                )
-                is_continue_verdict = arb_verdict.direction_act in ("CONT", "FWD") and not is_preempt_verdict
-            else:
-                is_preempt_verdict = arb_verdict.playbook_id in _PREEMPT_PLAYBOOKS and arb_verdict.risk >= 2
-                is_continue_verdict = arb_verdict.playbook_id in ("CONT", "NOOP")
-
-            if is_preempt_verdict:
-                self._consec_preempt_hits += 1
-            elif is_continue_verdict:
-                self._consec_preempt_hits = 0
-                self._consecutive_boxed_holds = 0
-
-            if (
-                self._consec_preempt_hits >= (1 if arb_verdict.risk >= 3 else self.preemption_min_hits)
-                and is_preempt_verdict
-                and (now - self._last_preempt_time) >= self.preemption_cooldown_s
-            ):
-                res = self._execute_preemption(run_id, arb_verdict, active_goto=active_goto)
-                res["verdict"] = arb_verdict
-                res["arb_tag"] = arb_tag
-                return res
-        return None
+        """委托 `patrol_action_lifecycle.poll_and_preempt_helper` 检查快选并触发抢占。"""
+        return poll_and_preempt_helper(
+            self, run_id, active_goto=active_goto, extract_pose_fn=_extract_pose
+        )
 
     def _wait_for_action(
         self,
@@ -1225,60 +840,19 @@ class Phase5EmbodiedLiveRunner:
         resume_goal_xyz: Sequence[float] | None = None,
         abort_on_deadline: bool = True,
     ) -> dict[str, Any]:
-        """等待指定序号动作回执；运动中按 `fast_selector_hz` 泵送快选，非唤醒避让后留在内环续走原目标。"""
-        cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
-        deadline = time.monotonic() + float(timeout_s)
-        period_s = 1.0 / self.fast_selector_hz
-        last_pump = 0.0
-        resume_count = 0
-        while time.monotonic() < deadline:
-            waypoint_mailbox.write_heartbeat(self.mailbox)
-            receipts = cursor.poll()
-            res = waypoint_mailbox.match_action_result(receipts, seq, run_id)
-            if res is not None:
-                return res
-            now = time.monotonic()
-            has_fast = self._fast_runner is not None or self.hedged_dispatcher is not None
-            if pump_fast_selector and has_fast and (now - last_pump) >= period_s:
-                self._pump_fast_selector_once(fallback_rgb=fallback_rgb)
-                last_pump = now
-            if allow_preemption:
-                preempt_res = self._poll_and_preempt_if_needed(run_id, active_goto=True)
-                if preempt_res is not None:
-                    if self.resume_subgoal_on_preempt and resume_goal_xyz is not None:
-                        resumed, seq, resume_count, done_res = maybe_resume_goto_after_preempt(
-                            runner=self, preempt_res=preempt_res, seq=seq, run_id=run_id,
-                            deadline=deadline, resume_count=resume_count, resume_goal_xyz=resume_goal_xyz,
-                            extract_pose_fn=_extract_pose, mailbox_mod=waypoint_mailbox,
-                        )
-                        if done_res is not None:
-                            return done_res
-                        if resumed:
-                            continue
-                    return preempt_res
-                wake_res = handle_urgent_wakeup_helper(
-                    self, run_id, mailbox_mod=waypoint_mailbox, abort_on_deadline=abort_on_deadline
-                )
-                if wake_res is not None:
-                    return wake_res
-            elif abort_on_deadline and self._past_patrol_deadline():
-                wake_res = handle_urgent_wakeup_helper(
-                    self, run_id, mailbox_mod=waypoint_mailbox, abort_on_deadline=True, only_deadline=True
-                )
-                if wake_res is not None:
-                    return wake_res
-            elif self.hedged_dispatcher is not None:
-                # 非抢占等待阶段仍持续回收对冲结果并提取同代际新鲜 S1 信号，避免状态信号积压丢失
-                outcome = self.hedged_dispatcher.poll_latest_outcome()
-                if outcome is not None and outcome.verdict is not None:
-                    ov = outcome.verdict
-                    if ov.action_epoch == self._action_epoch and self._is_verdict_time_fresh(ov, max_age_s=2.0):
-                        self._fast_verdicts.append(ov)
-                        if ov.frame_seq > self._last_preempt_verdict_seq:
-                            self._last_preempt_verdict_seq = ov.frame_seq
-                            self._record_s1_signal(ov)
-            time.sleep(min(0.05, period_s * 0.25))
-        return waypoint_mailbox.timeout_result(seq, timeout_s, run_id)
+        """委托 `patrol_action_lifecycle.wait_for_action_helper` 等待动作回执与抢占续走。"""
+        return wait_for_action_helper(
+            self,
+            seq,
+            run_id,
+            timeout_s=timeout_s,
+            pump_fast_selector=pump_fast_selector,
+            fallback_rgb=fallback_rgb,
+            allow_preemption=allow_preemption,
+            resume_goal_xyz=resume_goal_xyz,
+            abort_on_deadline=abort_on_deadline,
+            extract_pose_fn=_extract_pose,
+        )
 
     def _ensure_fast_runner(self) -> None:
         """按需启动有界多路并发 `AsyncDecisionRunner(max_in_flight=4)`。"""
@@ -1355,6 +929,25 @@ class Phase5EmbodiedLiveRunner:
             robot_xyz=robot_xyz,
             stamp_s=stamp_s,
         )
+        obs_sim_s = extract_observation_sim_time_s(obs)
+        robot_vel_xy_mps: tuple[float, float] = (0.0, 0.0)
+        if math.isfinite(obs_sim_s) and obs_sim_s > 0.0:
+            prev_sample = self._prev_robot_pose_sample
+            if prev_sample is not None:
+                dt_s = obs_sim_s - prev_sample[0]
+                if 0.01 < dt_s <= 1.5:
+                    rvx = (float(robot_xyz[0]) - prev_sample[1]) / dt_s
+                    rvy = (float(robot_xyz[1]) - prev_sample[2]) / dt_s
+                    spd = math.hypot(rvx, rvy)
+                    if spd > 1.5:
+                        scale = 1.5 / spd
+                        rvx *= scale
+                        rvy *= scale
+                    robot_vel_xy_mps = (rvx, rvy)
+                if dt_s > 0.01:
+                    self._prev_robot_pose_sample = (obs_sim_s, float(robot_xyz[0]), float(robot_xyz[1]))
+            else:
+                self._prev_robot_pose_sample = (obs_sim_s, float(robot_xyz[0]), float(robot_xyz[1]))
         bev_path = self.frames_dir / f"bev_{self._fast_frame_seq:04d}.jpg"
         comp_path = self.frames_dir / f"fast_comp_{self._fast_frame_seq:04d}.jpg"
         bev_obs = render_ego_bev_and_composite(
@@ -1368,6 +961,7 @@ class Phase5EmbodiedLiveRunner:
             robot_state=self._current_robot_state,
             goal_xyz_m=self._current_goal_xyz,
             turning_circle_safe=self._last_turning_circle_safe,
+            robot_vel_xy_mps=robot_vel_xy_mps,
         )
         self._latest_sector_clearance = dict(bev_obs.sector_clearance_m)
         self._latest_sector8_clearance = dict(bev_obs.sector8_clearance_m)
@@ -1545,6 +1139,8 @@ class Phase5EmbodiedLiveRunner:
         floor2_steps = 0
         accepted_goals = 0
         reached_goals = 0
+        native_reached_goals = 0
+        subgoal_handoff_goals = 0
         last_feedback = "Phase 5/6 live episode started."
         backend_curator_stats: dict[str, Any] | None = None
 
@@ -1638,7 +1234,11 @@ class Phase5EmbodiedLiveRunner:
                 tc = active_chart.get("turning_circle") if isinstance(active_chart, dict) else None
                 if isinstance(tc, dict) and isinstance(tc.get("safe"), bool):
                     self._last_turning_circle_safe = tc["safe"]
-                chart_npz = active_chart.get("npz") or active_chart.get("npz_path") if isinstance(active_chart, dict) else None
+                chart_npz = (
+                    active_chart.get("grid") or active_chart.get("npz") or active_chart.get("npz_path")
+                    if isinstance(active_chart, dict)
+                    else None
+                )
                 if chart_npz:
                     self._active_chart_npz = chart_npz
                     raw_candidates = extract_sanitized_step_candidates_helper(
@@ -1901,14 +1501,18 @@ class Phase5EmbodiedLiveRunner:
                         )
 
                 s2_sim = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
+                eff_action = decision.action
+                if eff_action == "goto_candidate" and not cand_map:
+                    # 候选为空时严禁静默跳过或强行下发 goto_candidate，转为原地扫描或自救脱困。
+                    eff_action = "scan" if self._last_turning_circle_safe else "self_recover"
                 goto_goal_xyz: list[float] | None = None
                 goto_label = ""
-                if decision.action == "goto_candidate" and decision.target_id in cand_map:
+                if eff_action == "goto_candidate" and decision.target_id in cand_map:
                     cand = cand_map[decision.target_id]
                     raw_g = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
                     goto_goal_xyz = [float(raw_g[0]), float(raw_g[1]), float(raw_g[2])]
                     goto_label = str(decision.target_id)
-                elif decision.action == "goto_xyz" and decision.xyz is not None and len(decision.xyz) == 3:
+                elif eff_action == "goto_xyz" and decision.xyz is not None and len(decision.xyz) == 3:
                     goto_goal_xyz = [float(decision.xyz[0]), float(decision.xyz[1]), float(decision.xyz[2])]
                     goto_label = "XYZ"
                 if goto_goal_xyz is not None:
@@ -1928,19 +1532,25 @@ class Phase5EmbodiedLiveRunner:
                     self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     if (fp := self.bridge.fast_probe) is not None: fp.reset_stuck_timer(time.monotonic_ns(), robot_xyz, yaw_rad)
                     req = waypoint_mailbox.submit(self.mailbox, action="goto", goal=goto_goal_xyz, ttl_s=min(120.0, self.step_timeout_s), pose_source=self.pose_source, run_id=run_id, extra={"action_epoch": self._action_epoch})
+                    orig_seq = int(req["seq"])
                     accepted_goals += 1
-                    res = self._wait_for_action(int(req["seq"]), run_id, timeout_s=self.step_timeout_s, pump_fast_selector=True, fallback_rgb=rgb_path, allow_preemption=True, resume_goal_xyz=goto_goal_xyz)
+                    res = self._wait_for_action(orig_seq, run_id, timeout_s=self.step_timeout_s, pump_fast_selector=True, fallback_rgb=rgb_path, allow_preemption=True, resume_goal_xyz=goto_goal_xyz)
+                    active_seq = int(res["seq"]) if isinstance(res.get("seq"), int) and not isinstance(res.get("seq"), bool) else orig_seq
                     self._current_robot_state = "IDLE_NO_GOAL"
                     self._current_goal_xyz = None
                     self.slow_session.update_intent_context(clear_goal=True)
                     if res.get("status") == "patrol_time_budget":
                         terminal_status = "patrol_time_budget"
-                        record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info={"seq": req["seq"], "status": "patrol_time_budget", "success": False, "reason": res.get("reason")})
+                        record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info={"seq": active_seq, "original_seq": orig_seq, "active_seq": active_seq, "status": "patrol_time_budget", "success": False, "reason": res.get("reason")})
                         break
                     end_pair = _extract_pose(waypoint_mailbox.read_observation(self.mailbox), self.pose_source)
                     leg_disp = math.dist(robot_xyz[:2], end_pair[0][:2]) if end_pair else 0.0
                     min_prog = self.patrol_config.motion.progress_min_disp_m if self.patrol_config else 0.60
-                    if res.get("success"):
+                    if res.get("status") == "subgoal_done":
+                        subgoal_handoff_goals += 1
+                        reached_goals += 1
+                    elif res.get("success"):
+                        native_reached_goals += 1
                         reached_goals += 1
                     elif res.get("status") == "timeout" and leg_disp >= min_prog:
                         res = dict(res, status="progressed", reason=f"progressed_{leg_disp:.2f}m")
@@ -1948,13 +1558,17 @@ class Phase5EmbodiedLiveRunner:
                         if goto_label != "XYZ":
                             self._blacklist[goto_label] = step + 3
                         end_z_drop = (robot_xyz[2] - end_pair[0][2]) if end_pair is not None else 0.0
-                        if res.get("reason") != "route_cross_track_bound" and end_z_drop <= 0.35:
+                        if (
+                            res.get("reason")
+                            not in ("route_cross_track_bound", "planner_start_support_unobserved", "start_support_unobserved")
+                            and end_z_drop <= 0.35
+                        ):
                             self._run_stuck_recovery(run_id, step)
                     g_round = [round(v, 3) for v in goto_goal_xyz]
-                    exec_info = {"seq": req["seq"], ("target_id" if goto_label != "XYZ" else "goal_xyz"): (goto_label if goto_label != "XYZ" else g_round), "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
+                    exec_info = {"seq": active_seq, "original_seq": orig_seq, "active_seq": active_seq, ("target_id" if goto_label != "XYZ" else "goal_xyz"): (goto_label if goto_label != "XYZ" else g_round), "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
                     last_feedback = f"goto {goto_label if goto_label != 'XYZ' else g_round} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
-                elif decision.action == "scan":
-                    if self.patrol_deadline_sim_s is not None and s2_sim >= self.patrol_deadline_sim_s - 5.0:
+                elif eff_action == "scan":
+                    if self.patrol_deadline_sim_s is not None and s2_sim >= self.patrol_deadline_sim_s - 8.0:
                         terminal_status = "patrol_time_budget"
                         break
                     self._action_epoch += 1
@@ -1964,7 +1578,7 @@ class Phase5EmbodiedLiveRunner:
                     ok_cnt = self._run_panoramic_scan(run_id, steps=1, step_deg=45.0)
                     exec_info = {"status": "completed" if ok_cnt else "failed", "success": bool(ok_cnt)}
                     last_feedback = f"scan -> {exec_info['status']}"
-                elif decision.action == "maneuver":
+                elif eff_action == "maneuver":
                     res = self._run_maneuver_pulse(
                         run_id,
                         forward=float(decision.forward),
@@ -1974,14 +1588,14 @@ class Phase5EmbodiedLiveRunner:
                     )
                     exec_info = {"status": res.get("status"), "success": bool(res.get("success"))}
                     last_feedback = f"maneuver -> {res.get('status')}"
-                elif decision.action == "self_recover":
+                elif eff_action == "self_recover":
                     self._action_epoch += 1
                     self._reset_subgoal_anchor(s2_epoch=self._action_epoch, dispatch_rgb=rgb_path, robot_xyz=robot_xyz, yaw_rad=yaw_rad, sim_s=s2_sim)
                     e = exec_info = execute_patrol_self_recovery(self, run_id, step, decision.recovery_strategy)
                     last_feedback = f"self_recover({e['strategy']},{e['chosen_sector']}) -> {e['status']}"
                 else:
-                    last_feedback = f"{decision.action} ({decision.reason})"
-                if decision.action in ("scan", "maneuver", "self_recover") and self._past_patrol_deadline():
+                    last_feedback = f"{eff_action} ({decision.reason})"
+                if eff_action in ("scan", "maneuver", "self_recover") and self._past_patrol_deadline():
                     terminal_status = "patrol_time_budget"
                     record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info=exec_info)
                     break
@@ -1997,19 +1611,7 @@ class Phase5EmbodiedLiveRunner:
                 })
                 record_step_log_entry(step_logs, step=step, reached_floor2=reached_floor2, robot_xyz=robot_xyz, yaw_rad=yaw_rad, travel_m=eff_travel_m, decision=decision, exec_info=exec_info)
         finally:
-            fast_metrics: dict[str, Any] = {}
-            if self._fast_runner is not None:
-                fast_metrics = self._fast_runner.metrics()
-                self._fast_runner.shutdown()
-            if self.hedged_dispatcher is not None:
-                fast_metrics["hedged_last_accepted_seq"] = self.hedged_dispatcher.last_accepted_seq
-                fast_metrics["hedged_last_executed_seq"] = self.hedged_dispatcher.last_executed_seq
-                fast_metrics["hedged_dropped_stale"] = self.hedged_dispatcher.total_dropped_stale
-                self.hedged_dispatcher.close()
-            if self._fast_client is not None:
-                fast_metrics["total_requests"] = self._fast_client.transport.total_requests
-                fast_metrics["reused_connections"] = self._fast_client.transport.reused_connections
-                self._fast_client.transport.close()
+            # 先下发并确认停车回执，再关闭快选线程与 HTTP 连接池，避免网络回收拖慢停机。
             if self.stop_on_exit:
                 try:
                     req = waypoint_mailbox.submit(self.mailbox, action="stop", ttl_s=15.0, pose_source=self.pose_source, run_id=run_id)
@@ -2024,6 +1626,19 @@ class Phase5EmbodiedLiveRunner:
                         time.sleep(0.1)
                 except OSError as exc:
                     stop_receipt = {"error": type(exc).__name__}
+            fast_metrics: dict[str, Any] = {}
+            if self._fast_runner is not None:
+                fast_metrics = self._fast_runner.metrics()
+                self._fast_runner.shutdown()
+            if self.hedged_dispatcher is not None:
+                fast_metrics["hedged_last_accepted_seq"] = self.hedged_dispatcher.last_accepted_seq
+                fast_metrics["hedged_last_executed_seq"] = self.hedged_dispatcher.last_executed_seq
+                fast_metrics["hedged_dropped_stale"] = self.hedged_dispatcher.total_dropped_stale
+                self.hedged_dispatcher.close()
+            if self._fast_client is not None:
+                fast_metrics["total_requests"] = self._fast_client.transport.total_requests
+                fast_metrics["reused_connections"] = self._fast_client.transport.reused_connections
+                self._fast_client.transport.close()
             if self.backend_curator is not None:
                 backend_curator_stats = self.backend_curator.flush_and_close(timeout_s=15.0)
 
@@ -2039,6 +1654,8 @@ class Phase5EmbodiedLiveRunner:
             "estimated_travel_m": round(total_travel_m, 3),
             "accepted_goals": accepted_goals,
             "reached_goals": reached_goals,
+            "native_reached_goals": native_reached_goals,
+            "subgoal_handoff_goals": subgoal_handoff_goals,
             "yield_drill": yield_drill,
             "fast_selector": {
                 "submitted_frames": self._fast_frame_seq,
@@ -2053,6 +1670,7 @@ class Phase5EmbodiedLiveRunner:
                 "non_empty": sum(1 for e in ocr_events if e["text"]),
                 "events": ocr_events,
             },
+            "signage_ocr_notes": list(self._signage_ocr_notes),
             "backend_status": self._read_backend_status(),
             "backend_curator_stats": backend_curator_stats,
             "curation_events": curation_snapshot,

@@ -172,7 +172,7 @@ def load_static_grid_for_floor(
 
     op_dir = root / "operator_grid"
     if op_dir.is_dir():
-        candidates: list[tuple[float, int, Path]] = []
+        candidates: list[tuple[int, float, float, int, Path]] = []
         for npz_path in op_dir.glob("level_*_operator_map_partial.npz"):
             meta_path = npz_path.with_suffix(".json")
             level_z = None
@@ -193,10 +193,19 @@ def load_static_grid_for_floor(
                     continue
             if not math.isfinite(level_z) or cell_count <= 0:
                 continue
-            candidates.append((abs(level_z - float(robot_z)), -cell_count, npz_path))
+            dz = abs(level_z - float(robot_z))
+            try:
+                mtime = float(npz_path.stat().st_mtime)
+            except OSError:
+                mtime = 0.0
+            # 同楼层（|dz| <= 0.25m）优先最新 mtime，避免误选陈旧大地图。
+            if dz <= 0.25:
+                candidates.append((0, -mtime, dz, -cell_count, npz_path))
+            else:
+                candidates.append((1, dz, -mtime, -cell_count, npz_path))
         if candidates:
             candidates.sort()
-            for _dz, _neg_cnt, npz_path in candidates:
+            for _tier, _k1, _k2, _neg_cnt, npz_path in candidates:
                 grid = _load_chart_npz(npz_path, source="operator_grid")
                 if grid is not None:
                     return grid
@@ -273,7 +282,8 @@ def sanitize_static_grid_with_live_points(
     ):
         return grid
     max_stamp = int(np.max(stamps_ns))
-    cutoff = max_stamp - int(round(max(0.2, float(recent_window_s)) * 1e9))
+    eff_window_s = min(max(0.2, float(recent_window_s)), 0.8)
+    cutoff = max_stamp - int(round(eff_window_s * 1e9))
     rec_mask = (stamps_ns >= cutoff) & np.isfinite(points_xyz[:, :3]).all(axis=1)
     rec = points_xyz[rec_mask, :3]
     if rec.shape[0] == 0:
@@ -335,12 +345,35 @@ def sanitize_static_grid_with_live_points(
         (int(x), int(y)): int(c)
         for x, y, c in zip(grid.ix.tolist(), grid.iy.tolist(), grid.code.tolist())
     }
+    # 保护连通格数 >= 12 的静态墙体簇，仅允许擦除孤立小簇的动态鬼影残影。
+    occ_cells = {cell for cell, val in grid_map.items() if val == 1}
+    protected_wall_cells: set[tuple[int, int]] = set()
+    visited_occ: set[tuple[int, int]] = set()
+    for start in occ_cells:
+        if start in visited_occ:
+            continue
+        stack = [start]
+        visited_occ.add(start)
+        comp: list[tuple[int, int]] = []
+        while stack:
+            cx, cy = stack.pop()
+            comp.append((cx, cy))
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    if ox == 0 and oy == 0:
+                        continue
+                    nb = (cx + ox, cy + oy)
+                    if nb in occ_cells and nb not in visited_occ:
+                        visited_occ.add(nb)
+                        stack.append(nb)
+        if len(comp) >= 12:
+            protected_wall_cells.update(comp)
     max_scrub = float(max_scrub_radius_m)
     near_blind = float(near_blind_radius_m)
     for cell in cleared_by_ray:
         cur = grid_map.get(cell, -1)
         d_rob = math.hypot((cell[0] + 0.5) * res - rx, (cell[1] + 0.5) * res - ry)
-        if cur == 1 and d_rob <= max_scrub:
+        if cur == 1 and d_rob <= max_scrub and cell not in protected_wall_cells:
             grid_map[cell] = 0
         elif cur == -1 and d_rob <= near_blind:
             grid_map[cell] = 0
@@ -1330,23 +1363,39 @@ def summarize_tracks_body(
     yaw_rad: float,
     *,
     robot_radius_m: float = 0.30,
+    robot_vel_xy_mps: Sequence[float] = (0.0, 0.0),
 ) -> list[dict[str, Any]]:
-    """将动态目标汇总为紧凑机体系 JSON（含方位角、逼近速度与 TTC）。"""
+    """将动态目标汇总为紧凑机体系 JSON（含相对速度、方位角、逼近速度与 TTC）。"""
     rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
+    rvx = (
+        float(robot_vel_xy_mps[0])
+        if len(robot_vel_xy_mps) >= 2
+        and isinstance(robot_vel_xy_mps[0], (int, float))
+        and math.isfinite(float(robot_vel_xy_mps[0]))
+        else 0.0
+    )
+    rvy = (
+        float(robot_vel_xy_mps[1])
+        if len(robot_vel_xy_mps) >= 2
+        and isinstance(robot_vel_xy_mps[1], (int, float))
+        and math.isfinite(float(robot_vel_xy_mps[1]))
+        else 0.0
+    )
     items: list[dict[str, Any]] = []
     for ov in overlays:
         dx = float(ov.xyz_m[0]) - rx
         dy = float(ov.xyz_m[1]) - ry
         dist = math.hypot(dx, dy)
         fwd, left = _world_to_body_xy(dx, dy, yaw_rad)
-        vx_b, vy_b = _world_to_body_xy(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]), yaw_rad)
+        tvx = float(ov.vel_xyz_mps[0])
+        tvy = float(ov.vel_xyz_mps[1])
+        rel_vx = tvx - rvx
+        rel_vy = tvy - rvy
+        vx_b, vy_b = _world_to_body_xy(rel_vx, rel_vy, yaw_rad)
         bearing_deg = math.degrees(math.atan2(left, fwd)) if dist > 1e-6 else 0.0
+        target_speed_mps = math.hypot(tvx, tvy)
         speed_mps = math.hypot(vx_b, vy_b)
-        closing_mps = (
-            -(dx * float(ov.vel_xyz_mps[0]) + dy * float(ov.vel_xyz_mps[1])) / dist
-            if dist > 1e-6
-            else 0.0
-        )
+        closing_mps = -(dx * rel_vx + dy * rel_vy) / dist if dist > 1e-6 else 0.0
         closing = closing_mps > 0.10
         eff_dist = max(0.0, dist - float(ov.radius_m) - float(robot_radius_m))
         ttc_s = round(eff_dist / closing_mps, 2) if closing else None
@@ -1354,7 +1403,7 @@ def summarize_tracks_body(
             {
                 "track_id": ov.track_id,
                 "semantic_label": ov.label,
-                "lifecycle": "moving" if speed_mps >= 0.10 else "active",
+                "lifecycle": "moving" if target_speed_mps >= 0.10 else "active",
                 "center_xyz": [round(float(v), 2) for v in ov.xyz_m],
                 "velocity_xyz": [round(float(v), 2) for v in ov.vel_xyz_mps],
                 "dist_m": round(dist, 2),
@@ -1528,6 +1577,7 @@ def render_ego_bev_and_composite(
     size_px: int = 384,
     range_m: float = 5.0,
     turning_circle_safe: bool = True,
+    robot_vel_xy_mps: Sequence[float] = (0.0, 0.0),
 ) -> EgoBevObservation:
     """渲染 360° Ego-BEV 并按需与前视 RGB 拼接为 `768×384` 双联图。"""
     t0 = time.perf_counter()
@@ -1541,7 +1591,12 @@ def render_ego_bev_and_composite(
             turning_circle_safe=turning_circle_safe,
         )
     )
-    tracks_body = summarize_tracks_body(overlays, robot_xyz, yaw_rad)
+    tracks_body = summarize_tracks_body(
+        overlays,
+        robot_xyz,
+        yaw_rad,
+        robot_vel_xy_mps=robot_vel_xy_mps,
+    )
     bev_img = _render_bev_canvas(
         grid,
         overlays,

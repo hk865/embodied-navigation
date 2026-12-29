@@ -45,7 +45,7 @@ _ALARM_CATEGORY_MAP: dict[str, str] = {
 }
 
 _ALARM_DEDUP_WINDOW_S = 15.0
-_MAX_EVIDENCE_IMAGES = 4
+_MAX_EVIDENCE_IMAGES = 6
 _EXAM_TIMEOUT_S = 35.0
 _EXAM_MAX_TOKENS = 900
 _VALID_QIDS = frozenset(f"q{i:03d}" for i in range(1, 13))
@@ -214,19 +214,27 @@ def export_living_alarm_reports(
     return reports
 
 
-def sanitize_living_answers(raw_answers: Mapping[str, Any]) -> dict[str, Any]:
-    """严格按官方评分类型规范清洗 `q001..q012`，避免脏类型导致裁判报错。"""
+def sanitize_living_answers_with_audit(
+    raw_answers: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """严格按官方评分类型清洗 `q001..q012`（`q001` 逐项过滤），并返回审计记录。"""
     cleaned: dict[str, Any] = {}
+    audit: dict[str, Any] = {
+        "dropped_keys": [],
+        "dropped_q001_items": 0,
+        "kept_keys": [],
+    }
     if not isinstance(raw_answers, Mapping):
-        return cleaned
+        return cleaned, audit
 
     for qid, val in raw_answers.items():
         if not isinstance(qid, str) or qid not in _VALID_QIDS:
+            audit["dropped_keys"].append({"key": str(qid), "reason": "invalid_qid"})
             continue
         if qid == "q001":
             if isinstance(val, list):
                 pairs: list[list[str]] = []
-                valid_all = True
+                dropped_items = 0
                 for item in val:
                     if (
                         isinstance(item, list)
@@ -238,25 +246,36 @@ def sanitize_living_answers(raw_answers: Mapping[str, Any]) -> dict[str, Any]:
                     ):
                         pairs.append([item[0].strip(), item[1].strip()])
                     else:
-                        valid_all = False
-                        break
-                if valid_all:
-                    cleaned[qid] = pairs
+                        dropped_items += 1
+                audit["dropped_q001_items"] = dropped_items
+                cleaned[qid] = pairs
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_list"})
         elif qid in ("q002", "q003"):
             if _is_non_bool_int(val) and val >= 0:
                 cleaned[qid] = int(val)
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_nonneg_int"})
         elif qid in ("q004", "q005", "q008"):
             if isinstance(val, list) and all(isinstance(x, str) and x.strip() for x in val):
                 cleaned[qid] = [x.strip() for x in val]
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_str_list"})
         elif qid in ("q006", "q007"):
             if isinstance(val, list) and all(x is None or isinstance(x, str) for x in val):
                 cleaned[qid] = [None if x is None else (x.strip() or None) for x in val]
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_optional_str_list"})
         elif qid == "q009":
             if val is None or isinstance(val, bool):
                 cleaned[qid] = val
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_optional_bool"})
         elif qid == "q010":
             if val is None or (_is_non_bool_int(val) and val >= 0):
                 cleaned[qid] = None if val is None else int(val)
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_optional_nonneg_int"})
         elif qid == "q011":
             if isinstance(val, dict):
                 counts: dict[str, int] = {}
@@ -264,26 +283,72 @@ def sanitize_living_answers(raw_answers: Mapping[str, Any]) -> dict[str, Any]:
                     if isinstance(k, str) and k.strip() and _is_non_bool_int(cnt) and cnt > 0:
                         counts[k.strip()] = int(cnt)
                 cleaned[qid] = counts
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_dict"})
         elif qid == "q012":
             if isinstance(val, list) and all(isinstance(x, bool) for x in val):
                 cleaned[qid] = list(val)
+            else:
+                audit["dropped_keys"].append({"key": qid, "reason": "expected_bool_list"})
+    audit["kept_keys"] = sorted(cleaned.keys())
+    return cleaned, audit
+
+
+def sanitize_living_answers(raw_answers: Mapping[str, Any]) -> dict[str, Any]:
+    """严格按官方评分类型规范清洗 `q001..q012`，避免脏类型导致裁判报错。"""
+    cleaned, _audit = sanitize_living_answers_with_audit(raw_answers)
     return cleaned
 
 
-def _select_curation_images(curation_dir: Path, digests: list[dict[str, Any]]) -> list[Path]:
-    """从 `native/backend_curation/` 选出最多 4 张证据拼图（优先可行动窗口）。"""
+def _sample_uniform_indices(total: int, count: int) -> list[int]:
+    """在 `[0, total)` 内按时间跨度均匀抽取至多 `count` 个去重索引。"""
+    if total <= 0 or count <= 0:
+        return []
+    if count >= total:
+        return list(range(total))
+    if count == 1:
+        return [total // 2]
+    picked: list[int] = []
+    seen: set[int] = set()
+    for i in range(count):
+        idx = int(round(i * (total - 1) / (count - 1)))
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(idx)
+    return picked
+
+
+def select_curation_images(curation_dir: Path, digests: list[dict[str, Any]]) -> list[Path]:
+    """从 `native/backend_curation/` 选出最多 6 张证据拼图（优先可行动窗口，余下均匀覆盖全时段）。"""
     resolved_dir = _assert_no_private_path(curation_dir)
     if not resolved_dir.is_dir():
         return []
 
+    def _resolve_digest_image(item: Mapping[str, Any]) -> Path | None:
+        for ref_key in ("roi_evidence_ref", "evidence_ref"):
+            raw_ref = item.get(ref_key)
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                continue
+            cand = Path(raw_ref)
+            if not cand.is_file():
+                cand = resolved_dir / cand.name
+            if not cand.is_file():
+                continue
+            try:
+                resolved = _assert_no_private_path(cand)
+            except ValueError:
+                continue
+            if resolved.is_relative_to(resolved_dir):
+                return resolved
+        return None
+
     prioritized: list[Path] = []
     seen: set[Path] = set()
-    ordered_digests = sorted(
-        digests,
-        key=lambda d: (bool(d.get("notify_s2")), float(d.get("t_end_s") or 0.0)),
-        reverse=True,
+    actionable = sorted(
+        (d for d in digests if bool(d.get("notify_s2"))),
+        key=lambda d: float(d.get("t_end_s") or 0.0),
     )
-    for item in ordered_digests:
+    for item in actionable:
         for ref_key in ("roi_evidence_ref", "evidence_ref"):
             raw_ref = item.get(ref_key)
             if not isinstance(raw_ref, str) or not raw_ref.strip():
@@ -303,22 +368,47 @@ def _select_curation_images(curation_dir: Path, digests: list[dict[str, Any]]) -
             if len(prioritized) >= _MAX_EVIDENCE_IMAGES:
                 return prioritized
 
+    # 非可行动窗口按仿真时间排序后均匀抽样，避免证据全部扎堆在最新或最早片段。
+    remaining = sorted(
+        (d for d in digests if not bool(d.get("notify_s2"))),
+        key=lambda d: float(d.get("t_end_s") or d.get("t_start_s") or 0.0),
+    )
+    remaining_candidates: list[Path] = []
+    for item in remaining:
+        resolved = _resolve_digest_image(item)
+        if resolved is not None and resolved not in seen and resolved not in remaining_candidates:
+            remaining_candidates.append(resolved)
+    slots_left = _MAX_EVIDENCE_IMAGES - len(prioritized)
+    for idx in _sample_uniform_indices(len(remaining_candidates), slots_left):
+        cand = remaining_candidates[idx]
+        if cand not in seen:
+            seen.add(cand)
+            prioritized.append(cand)
+    if len(prioritized) >= _MAX_EVIDENCE_IMAGES:
+        return prioritized
+
     fallback_files = sorted(
         (*resolved_dir.glob("change_strip_*.jpg"), *resolved_dir.glob("roi_zoom_*.jpg")),
         key=lambda p: p.name,
-        reverse=True,
     )
+    fb_valid: list[Path] = []
     for cand in fallback_files:
         try:
             resolved = _assert_no_private_path(cand)
         except ValueError:
             continue
         if resolved.is_relative_to(resolved_dir) and resolved not in seen:
-            seen.add(resolved)
-            prioritized.append(resolved)
-        if len(prioritized) >= _MAX_EVIDENCE_IMAGES:
-            break
+            fb_valid.append(resolved)
+    slots_left = _MAX_EVIDENCE_IMAGES - len(prioritized)
+    for idx in _sample_uniform_indices(len(fb_valid), slots_left):
+        cand = fb_valid[idx]
+        if cand not in seen:
+            seen.add(cand)
+            prioritized.append(cand)
     return prioritized
+
+
+_select_curation_images = select_curation_images
 
 
 def build_memory_summary(
@@ -367,6 +457,7 @@ def build_memory_summary(
     s1_kf_digests = agent_report.get("s1_keyframe_digests")
     return {
         "vlm_ocr_events": list(ocr_events) if isinstance(ocr_events, list) else [],
+        "signage_ocr_notes": list(agent_report.get("signage_ocr_notes") or []),
         "curation_events": agent_report.get("curation_events"),
         "dispatch_contacts": list(agent_report.get("dispatch_contacts") or []),
         "episodic_digests": digests_compact,
@@ -473,9 +564,10 @@ def answer_living_patrol_questionnaire(
                 pass
 
     parsed = _extract_json_object(raw_text) or {}
-    cleaned = sanitize_living_answers(parsed)
+    cleaned, audit = sanitize_living_answers_with_audit(parsed)
     ep_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(ep_dir / "agent_answers.json", cleaned, ensure_ascii=False, indent=2, allow_nan=False)
+    atomic_write_json(ep_dir / "agent_answers_audit.json", audit, ensure_ascii=False, indent=2, allow_nan=False)
     return cleaned
 
 

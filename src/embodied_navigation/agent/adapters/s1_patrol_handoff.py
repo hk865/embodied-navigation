@@ -10,11 +10,16 @@ from collections.abc import Mapping, Sequence
 import json
 import math
 from pathlib import Path
+import shutil
 import time
 from typing import Any
 
 import numpy as np
 from PIL import Image
+
+from embodied_navigation.agent.adapters.dynanav_streaming import (
+    extract_observation_sim_time_s,
+)
 
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
     StaticFloorGrid,
@@ -364,15 +369,30 @@ def arbitrate_s1_verdict_for_inner_loop(
     has_forward_stationary_track = bool(fwd_stationary_bearings)
     combined_text = f"{verdict.signal_note or ''} {verdict.reason_code or ''}".lower()
     mentions_dynamic_agent = any(tok in combined_text for tok in _DYNAMIC_AGENT_KEYWORDS)
-    # 若文本显式指向后方且无逼近冲突，或所有实测轨迹都在后方且未逼近，则不视为前向阻挡。
+    fwd_info = action_feasibility.get("FWD") if isinstance(action_feasibility, Mapping) else None
+    fwd_clear_ok = (
+        isinstance(fwd_info, Mapping)
+        and str(fwd_info.get("status", "")) == "observed_free"
+        and _is_finite_num(fwd_info.get("safe_step_m"))
+        and float(fwd_info["safe_step_m"]) >= 0.85
+    )
+    mentions_ahead = any(tok in combined_text for tok in ("ahead", "front", "fwd", "前方"))
+    valid_tracks = [tr for tr in dynamic_tracks_body if isinstance(tr, Mapping)]
+    all_tracks_strictly_behind = bool(valid_tracks) and all(
+        _is_finite_num(tr.get("bearing_deg"))
+        and abs(float(tr["bearing_deg"])) > 105.0
+        and not bool(tr.get("closing"))
+        for tr in valid_tracks
+    )
+    # 仅当每条轨迹都严格位于后方且未逼近、前方实测净空充足、无前方措辞且 risk < 3 时，才允许放行。
     behind_only = (
         (not has_closing_conflict)
+        and int(verdict.risk) < 3
+        and not mentions_ahead
+        and fwd_clear_ok
         and (
-            ("behind" in combined_text)
-            or (
-                bool(dynamic_tracks_body)
-                and not (has_forward_stationary_track or has_any_nearby_track)
-            )
+            (("behind" in combined_text) and (not valid_tracks or all_tracks_strictly_behind))
+            or all_tracks_strictly_behind
         )
     )
     if behind_only:
@@ -380,7 +400,8 @@ def arbitrate_s1_verdict_for_inner_loop(
 
     if not is_hold:
         if (
-            has_closing_conflict
+            int(verdict.risk) >= 3
+            or has_closing_conflict
             or has_forward_stationary_track
             or has_any_nearby_track
             or mentions_dynamic_agent
@@ -1180,6 +1201,44 @@ def ingest_s2_signage_observations(
     return added
 
 
+def _copy_immutable_evidence_frame(
+    rgb_path: str | Path | None,
+    *,
+    keyframe_buf: Any,
+    frame_seq: int,
+    sim_time_s: float,
+) -> str | None:
+    """将易被环形缓冲覆写的 `interactive_ring/slot_*.jpg` 原子拷贝至 `phase5_frames/`。"""
+    if rgb_path is None:
+        return None
+    src = Path(rgb_path)
+    is_ring_slot = "interactive_ring" in src.parts or (
+        src.name.startswith("slot_") and src.suffix.lower() in (".jpg", ".jpeg", ".png")
+    )
+    if not is_ring_slot:
+        return str(rgb_path)
+    if not src.is_file():
+        return None
+    frames_dir = getattr(keyframe_buf, "frames_dir", None)
+    if frames_dir is None:
+        return str(rgb_path)
+    dst_dir = Path(frames_dir)
+    dst_name = f"s1_ev_s{int(frame_seq):04d}_{int(round(max(0.0, float(sim_time_s)) * 10.0)):05d}{src.suffix.lower() or '.jpg'}"
+    dst = dst_dir / dst_name
+    tmp = dst_dir / f".{dst_name}.tmp"
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, tmp)
+        tmp.replace(dst)
+        return str(dst)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
 def handle_s1_verdict_side_effects(
     *,
     verdict: FastSelectorVerdict,
@@ -1229,6 +1288,12 @@ def handle_s1_verdict_side_effects(
             dynamic_tracks_body=dynamic_tracks_body,
             event_xyz=ev_xyz,
         )
+        immutable_evidence_ref = _copy_immutable_evidence_frame(
+            rgb_path,
+            keyframe_buf=keyframe_buf,
+            frame_seq=verdict.frame_seq,
+            sim_time_s=sim_time_s,
+        )
         record_s1_event_to_ledger_and_curator(
             ledger=ledger,
             curation_lock=curation_lock,
@@ -1241,7 +1306,7 @@ def handle_s1_verdict_side_effects(
             dynamic_tracks_body=dynamic_tracks_body,
             measured_points_xyz=measured_points_xyz,
             static_grid=static_grid,
-            evidence_ref=(str(rgb_path) if rgb_path is not None else None),
+            evidence_ref=immutable_evidence_ref,
         )
     return arb_verdict, arb_tag
 
@@ -1286,11 +1351,14 @@ def record_s1_signal_helper(
             hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", extract_sim_time_fn(obs))
     if sig == "SUBGOAL_DONE":
         goal = getattr(runner, "_current_goal_xyz", None)
-        if goal is not None:
+        has_urgent = bool(getattr(runner, "_urgent_s1_wakeup", False)) or bool(
+            getattr(runner, "_urgent_backend_wakeup", False)
+        )
+        if goal is not None and not has_urgent:
             pose_pair = extract_pose_fn(obs, runner.pose_source)
             near_goal = (
-                pose_pair is None
-                or math.hypot(pose_pair[0][0] - float(goal[0]), pose_pair[0][1] - float(goal[1])) <= 1.0
+                pose_pair is not None
+                and math.hypot(pose_pair[0][0] - float(goal[0]), pose_pair[0][1] - float(goal[1])) <= 0.85
             )
             if near_goal:
                 runner._s1_subgoal_done_wakeup = True
@@ -1346,7 +1414,7 @@ def handle_urgent_wakeup_helper(
         run_id=run_id,
         extra={"action_epoch": runner._action_epoch},
     )
-    runner._wait_for_action(
+    cancel_res = runner._wait_for_action(
         int(cancel_req["seq"]),
         run_id,
         timeout_s=1.0,
@@ -1354,6 +1422,20 @@ def handle_urgent_wakeup_helper(
         allow_preemption=False,
         abort_on_deadline=False,
     )
+    cancel_confirmed = (
+        isinstance(cancel_res, Mapping)
+        and str(cancel_res.get("status")) == "completed"
+        and cancel_res.get("success") is True
+    )
+    if not cancel_confirmed:
+        return {
+            "status": ("patrol_time_budget" if past_deadline else "cancel_unconfirmed"),
+            "success": False,
+            "preempted": True,
+            "cancel_confirmed": False,
+            "unconfirmed_motion_risk": True,
+            "reason": ("patrol_deadline_cancel_unconfirmed" if past_deadline else "wakeup_cancel_unconfirmed"),
+        }
     if past_deadline:
         return {
             "status": "patrol_time_budget",
@@ -1413,7 +1495,24 @@ def maybe_resume_goto_after_preempt(
         runner._consecutive_stalled_preempts = prev_stalled + 1
     else:
         runner._consecutive_stalled_preempts = 0
-    cur_pose = extract_pose_fn(mailbox_mod.read_observation(runner.mailbox), runner.pose_source)
+    obs_now = mailbox_mod.read_observation(runner.mailbox)
+    cur_pose = extract_pose_fn(obs_now, runner.pose_source)
+    urgent_s1 = bool(getattr(runner, "_urgent_s1_wakeup", False)) or bool(
+        getattr(runner, "_s1_subgoal_done_wakeup", False)
+    )
+    urgent_backend = bool(getattr(runner, "_urgent_backend_wakeup", False))
+    past_deadline = bool(getattr(runner, "_past_patrol_deadline", lambda: False)())
+    unconfirmed_risk = bool(preempt_res.get("unconfirmed_motion_risk", False))
+    rem_s = deadline - time.monotonic()
+    patrol_deadline_sim_s = getattr(runner, "patrol_deadline_sim_s", None)
+    if isinstance(patrol_deadline_sim_s, (int, float)) and not isinstance(patrol_deadline_sim_s, bool):
+        obs_sim_s = extract_observation_sim_time_s(obs_now)
+        rem_sim_s = float(patrol_deadline_sim_s) - float(obs_sim_s) if obs_sim_s > 0.0 else rem_s
+    else:
+        rem_sim_s = rem_s
+    # 截止时间、紧急唤醒或取消未确认必须先于任何近距离到达捷径判定。
+    if past_deadline or urgent_s1 or urgent_backend or unconfirmed_risk:
+        return False, seq, resume_count, None
     if cur_pose is not None and math.hypot(
         cur_pose[0][0] - float(resume_goal_xyz[0]),
         cur_pose[0][1] - float(resume_goal_xyz[1]),
@@ -1427,18 +1526,15 @@ def maybe_resume_goto_after_preempt(
     handoff, _reason = should_handoff_preempt_to_s2(
         verdict=preempt_res.get("verdict"),
         preempt_res=preempt_res,
-        urgent_s1_wakeup=(
-            runner._urgent_s1_wakeup
-            or bool(getattr(runner, "_s1_subgoal_done_wakeup", False))
-        ),
-        urgent_backend_wakeup=runner._urgent_backend_wakeup,
+        urgent_s1_wakeup=urgent_s1,
+        urgent_backend_wakeup=urgent_backend,
         resume_count=resume_count,
         max_resumes=runner.max_subgoal_preempt_resumes,
         consecutive_boxed_holds=runner._consecutive_boxed_holds,
         consecutive_stalled_preempts=int(getattr(runner, "_consecutive_stalled_preempts", 0) or 0),
     )
-    rem_s = deadline - time.monotonic()
-    if not handoff and rem_s >= 2.5:
+    eff_ttl = min(120.0, rem_s, rem_sim_s)
+    if not handoff and rem_s >= 2.5 and rem_sim_s >= 4.0:
         next_resumes = resume_count + 1
         runner._inner_loop_resumes += 1
         runner._action_epoch += 1
@@ -1449,7 +1545,7 @@ def maybe_resume_goto_after_preempt(
             runner.mailbox,
             action="goto",
             goal=[float(v) for v in resume_goal_xyz[:3]],
-            ttl_s=max(3.0, rem_s),
+            ttl_s=max(3.0, eff_ttl),
             pose_source=runner.pose_source,
             run_id=run_id,
             extra={"action_epoch": runner._action_epoch},
@@ -1465,8 +1561,8 @@ def extract_sanitized_step_candidates_helper(
     robot_xyz: Sequence[float],
     raw_candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """用近期实测 LiDAR 点清洗静态高度层中的行人残影后再重提候选，避免高密人群路段 `nc=0` 瘫痪。"""
-    if len(raw_candidates) >= 2:
+    """当原生候选为空时，用近期实测 LiDAR 点清洗静态高度层中的行人残影后再重提候选。"""
+    if len(raw_candidates) > 0:
         return raw_candidates
     if not active_chart_npz:
         return raw_candidates

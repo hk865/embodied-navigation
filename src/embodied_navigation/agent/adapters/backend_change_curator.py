@@ -594,6 +594,7 @@ class BackendChangeCurator:
         min_window_sim_s: float = 1.8,
         lookback_target_s: float = 1.0,
         max_wait_sim_s: float = 4.5,
+        max_no_window_sim_s: float = 10.0,
         dispatch_dedup_s: float = 20.0,
         dispatch_dedup_map: dict[tuple[str, str], float] | None = None,
         timeout_s: float = 18.0,
@@ -621,6 +622,7 @@ class BackendChangeCurator:
         self.min_window_sim_s = max(0.0, float(min_window_sim_s))
         self.lookback_target_s = max(0.1, float(lookback_target_s))
         self.max_wait_sim_s = max(0.1, float(max_wait_sim_s))
+        self.max_no_window_sim_s = max(0.0, float(max_no_window_sim_s))
         self.dispatch_dedup_s = max(0.0, float(dispatch_dedup_s))
         self.timeout_s = max(1.0, float(timeout_s))
         self.max_workers = max(1, int(max_workers))
@@ -958,17 +960,28 @@ class BackendChangeCurator:
             or (stamp_s - self._last_trigger_sim_s) >= self.cooldown_s
         )
 
+    def _select_hint_frame(self, hint_sim_s: float) -> _SensorFrame | None:
+        """在历史队列中回溯距离 `hint_sim_s` 不超过 2.5s 的最近传感器帧。"""
+        candidates = [f for f in self._history if abs(f.stamp_s - float(hint_sim_s)) <= 2.5]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda f: abs(f.stamp_s - float(hint_sim_s)))
+
     def _open_candidate_window(
         self,
         frame: _SensorFrame,
         *,
         trigger_reason: str,
         metrics: dict[str, float],
+        backfill_subsequent: bool = False,
     ) -> None:
         """打开新的四帧时序变化候选窗口（基线帧优先回溯至 `t - 1.0 s`）。"""
         self._next_win_id += 1
         before = self._select_reference_before_frame(frame.stamp_s) or frame
         before_to_onset = sum(1 for f in self._history if before.stamp_s <= f.stamp_s < frame.stamp_s)
+        subsequent: list[_SensorFrame] = []
+        if backfill_subsequent:
+            subsequent = [f for f in self._history if f.stamp_s > frame.stamp_s]
         win = _CandidateWindow(
             win_id=self._next_win_id,
             before=before,
@@ -976,6 +989,7 @@ class BackendChangeCurator:
             trigger_reason=trigger_reason,
             trigger_metrics=metrics,
             before_to_onset_count=before_to_onset,
+            subsequent=subsequent,
         )
         self._open_window = win
         self._last_trigger_sim_s = frame.stamp_s
@@ -983,18 +997,22 @@ class BackendChangeCurator:
             self._windows_triggered += 1
 
     def _maybe_trigger_pending_hint(self) -> None:
-        """若已有满足预热与冷却的传感器帧且存在挂起 S1 提示，立即开窗。"""
+        """若已有满足预热与冷却的传感器帧且存在挂起 S1 提示，回溯提示时刻开窗。"""
         with self._state_lock:
             if not self._pending_hints or self._last_frame is None:
                 return
             if not self._can_open_window(self._last_frame.stamp_s):
                 return
-            hint_reason, _hint_sim = self._pending_hints.popleft()
-            target_frame = self._last_frame
+            hint_reason, hint_sim = self._pending_hints.popleft()
+            target_frame = self._select_hint_frame(hint_sim)
+            backfilled = target_frame is not None
+            if target_frame is None:
+                target_frame = self._last_frame
             self._open_candidate_window(
                 target_frame,
                 trigger_reason=f"s1_hint:{hint_reason}",
                 metrics={"top2": 0.0, "mean_all": 0.0, "ratio": 0.0},
+                backfill_subsequent=backfilled,
             )
 
     def _process_frame(self, frame: _SensorFrame) -> None:
@@ -1019,23 +1037,41 @@ class BackendChangeCurator:
                     self._open_window = None
             elif self._can_open_window(frame.stamp_s):
                 patch_hit = has_diff and top2 >= self.top2_threshold and ratio >= self.ratio_threshold
+                local_peak_hit = has_diff and top2 >= max(self.top2_threshold * 1.35, 0.075)
+                no_win_ref = self._last_trigger_sim_s if self._last_trigger_sim_s is not None else self.warmup_s
+                coverage_hit = (
+                    self.max_no_window_sim_s > 0.0
+                    and (frame.stamp_s - no_win_ref) >= self.max_no_window_sim_s
+                )
                 hint_hit: tuple[str, float] | None = (
                     self._pending_hints.popleft() if self._pending_hints else None
                 )
-                if patch_hit or hint_hit is not None:
+                if patch_hit or local_peak_hit or coverage_hit or hint_hit is not None:
                     reasons: list[str] = []
                     if patch_hit:
                         reasons.append("patch_salience")
+                    elif local_peak_hit:
+                        reasons.append("local_peak")
+                    if coverage_hit:
+                        reasons.append("coverage_heartbeat")
                     if hint_hit is not None:
                         reasons.append(f"s1_hint:{hint_hit[0]}")
+                    onset_frame = frame
+                    backfilled = False
+                    if hint_hit is not None:
+                        hist_match = self._select_hint_frame(hint_hit[1])
+                        if hist_match is not None:
+                            onset_frame = hist_match
+                            backfilled = True
                     self._open_candidate_window(
-                        frame,
+                        onset_frame,
                         trigger_reason="+".join(reasons),
                         metrics={
                             "top2": round(top2, 5),
                             "mean_all": round(mean_all, 5),
                             "ratio": round(ratio, 3),
                         },
+                        backfill_subsequent=backfilled,
                     )
             self._prev_frame = frame
             self._last_frame = frame
@@ -1220,10 +1256,16 @@ class BackendChangeCurator:
         kind = str(finding["change_kind"])
         notify_s2 = kind in _ACTIONABLE_CHANGE_KINDS
         roi_ref = str(meta["roi_strip_path"]) if meta.get("roi_strip_path") else ""
+        onset_sim_val = float(meta.get("onset_sim_s", meta["t_start_s"]))
+        after_sim_val = float(meta.get("after_sim_s", meta["t_end_s"]))
+        reported_wall_s = round(time.time(), 3)
         digest_record: dict[str, Any] = {
             "win_id": int(meta["win_id"]),
             "t_start_s": round(float(meta["t_start_s"]), 3),
             "t_end_s": round(float(meta["t_end_s"]), 3),
+            "observed_sim_s": round(onset_sim_val, 3),
+            "confirmed_sim_s": round(after_sim_val, 3),
+            "reported_wall_s": reported_wall_s,
             "sampled_frames": int(meta.get("sampled_frames", 0)),
             "change_kind": kind,
             "summary": str(finding["summary"]),
@@ -1309,6 +1351,9 @@ class BackendChangeCurator:
                 "roi_evidence_ref": roi_ref,
                 "t_start_s": t_start_s,
                 "t_end_s": t_end_s,
+                "observed_sim_s": onset_sim_s,
+                "confirmed_sim_s": round(float(meta.get("after_sim_s", meta["t_end_s"])), 3),
+                "reported_wall_s": digest_record["reported_wall_s"],
                 "sampled_frames": sampled_frames,
                 "sim_time_s": onset_sim_s,
                 "floor_id": floor_id,

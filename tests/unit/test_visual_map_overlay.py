@@ -173,10 +173,11 @@ class VisualMapOverlayTests(unittest.TestCase):
             level_z_m=0.0,
         )
         frontiers = [c for c in cands if c["kind"] == "frontier"]
-        self.assertGreaterEqual(len(frontiers), 1)
-        self.assertTrue(any(f["xy"][0] > 5.0 for f in frontiers))
+        # 严格保持安全连通域边界：不跨过残影柱形成的狭窄瓶颈跳向对面安全域，也不得泄露至北侧隔离房间。
+        self.assertEqual(len(frontiers), 0)
         for c in cands:
             self.assertLess(c["xy"][1], 25 * res)
+            self.assertLess(c["xy"][0], 12 * res)
 
     def test_extract_candidates_snaps_past_occupied_speck_and_tiny_pocket(self) -> None:
         # 机器人站立格为单点残影占据格，紧邻 4 格碎片口袋，0.36m 外是大片连通广场，北侧有实墙隔离房间。
@@ -210,10 +211,8 @@ class VisualMapOverlayTests(unittest.TestCase):
             robot_xyz=[10.5 * res, 0.5 * res, 0.0],
             level_z_m=0.0,
         )
-        self.assertGreaterEqual(len(cands), 1)
-        self.assertTrue(any(c["kind"] == "frontier" and c["xy"][0] > 4.0 for c in cands))
-        for c in cands:
-            self.assertLess(c["xy"][1], 20 * res)
+        # 严格保持自由连通域隔离：位于极小口袋内的机器人不得跨 0.85m 跳入未连通广场或北侧隔离房间。
+        self.assertEqual(len(cands), 0)
 
     def test_extract_candidates_pulls_far_frontier_into_supported_range(self) -> None:
         # 构造一条 17m 长走廊（res=0.12m），远端通向未知区，验证前沿锚点回拉至 [7.0, 11.0]m 内。

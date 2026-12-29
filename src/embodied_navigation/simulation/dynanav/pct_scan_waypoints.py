@@ -53,6 +53,7 @@ class ContinuousScanFollower:
         self.arrived = False
         self.events = []
         self.points = self.arc = None
+        self.sample_times = self.path_stamp_s = None
         self.progress = 0.
         self.revision = -1
         self.since = self.stall = None
@@ -88,6 +89,7 @@ class ContinuousScanFollower:
         if payload.get("status") == "hold":
             self.revision = revision
             self.points = self.arc = None
+            self.sample_times = self.path_stamp_s = None
             self.reference = None
             self.phase = "planning"
             self.stall = None
@@ -105,6 +107,26 @@ class ContinuousScanFollower:
         provenance = payload.get("provenance", {})
         if provenance.get("local_planner") != "native_SCAN":
             return
+        # 拒绝零时间戳占位轨迹，避免过期或未初始化样条被当作有效路径跟随。
+        traj_start = provenance.get("trajectory_start_time")
+        if isinstance(traj_start, (list, tuple)) and len(traj_start) >= 2:
+            if float(traj_start[0]) == 0.0 and float(traj_start[1]) == 0.0:
+                return
+        raw_times = payload.get("sample_times_s")
+        sample_times = None
+        if isinstance(raw_times, (list, tuple)) and raw_times:
+            try:
+                cand_times = np.asarray(raw_times, dtype=float)
+                if cand_times.ndim == 1 and cand_times.size > 0 and np.isfinite(cand_times).all():
+                    sample_times = cand_times
+            except (TypeError, ValueError):
+                sample_times = None
+        raw_stamp = payload.get("source_stamp_s")
+        path_stamp_s = (
+            float(raw_stamp)
+            if isinstance(raw_stamp, (int, float)) and not isinstance(raw_stamp, bool) and math.isfinite(float(raw_stamp))
+            else None
+        )
         try:
             points = np.asarray(payload["points_xyz_m"], dtype=float)
             if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2 or not np.isfinite(points).all():
@@ -118,6 +140,8 @@ class ContinuousScanFollower:
             return
         self.points = points
         self.arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points[:, :2], axis=0), axis=1))]
+        self.sample_times = sample_times
+        self.path_stamp_s = path_stamp_s
         self.revision = revision
         self.progress = 0.
         record = dict(version=1, **self.identity, revision=revision,
@@ -190,6 +214,20 @@ class ContinuousScanFollower:
         if self.points is None:
             self.phase = "planning"
             return zero
+        # 样条时间窗超时超过 1.0s 时立即失效当前轨迹，防止继续沿陈旧路径滑行。
+        if (
+            self.path_stamp_s is not None
+            and self.sample_times is not None
+            and self.sample_times.size > 0
+            and (float(t) - self.path_stamp_s) > (float(self.sample_times[-1]) + 1.0)
+        ):
+            self.points = self.arc = None
+            self.sample_times = self.path_stamp_s = None
+            self.reference = None
+            self.phase = "planning"
+            self.stall = None
+            self._last_forward_t = None
+            return zero
         projected, target, tangent = self._project(p)
         local_remaining = float(self.arc[-1] - self.progress)
         if local_remaining < .03:
@@ -218,6 +256,9 @@ class ContinuousScanFollower:
                 forward = base_forward * max(.15, math.cos(error))
         else:
             forward = 0.
+        # 大偏航且明显横向偏离中心线时线性压降前向速度，降低扫掠车身擦墙风险。
+        if abs(error) >= 0.25 and abs(cross) >= 0.15:
+            forward *= max(0.0, 1.0 - (abs(cross) - 0.12) / 0.23)
         world = -.5 * cross * normal
         command = [
             forward,
@@ -305,8 +346,10 @@ class PctScanWaypointTracker(NativeWaypointTracker):
     def _create_tracker(self, candidate, position, evidence):
         identity = dict(run_id=self.run_id, seq=candidate["seq"], frame_id=evidence["frame_id"],
             child_frame_id=evidence["child_frame_id"], pose_source=self.pose_source)
+        limit = self._speed_limit_by_seq.pop(candidate["seq"], None)
+        eff_speed = min(float(self.speed), float(limit)) if limit is not None else self.speed
         return ContinuousScanFollower(self.mailbox, identity, candidate["goal_xyz_m"],
-            speed=self.speed, motion_end=self.motion_end,
+            speed=eff_speed, motion_end=self.motion_end,
             stop_on_stall=self._route_kwargs["stop_on_stall"],
             capture_distance_m=self._route_kwargs["capture_distance_m"],
             **self._route_control)

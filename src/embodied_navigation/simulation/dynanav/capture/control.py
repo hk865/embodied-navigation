@@ -83,12 +83,19 @@ def annotate_policy_receipt(
     """Record the unchanged speed_test/policy receipts before walking."""
     is_truth = experiment.get("slam_pose_source") == "simulation_truth"
     yaw_limit = resolve_yaw_limit(experiment)
+    route_control = experiment.get("route_control") if isinstance(experiment.get("route_control"), dict) else {}
+    raw_route_yaw = route_control.get("route_yaw_rate_rps")
+    route_yaw_limit = (
+        float(raw_route_yaw)
+        if isinstance(raw_route_yaw, (int, float)) and not isinstance(raw_route_yaw, bool) and np.isfinite(float(raw_route_yaw)) and float(raw_route_yaw) > 0.0
+        else 0.15
+    )
     result["speed_test"] = {
         "target_mps": target_speed,
         "physical_speed_guard_mps": physical_speed_guard,
         "tilt_guard_rad": 0.5,
         "yaw_command_limit_radps": yaw_limit,
-        "route_yaw_command_limit_radps": 0.15,
+        "route_yaw_command_limit_radps": route_yaw_limit,
         "maneuver_yaw_command_limit_radps": 0.15,
         "stair_specific_speed_limit": None,
         "native_COM_velocity_PID": not robogauge,
@@ -406,6 +413,14 @@ class ControlLoop:
             elif interactive_control:
                 active_yaw_limit = float(tracker_bounds.get("route_yaw_rate_rps", 0.15))
                 active_lateral_limit = float(tracker_bounds.get("lateral_mps", 0.05))
+                # 巡航同时出现较大横移与高角速度时限幅前向速度，避免车身斜擦墙体。
+                if (
+                    tracker_phase == "cruise"
+                    and abs(float(request[0])) > 0.25
+                    and abs(float(request[1])) >= 0.055
+                    and abs(float(request[2])) >= 0.20
+                ):
+                    request[0] = float(np.copysign(min(abs(float(request[0])), 0.28), float(request[0])))
             else:
                 active_yaw_limit = 0.15
                 active_lateral_limit = 0.05

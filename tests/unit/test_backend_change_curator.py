@@ -782,9 +782,15 @@ class BackendChangeCuratorTests(unittest.TestCase):
             self.assertEqual(res_later["contacts_sent"], 1)
             self.assertEqual(res_later["contacts_deduped"], 0)
 
-            # 验证 _wait_for_action 响应 _urgent_backend_wakeup 并取消当前动作。
+            # 验证 _wait_for_action 响应 _urgent_backend_wakeup 并取消当前动作（含 cancel 回执确认）。
             with mock.patch.object(waypoint_mailbox, "submit", return_value={"seq": 99}), mock.patch.object(
                 waypoint_mailbox, "write_heartbeat"
+            ), mock.patch.object(
+                waypoint_mailbox,
+                "match_action_result",
+                side_effect=lambda _recs, s, _r: (
+                    {"status": "completed", "success": True, "seq": 99} if s == 99 else None
+                ),
             ):
                 wake_res = runner._wait_for_action(
                     1,
@@ -923,6 +929,58 @@ class BackendChangeCuratorTests(unittest.TestCase):
             self.assertEqual(kw3["prefix_revision"], 12)
             self.assertEqual(kw3["submap_summary"]["subgoal_start"]["sim_s"], 15.0)
             self.assertAlmostEqual(kw3["action_progress"]["disp_from_start_m"], 0.3, places=2)
+
+    def test_coverage_heartbeat_and_hint_backtracking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            out_dir = run_dir / "backend_curation"
+            img = run_dir / "frame.jpg"
+            _save_solid_with_patch(img, bg=90)
+            curator = BackendChangeCurator(
+                run_dir / "capture",
+                out_dir=out_dir,
+                run_dir=run_dir,
+                transport=mock.Mock(),
+                warmup_s=5.0,
+                cooldown_s=2.0,
+                max_no_window_sim_s=10.0,
+            )
+            gray = np.full((54, 96), 90, dtype=np.float32)
+            # 1) 无变化帧跨过 max_no_window_sim_s=10.0 后应触发 coverage_heartbeat 开窗。
+            from types import SimpleNamespace
+
+            def _make_frame(idx: int, stamp_s: float):
+                return SimpleNamespace(
+                    frame_idx=idx,
+                    stamp_s=stamp_s,
+                    image_path=img,
+                    gray=gray,
+                    pose_xyz=[0.0, 0.0, 0.0],
+                    floor_id="F1",
+                    yaw_rad=0.0,
+                    jpeg_bytes=b"",
+                )
+
+            f0 = _make_frame(0, 6.0)
+            f1 = _make_frame(1, 16.5)
+            curator._process_frame(f0)
+            self.assertIsNone(curator._open_window)
+            curator._process_frame(f1)
+            self.assertIsNotNone(curator._open_window)
+            self.assertIn("coverage_heartbeat", curator._open_window.trigger_reason)
+
+            # 2) 验证挂起提示回溯 2.5s 内的最近历史帧并回填后续帧。
+            curator._open_window = None
+            curator._last_trigger_sim_s = 10.0
+            curator._history.clear()
+            for idx, st in enumerate((19.0, 20.2, 22.0, 24.5)):
+                curator._history.append(_make_frame(idx, st))
+            curator._last_frame = curator._history[-1]
+            curator._pending_hints.append(("box_drop", 20.0))
+            curator._maybe_trigger_pending_hint()
+            self.assertIsNotNone(curator._open_window)
+            self.assertAlmostEqual(curator._open_window.onset.stamp_s, 20.2, places=2)
+            self.assertEqual(len(curator._open_window.subsequent), 2)
 
 
 if __name__ == "__main__":

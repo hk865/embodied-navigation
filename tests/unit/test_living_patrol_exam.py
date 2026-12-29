@@ -358,6 +358,46 @@ class LivingPatrolExamTests(unittest.TestCase):
             self.assertEqual(digest["benign_activity"], "拍照")
             self.assertEqual(digest["bearing_view"], "正前方")
             self.assertEqual(digest["actor_clothing"], "灰上衣")
+            self.assertEqual(digest["observed_sim_s"], 9.0)
+            self.assertEqual(digest["confirmed_sim_s"], 10.0)
+            self.assertIn("reported_wall_s", digest)
+
+    def test_p0_q001_item_filtering_uniform_6_images_and_signage_ocr_notes(self) -> None:
+        from embodied_navigation.agent.adapters.living_patrol_exam import (
+            build_memory_summary,
+            sanitize_living_answers_with_audit,
+            select_curation_images,
+        )
+
+        cleaned, audit = sanitize_living_answers_with_audit(
+            {"q001": [["阳光书店", "008"], ["bad_item"], ["面包坊", "012"]], "q002": True}
+        )
+        self.assertEqual(cleaned["q001"], [["阳光书店", "008"], ["面包坊", "012"]])
+        self.assertEqual(audit["dropped_q001_items"], 1)
+        self.assertEqual(audit["dropped_keys"], [{"key": "q002", "reason": "expected_nonneg_int"}])
+
+        mem = build_memory_summary({"signage_ocr_notes": [{"step": 2, "text": "药店 101"}]}, [])
+        self.assertEqual(mem["signage_ocr_notes"], [{"step": 2, "text": "药店 101"}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cur_dir = Path(tmp) / "backend_curation"
+            cur_dir.mkdir(parents=True)
+            digests = []
+            for i in range(10):
+                img = cur_dir / f"change_strip_{i:03d}.jpg"
+                Image.new("RGB", (32, 32), (i * 20, 50, 50)).save(img)
+                digests.append({
+                    "win_id": i,
+                    "t_start_s": float(i * 10),
+                    "t_end_s": float(i * 10 + 2),
+                    "notify_s2": (i == 2),
+                    "evidence_ref": str(img),
+                })
+            selected = select_curation_images(cur_dir, digests)
+            self.assertEqual(len(selected), 6)
+            self.assertEqual(selected[0].name, "change_strip_002.jpg")
+            self.assertIn("change_strip_000.jpg", [p.name for p in selected])
+            self.assertIn("change_strip_009.jpg", [p.name for p in selected])
 
 
 if __name__ == "__main__":

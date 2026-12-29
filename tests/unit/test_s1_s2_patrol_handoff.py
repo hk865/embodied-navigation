@@ -24,23 +24,27 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
     TaskDecision,
 )
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
+    EgoDynamicOverlay,
     LiveDynamicClusterTracker,
     StaticFloorGrid,
     compute_action_feasibility,
+    load_static_grid_for_floor,
     sanitize_static_grid_with_live_points,
+    summarize_tracks_body,
 )
 from embodied_navigation.agent.adapters.living_patrol_exam import (
     build_memory_summary,
+)
+from embodied_navigation.agent.adapters.patrol_action_lifecycle import (
+    execute_preemption_helper,
+    poll_and_preempt_helper,
 )
 from embodied_navigation.agent.adapters.patrol_recovery import (
     execute_patrol_self_recovery,
     filter_exploration_candidates_helper,
     run_maneuver_pulse_helper,
     run_panoramic_scan_helper,
-)
-from embodied_navigation.agent.adapters.street_patrol_config import (
-    freeze_street_patrol_config,
-    load_street_patrol_config,
+    run_stuck_recovery_helper,
 )
 from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     S1SubgoalKeyframeBuffer,
@@ -48,6 +52,7 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     build_sandtable_and_revisit_cards,
     estimate_target_event_xyz,
     extract_sanitized_step_candidates_helper,
+    handle_s1_verdict_side_effects,
     handle_urgent_wakeup_helper,
     ingest_s2_signage_observations,
     is_navigation_chatter_anomaly,
@@ -55,6 +60,10 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     record_s1_event_to_ledger_and_curator,
     record_s1_signal_helper,
     should_trigger_urgent_s1_wakeup,
+)
+from embodied_navigation.agent.adapters.street_patrol_config import (
+    freeze_street_patrol_config,
+    load_street_patrol_config,
 )
 from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
 from embodied_navigation.agent.runtime.append_only_slow_session import AppendOnlySlowBrainSession
@@ -617,12 +626,14 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
         cy_m = (iy_all + 0.5) * res
         dist_origin = np.hypot(cx_m, cy_m)
 
-        # 构造 r=1.4m 未知盲区环、x=1.5..3.0m 的工人鬼影块，以及 y=±2.2m 的真实路缘墙体
+        # 构造 r=1.4m 未知盲区环、x=2.04..2.28m/y=±0.12m 的小簇行人鬼影（<=9格）、
+        # x=2.64..3.12m/y=±0.24m 的大簇静态障碍（>=12格），以及 y=±2.2m 的真实路缘墙体。
         in_blind = dist_origin < 1.40
-        in_ghost = (cx_m >= 1.50) & (cx_m <= 3.00) & (np.abs(cy_m) <= 0.35)
+        in_ghost = (cx_m >= 2.04) & (cx_m <= 2.34) & (np.abs(cy_m) <= 0.14)
+        in_wall_cluster = (cx_m >= 2.64) & (cx_m <= 3.12) & (np.abs(cy_m) <= 0.28)
         in_curb = np.abs(cy_m) >= 2.15
         code = np.zeros(ix_all.size, dtype=np.int32)
-        code[in_ghost | in_curb] = 1
+        code[in_ghost | in_wall_cluster | in_curb] = 1
         keep = ~in_blind
         grid = StaticFloorGrid(
             ix=ix_all[keep],
@@ -652,21 +663,24 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
         )
         assert cleaned is not None
         cmap = {(int(x), int(y)): int(c) for x, y, c in zip(cleaned.ix.tolist(), cleaned.iy.tolist(), cleaned.code.tolist())}
-        # 鬼影与近场盲区应被清为 0（空地），真实路缘应保持 1（占据）
+        # 小簇动态鬼影与近场盲区应被清为 0（空地），>=12 格静态障碍簇及真实路缘应保持 1（占据）。
         ghost_ix = int(math.floor(2.1 / res))
         ghost_iy = int(math.floor(0.0 / res))
+        wall_ix = int(math.floor(2.85 / res))
+        wall_iy = int(math.floor(0.0 / res))
         blind_ix = int(math.floor(0.7 / res))
         blind_iy = int(math.floor(0.0 / res))
         curb_ix = int(math.floor(2.0 / res))
         curb_iy = int(math.floor(2.25 / res))
         self.assertEqual(cmap.get((ghost_ix, ghost_iy)), 0)
+        self.assertEqual(cmap.get((wall_ix, wall_iy)), 1)
         self.assertEqual(cmap.get((blind_ix, blind_iy)), 0)
         self.assertEqual(cmap.get((curb_ix, curb_iy)), 1)
         self.assertEqual(cmap.get((curb_ix, int(math.floor(-2.25 / res)))), 1)
 
         feas = compute_action_feasibility(cleaned, (), (0.0, 0.0, 0.0), 0.0, turning_circle_safe=True)
         self.assertEqual(feas["FWD"]["status"], "observed_free")
-        self.assertGreaterEqual(float(feas["FWD"]["safe_step_m"]), 2.0)
+        self.assertGreaterEqual(float(feas["FWD"]["safe_step_m"]), 1.8)
 
     def test_live_dynamic_tracker_detects_compact_occupied_person_island_not_wall(self) -> None:
         res = 0.12
@@ -1388,12 +1402,307 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             self.assertEqual(dr.submitted[-1]["body_forward_mps"], 0.0)
             self.assertEqual(dr.submitted[-1]["yaw_rate_rps"], 0.15)
 
-    def test_sanitized_candidates_preserves_healthy_raw_list(self) -> None:
-        raw = [{"id": "F1", "xy": [5.0, 0.0]}, {"id": "F2", "xy": [0.0, 5.0]}]
-        out = extract_sanitized_step_candidates_helper(
-            object(), "/nonexistent/chart.npz", robot_xyz=[0.0, 0.0, 0.0], raw_candidates=raw
+    def test_sanitized_candidates_real_npz_only_runs_when_empty(self) -> None:
+        res = 0.12
+        xs, ys = np.meshgrid(np.arange(0, 45, dtype=np.int32), np.arange(-12, 13, dtype=np.int32))
+        ix = xs.ravel()
+        iy = ys.ravel()
+        code = np.zeros(ix.size, dtype=np.int8)
+        code[(ix == 0) | (np.abs(iy) == 12)] = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            chart_npz = run_dir / "chart.npz"
+            np.savez(chart_npz, ix=ix, iy=iy, code=code)
+            meas_dir = run_dir / "capture" / "interactive"
+            meas_dir.mkdir(parents=True)
+            pts = np.column_stack([np.linspace(0.5, 4.0, 20), np.zeros(20), np.full(20, -0.34)])
+            stamps = np.full(20, 10_000_000_000, dtype=np.int64)
+            np.savez(meas_dir / "planner_measured_map.npz", points_xyz_m=pts, point_source_stamp_ns=stamps)
+            runner = type("_R", (), {"run_dir": run_dir, "patrol_config": None, "_visited_xyz": []})()
+
+            raw_nonempty = [{"id": "F1", "xy": [5.0, 0.0]}]
+            kept = extract_sanitized_step_candidates_helper(
+                runner, chart_npz, robot_xyz=[1.0, 0.0, 0.0], raw_candidates=raw_nonempty
+            )
+            self.assertIs(kept, raw_nonempty)
+
+            recovered = extract_sanitized_step_candidates_helper(
+                runner, chart_npz, robot_xyz=[1.0, 0.0, 0.0], raw_candidates=[]
+            )
+            self.assertGreaterEqual(len(recovered), 1)
+
+    def test_p0_behind_only_blocks_risk3_ahead_and_execute_preemption_returns_stall_fields(self) -> None:
+        v_ahead_risk3 = FastSelectorVerdict(
+            playbook_id="YIELD_LEFT",
+            risk=3,
+            direction_act="DIAG_LEFT",
+            pace="urgent",
+            reason_code="person ahead at 2.7m",
+            frame_seq=1,
         )
-        self.assertIs(out, raw)
+        out_a, tag_a = arbitrate_s1_verdict_for_inner_loop(
+            v_ahead_risk3,
+            active_goto=True,
+            dynamic_tracks_body=[{"track_id": "T1", "dist_m": 2.7, "bearing_deg": 0.0, "closing": False}],
+            action_feasibility={"FWD": {"status": "observed_free", "safe_step_m": 2.0}},
+        )
+        self.assertEqual(tag_a, "passthrough")
+        self.assertEqual(out_a.direction_act, "DIAG_LEFT")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+
+            class _PreemptRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self.short_hop_ttl_s = 4.5
+                    self._action_epoch = 1
+                    self._last_preempt_time = 0.0
+                    self._consec_preempt_hits = 0
+                    self._consecutive_boxed_holds = 0
+                    self._consecutive_stalled_preempts = 0
+                    self._urgent_s1_wakeup = False
+                    self._urgent_backend_wakeup = False
+                    self._s1_subgoal_done_wakeup = False
+                    self.max_subgoal_preempt_resumes = 3
+                    self._inner_loop_resumes = 0
+                    self._last_turning_circle_safe = True
+                    self._last_fast_rgb_path = None
+                    self._latest_sector_clearance = {"front": 2.0, "back": 2.0}
+                    self._latest_sector8_clearance = {"FWD": 2.0, "DIAG_LEFT": 2.0}
+                    self._latest_action_feasibility = {
+                        "DIAG_LEFT": {"status": "observed_free", "safe_step_m": 1.2}
+                    }
+                    self._preemption_events: list[dict[str, object]] = []
+                    self.hedged_dispatcher = None
+                    self.bridge = type("_B", (), {"fast_probe": None})()
+                    self._wait_calls = 0
+
+                def _select_safe_preempt_playbook(self, pb: str) -> str:
+                    return pb
+
+                def _wait_for_pose(self, timeout_s: float = 1.0):
+                    return (10.0, [0.0, 0.0, 0.0], 0.0)
+
+                def _is_verdict_time_fresh(self, _v, max_age_s: float = 2.0) -> bool:
+                    return True
+
+                def _wait_for_action(self, *_args, **_kwargs):
+                    self._wait_calls += 1
+                    if self._wait_calls == 1:
+                        return {"status": "completed", "success": True}
+                    return {"status": "timeout", "success": False}
+
+            pr = _PreemptRunner()
+            v_diag = FastSelectorVerdict(
+                playbook_id="YIELD_LEFT",
+                risk=2,
+                direction_act="DIAG_LEFT",
+                pace="normal",
+                reason_code="yield_left",
+                frame_seq=2,
+            )
+            real_res = execute_preemption_helper(pr, run_id, v_diag, active_goto=True)
+            self.assertIn("maneuver_status", real_res)
+            self.assertIn("displacement_m", real_res)
+            self.assertEqual(real_res["maneuver_status"], "timeout")
+            self.assertEqual(real_res["displacement_m"], 0.0)
+
+            def _pose_fn(obs: dict[str, object], src: str):
+                p = (obs.get("poses") or {}).get(src)  # type: ignore[union-attr]
+                return (p["position_xyz_m"], p["yaw_rad"]) if isinstance(p, dict) else None
+
+            maybe_resume_goto_after_preempt(
+                runner=pr, preempt_res=real_res, seq=1, run_id=run_id, deadline=time.monotonic() + 20.0,
+                resume_count=0, resume_goal_xyz=[10.0, 0.0, 0.0], extract_pose_fn=_pose_fn, mailbox_mod=waypoint_mailbox,
+            )
+            self.assertEqual(pr._consecutive_stalled_preempts, 1)
+
+    def test_p0_relative_velocity_urgent_bypass_and_immutable_ring_copy(self) -> None:
+        # 机器人以 0.70 m/s 朝静止障碍前进，相对逼近速度必须为正且生成有限 TTC。
+        tracks = summarize_tracks_body(
+            [EgoDynamicOverlay(track_id="T1", xyz_m=(2.0, 0.0, 0.0), vel_xyz_mps=(0.0, 0.0, 0.0))],
+            (0.0, 0.0, 0.0),
+            0.0,
+            robot_vel_xy_mps=(0.70, 0.0),
+        )
+        self.assertTrue(tracks[0]["closing"])
+        self.assertAlmostEqual(tracks[0]["closing_mps"], 0.70, places=2)
+        self.assertIsNotNone(tracks[0]["ttc_s"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+            ring_dir = run_dir / "capture" / "interactive_ring"
+            ring_dir.mkdir(parents=True)
+            slot_img = ring_dir / "slot_074.jpg"
+            Image.new("RGB", (32, 32), (80, 90, 100)).save(slot_img)
+            frames_dir = run_dir / "phase5_frames"
+            kf = S1SubgoalKeyframeBuffer(frames_dir)
+            ledger = FourDCurationLedger()
+            v_hold = FastSelectorVerdict(
+                playbook_id="HOLD_WAIT",
+                risk=2,
+                direction_act="HOLD",
+                pace="urgent",
+                reason_code="dynamic_person_close",
+                action_epoch=1,
+                frame_seq=5,
+                signal="ANOMALY",
+                signal_note="person fall",
+            )
+            handle_s1_verdict_side_effects(
+                verdict=v_hold,
+                active_goto=True,
+                resume_subgoal_on_preempt=True,
+                pose_now=([0.0, 0.0, 0.0], 0.0),
+                sim_time_s=10.0,
+                floor_id="F1",
+                rgb_path=slot_img,
+                keyframe_buf=kf,
+                ledger=ledger,
+                curation_lock=threading.Lock(),
+                curator=None,
+                dynamic_tracks_body=tracks,
+                action_feasibility={},
+                measured_points_xyz=None,
+                static_grid=None,
+            )
+            evs = ledger.query_events(max_results=5)
+            self.assertEqual(len(evs["events"]), 1)
+            ev_ref = str(evs["events"][0].get("evidence_ref") or "")
+            self.assertIn("phase5_frames", ev_ref)
+            self.assertTrue(Path(ev_ref).name.startswith("s1_ev_"))
+            self.assertTrue(Path(ev_ref).is_file())
+
+            # 验证 urgent 动态目标绕过冷却与 min_hits 门限触发抢占。
+            executed: list[FastSelectorVerdict] = []
+
+            class _UrgentRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self.enable_fast_preemption = True
+                    self.resume_subgoal_on_preempt = True
+                    self.preemption_cooldown_s = 60.0
+                    self.preemption_min_hits = 3
+                    self._last_preempt_time = time.monotonic()
+                    self._consec_preempt_hits = 0
+                    self._consecutive_boxed_holds = 0
+                    self._action_epoch = 1
+                    self._last_preempt_verdict_seq = 0
+                    self._current_floor_id = "F1"
+                    self._last_fast_rgb_path = None
+                    self._s1_keyframe_buf = kf
+                    self.curation_ledger = ledger
+                    self._curation_lock = threading.Lock()
+                    self.backend_curator = None
+                    self._latest_dynamic_tracks_body = [
+                        {"track_id": "T9", "dist_m": 0.95, "bearing_deg": 20.0, "closing_mps": 0.5, "ttc_s": 1.2}
+                    ]
+                    self._latest_action_feasibility = {}
+                    self._last_measured_pts = None
+                    self._latest_static_grid = None
+                    self.patrol_config = None
+                    self.hedged_dispatcher = None
+                    self._fast_runner = type(
+                        "_FR",
+                        (),
+                        {"poll_latest": lambda _s: v_hold},
+                    )()
+
+                def _is_verdict_time_fresh(self, _v, max_age_s: float = 2.0) -> bool:
+                    return True
+
+                def _record_s1_signal(self, _v) -> None:
+                    pass
+
+                def _execute_preemption(self, _rid: str, v: FastSelectorVerdict, active_goto: bool = True):
+                    executed.append(v)
+                    return {"status": "preempted", "success": False, "preempted": True}
+
+            ur = _UrgentRunner()
+            res = poll_and_preempt_helper(
+                ur,
+                run_id,
+                active_goto=True,
+                extract_pose_fn=lambda obs, src: ([0.0, 0.0, 0.0], 0.0),
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(len(executed), 1)
+
+    def test_p0_unknown_back_blocks_reverse_and_subgoal_done_requires_pose_and_dist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox, run_id = _init_mailbox(run_dir, sim_s=10.0, xyz=(0.0, 0.0, 0.0))
+
+            class _BackRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self._action_epoch = 0
+                    self._latest_sector_clearance = {"front": 2.0}
+                    self._latest_action_feasibility = {}
+                    self._latest_dynamic_tracks_body = []
+                    self._last_turning_circle_safe = False
+                    self.calls = 0
+
+                def _run_maneuver_pulse(self, *_a, **_kw):
+                    self.calls += 1
+                    return {"status": "completed", "success": True}
+
+                def _wait_for_action(self, *_a, **_kw):
+                    self.calls += 1
+                    return {"status": "completed", "success": True}
+
+            br = _BackRunner()
+            pulse_res = run_maneuver_pulse_helper(br, run_id, forward=-0.35, yaw_rate=0.15, duration_s=1.0)
+            self.assertEqual(pulse_res["status"], "blocked_by_clearance")
+            stuck_res = run_stuck_recovery_helper(br, run_id, step=1)
+            self.assertEqual(stuck_res["status"], "blocked_by_clearance")
+            self.assertEqual(br.calls, 0)
+
+            class _SigRunner:
+                def __init__(self) -> None:
+                    self.mailbox = mailbox
+                    self.pose_source = "backend_corrected"
+                    self._last_signal_wake_mono: dict[tuple[str, str], float] = {}
+                    self._s1_signal_cooldown_s = 0.0
+                    self._pending_s1_signals: list[dict[str, object]] = []
+                    self.backend_curator = None
+                    self._current_goal_xyz = [5.0, 0.0, 0.0]
+                    self._s1_subgoal_done_wakeup = False
+                    self._urgent_s1_wakeup = False
+                    self._urgent_backend_wakeup = False
+
+            sr = _SigRunner()
+            v_done = FastSelectorVerdict(
+                playbook_id="CONT", risk=0, direction_act="CONT", pace="normal",
+                reason_code="done", frame_seq=1, signal="SUBGOAL_DONE", signal_note="arrived",
+            )
+            record_s1_signal_helper(
+                sr, v_done,
+                extract_pose_fn=lambda _o, _s: None,
+                extract_sim_time_fn=lambda _o: 10.0,
+                mailbox_mod=waypoint_mailbox,
+            )
+            self.assertFalse(sr._s1_subgoal_done_wakeup)
+            record_s1_signal_helper(
+                sr, v_done,
+                extract_pose_fn=lambda _o, _s: ([4.0, 0.0, 0.0], 0.0),
+                extract_sim_time_fn=lambda _o: 10.0,
+                mailbox_mod=waypoint_mailbox,
+            )
+            self.assertFalse(sr._s1_subgoal_done_wakeup)
+            record_s1_signal_helper(
+                sr, v_done,
+                extract_pose_fn=lambda _o, _s: ([4.5, 0.0, 0.0], 0.0),
+                extract_sim_time_fn=lambda _o: 10.0,
+                mailbox_mod=waypoint_mailbox,
+            )
+            self.assertTrue(sr._s1_subgoal_done_wakeup)
 
 
 if __name__ == "__main__":

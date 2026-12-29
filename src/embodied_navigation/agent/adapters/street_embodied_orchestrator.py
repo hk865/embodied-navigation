@@ -427,7 +427,7 @@ def run_single_prompt_street_episode(
             "ok": False,
         }
         pose_source = "livo_post_vio"
-        stop_sent_by_runner = False
+        stop_confirmed = False
         try:
             ready = _wait_for_fresh_pose(capture_dir, timeout_s=cfg.motion.pose_wait_timeout_s)
             if ready is None:
@@ -448,15 +448,17 @@ def run_single_prompt_street_episode(
                 patrol_deadline_sim_s=patrol_deadline_sim_s,
             )
             agent_report = runner.run(max_steps=cfg.motion.max_steps)
-            stop_sent_by_runner = True
+            stop_confirmed = (agent_report.get("stop_receipt") or {}).get("event") == "stop_accepted"
             summary.update(
                 {
-                    "ok": True,
+                    "ok": bool(stop_confirmed),
                     "terminal_status": agent_report.get("terminal_status"),
                     "steps_executed": agent_report.get("steps_executed"),
                     "estimated_travel_m": agent_report.get("estimated_travel_m"),
                     "accepted_goals": agent_report.get("accepted_goals"),
                     "reached_goals": agent_report.get("reached_goals"),
+                    "native_reached_goals": agent_report.get("native_reached_goals"),
+                    "subgoal_handoff_goals": agent_report.get("subgoal_handoff_goals"),
                     "fast_selector": agent_report.get("fast_selector"),
                     "backend_curator_stats": agent_report.get("backend_curator_stats"),
                     "curation_events": agent_report.get("curation_events"),
@@ -488,7 +490,7 @@ def run_single_prompt_street_episode(
             summary["error"] = f"{type(exc).__name__}: {exc}"
             return summary
         finally:
-            if not stop_sent_by_runner:
+            if not stop_confirmed:
                 summary["fallback_stop"] = _send_fallback_stop(capture_dir, pose_source=pose_source)
             atomic_write_json(summary_path, summary, ensure_ascii=False, indent=2)
 
@@ -523,12 +525,19 @@ def run_single_prompt_street_episode(
             reports_path = ep_dir / "agent_reports.json"
             answers_path = ep_dir / "agent_answers.json"
             if reports_path.is_file() and answers_path.is_file():
-                out["living_scorecard"] = run_living_scorecard_subprocess(
+                scorecard = run_living_scorecard_subprocess(
                     ep_dir,
                     lio_prefix,
                     reports_path,
                     answers_path,
                 )
+                out["living_scorecard"] = scorecard
+                execution = scorecard.get("execution") if isinstance(scorecard.get("execution"), dict) else {}
+                out["ok"] = bool(
+                    ok and execution.get("stop_ack") is True and execution.get("parking_confirmed") is True
+                )
+            else:
+                out["ok"] = False
     return out
 
 

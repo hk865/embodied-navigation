@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from embodied_navigation.simulation.dynanav.pct_scan_waypoints import (
     ContinuousScanFollower, PctScanWaypointTracker, atomic_json,
 )
@@ -303,6 +305,62 @@ class PctScanMailboxTests(unittest.TestCase):
         self.assertIsNone(follower2.failure)
         follower2.tick(18.5, [0., 0., 0.], 0., .01, 0.)
         self.assertIsNone(follower2.failure)
+
+    def test_p0_speed_limit_internal_only_spline_expiry_and_swept_wall_brake(self):
+        # 1) speed_limit_mps 仅在进程内生效，不写入 receipts.jsonl。
+        tracker = PctScanWaypointTracker(self.profile)
+        request = dict(
+            version=1,
+            run_id=tracker.run_id,
+            seq=1,
+            action="goto",
+            goal_xyz_m=[3., 0., 0.],
+            speed_limit_mps=0.25,
+            pose_source=tracker.pose_source,
+        )
+        tracker._handle_request(request, now_wall=1.0)
+        receipts_txt = tracker.receipts_path.read_text(encoding="utf-8")
+        self.assertNotIn("speed_limit_mps", receipts_txt)
+        created = tracker._create_tracker(
+            {"seq": 1, "goal_xyz_m": [3., 0., 0.]},
+            np.array([0., 0., 0.]),
+            {"frame_id": "camera_init", "child_frame_id": "body"},
+        )
+        self.assertAlmostEqual(created.speed, 0.25, places=6)
+
+        # 2) 零时间戳 trajectory_start_time 必须拒收；样条时间窗超时超过 1.0s 立即失效。
+        follower = ContinuousScanFollower(
+            self.box,
+            dict(run_id="run", seq=2, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"),
+            [4., 0., 0.],
+            speed=.70,
+            motion_end=100.,
+            smooth_turn_max_error_rad=math.radians(35.0),
+        )
+        atomic_json(self.box / "planner_path.json", dict(
+            version=1, run_id="run", seq=2, frame_id="camera_init", child_frame_id="body",
+            pose_source="livo_post_vio", revision=0, status="tracking", source_stamp_s=10.,
+            points_xyz_m=[[i * .1, 0., 0.] for i in range(41)],
+            sample_times_s=[i * 0.1 for i in range(41)],
+            provenance=dict(global_planner="native_PCT_Astar", local_planner="native_SCAN", trajectory_start_time=[0, 0]),
+        ))
+        self.assertEqual(follower.tick(10.0, [0., 0., 0.], 0., .01, 0.), [0., 0., 0.])
+        self.assertIsNone(follower.points)
+
+        atomic_json(self.box / "planner_path.json", dict(
+            version=1, run_id="run", seq=2, frame_id="camera_init", child_frame_id="body",
+            pose_source="livo_post_vio", revision=1, status="tracking", source_stamp_s=10.,
+            points_xyz_m=[[i * .1, 0., 0.] for i in range(41)],
+            sample_times_s=[i * 0.1 for i in range(41)],
+            provenance=dict(global_planner="native_PCT_Astar", local_planner="native_SCAN", trajectory_start_time=[10, 0]),
+        ))
+        # 大偏航 (>=0.25 rad) 且横向偏离 (>=0.15 m) 应压降前向速度。
+        cmd_grazing = follower.tick(10.5, [0.5, 0.25, 0.], -0.35, .1, 0.)
+        self.assertLess(cmd_grazing[0], 0.45)
+        # 超过 sample_times[-1] + 1.0 (=15.0s) 应失效路径并返回零速。
+        cmd_expired = follower.tick(15.5, [0.5, 0., 0.], 0., .1, 0.)
+        self.assertEqual(cmd_expired, [0., 0., 0.])
+        self.assertIsNone(follower.points)
 
 
 if __name__ == "__main__":

@@ -92,6 +92,8 @@ class NativeWaypointTracker:
         self.tracker = None
         self.active_waypoint = None
         self._pending = deque()
+        # 仅在进程内维护各 seq 的局部限速，避免向 receipts/observation 写入白名单外字段。
+        self._speed_limit_by_seq = {}
         self._last_seq = 0
         self._request_bytes = None
         self._last_stamp = self._last_consumed = None
@@ -386,12 +388,21 @@ class NativeWaypointTracker:
                 raise ValueError("reverse_must_be_boolean")
             if reverse and self.controller_name != "native_route":
                 raise ValueError("reverse_requires_native_route")
+            raw_speed_limit = payload.get("speed_limit_mps")
+            eff_speed_limit = None
+            if raw_speed_limit is not None:
+                eff_speed_limit = min(self.speed, _number(raw_speed_limit, "speed_limit_mps", positive=True))
             item_epoch = self._advance_epoch(action_epoch)
             if preempt:
                 self._preempt_active(preempted_by_seq=seq, action_name=action)
             candidate = dict(seq=seq, goal_xyz_m=goal, action_epoch=item_epoch)
             if reverse:
                 candidate["reverse"] = True
+            if eff_speed_limit is not None:
+                self._speed_limit_by_seq[seq] = eff_speed_limit
+                if len(self._speed_limit_by_seq) > 256:
+                    cutoff = seq - 256
+                    self._speed_limit_by_seq = {k: v for k, v in self._speed_limit_by_seq.items() if k >= cutoff}
             self._pending.append(candidate)
             self._receipt("waypoint_accepted", **candidate, pose_source=self.pose_source)
         except (ValueError, TypeError) as error:
@@ -500,7 +511,11 @@ class NativeWaypointTracker:
 
     def _create_tracker(self, candidate, position, evidence):
         """Construct the original follower; planned adapters override this hook."""
-        return RouteTracker([candidate["goal_xyz_m"]], position[:2].tolist(), reverse=candidate.get("reverse", False), **self._route_kwargs)
+        kwargs = dict(self._route_kwargs)
+        limit = self._speed_limit_by_seq.pop(candidate["seq"], None)
+        if limit is not None:
+            kwargs["speed"] = min(float(self.speed), float(limit))
+        return RouteTracker([candidate["goal_xyz_m"]], position[:2].tolist(), reverse=candidate.get("reverse", False), **kwargs)
 
     def _close_yaw(self, event, *, reason=None, evidence=None, completion=None, **extra_fields):
         """Close the active local action (yaw or direct maneuver), leaving the sensing session alive."""
