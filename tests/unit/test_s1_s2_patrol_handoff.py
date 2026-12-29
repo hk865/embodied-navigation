@@ -24,20 +24,27 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
     TaskDecision,
 )
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
+    LiveDynamicClusterTracker,
     StaticFloorGrid,
     compute_action_feasibility,
+    sanitize_static_grid_with_live_points,
 )
 from embodied_navigation.agent.adapters.living_patrol_exam import (
     build_memory_summary,
 )
-from embodied_navigation.agent.adapters.patrol_recovery import run_panoramic_scan_helper
+from embodied_navigation.agent.adapters.patrol_recovery import (
+    execute_patrol_self_recovery,
+    run_panoramic_scan_helper,
+)
 from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     S1SubgoalKeyframeBuffer,
     arbitrate_s1_verdict_for_inner_loop,
     build_sandtable_and_revisit_cards,
     estimate_target_event_xyz,
     ingest_s2_signage_observations,
+    is_navigation_chatter_anomaly,
     record_s1_event_to_ledger_and_curator,
+    should_trigger_urgent_s1_wakeup,
 )
 from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
 from embodied_navigation.agent.runtime.append_only_slow_session import AppendOnlySlowBrainSession
@@ -589,6 +596,193 @@ class S1S2PatrolHandoffTests(unittest.TestCase):
             self.assertTrue((frames_dir / "sandtable_step_005_global.png").is_file())
             self.assertTrue(any(c["pin_id"] == "E1" and float(c["dist_now_m"]) < 8.0 for c in cards))
             self.assertEqual(revisit_imgs, [str(ev_img)])
+
+    def test_live_floor_ray_scrubs_dynamic_ghosts_and_fills_blind_ring_preserving_walls(self) -> None:
+        res = 0.12
+        floor_z = -0.34
+        xs, ys = np.meshgrid(np.arange(-20, 46, dtype=np.int32), np.arange(-25, 26, dtype=np.int32))
+        ix_all = xs.ravel()
+        iy_all = ys.ravel()
+        cx_m = (ix_all + 0.5) * res
+        cy_m = (iy_all + 0.5) * res
+        dist_origin = np.hypot(cx_m, cy_m)
+
+        # 构造 r=1.4m 未知盲区环、x=1.5..3.0m 的工人鬼影块，以及 y=±2.2m 的真实路缘墙体
+        in_blind = dist_origin < 1.40
+        in_ghost = (cx_m >= 1.50) & (cx_m <= 3.00) & (np.abs(cy_m) <= 0.35)
+        in_curb = np.abs(cy_m) >= 2.15
+        code = np.zeros(ix_all.size, dtype=np.int32)
+        code[in_ghost | in_curb] = 1
+        keep = ~in_blind
+        grid = StaticFloorGrid(
+            ix=ix_all[keep],
+            iy=iy_all[keep],
+            code=code[keep],
+            resolution_m=res,
+            level_z_m=0.0,
+            floor_z_m=floor_z,
+        )
+
+        # 生成覆盖 360° 周边道路的近期纯地面点云（模拟真实 OS1 雷达盲区外圈），并在两侧路缘保留近期高程障碍回波
+        fx_all, fy_all = np.meshgrid(np.linspace(-2.5, 4.5, 41), np.linspace(-1.9, 1.9, 25))
+        f_dist = np.hypot(fx_all, fy_all)
+        ring_mask = f_dist >= 1.5
+        floor_pts = np.column_stack([fx_all[ring_mask], fy_all[ring_mask], np.full(int(np.sum(ring_mask)), floor_z + 0.01)])
+        wx = np.linspace(-2.0, 5.0, 60)
+        curb_pos = np.column_stack([wx, np.full(wx.size, 2.25), np.full(wx.size, floor_z + 0.45)])
+        curb_neg = np.column_stack([wx, np.full(wx.size, -2.25), np.full(wx.size, floor_z + 0.45)])
+        pts = np.vstack([floor_pts, curb_pos, curb_neg])
+        stamps = np.full(pts.shape[0], 10_000_000_000, dtype=np.int64)
+
+        cleaned = sanitize_static_grid_with_live_points(
+            grid,
+            pts,
+            stamps,
+            robot_xyz=(0.0, 0.0, 0.0),
+        )
+        assert cleaned is not None
+        cmap = {(int(x), int(y)): int(c) for x, y, c in zip(cleaned.ix.tolist(), cleaned.iy.tolist(), cleaned.code.tolist())}
+        # 鬼影与近场盲区应被清为 0（空地），真实路缘应保持 1（占据）
+        ghost_ix = int(math.floor(2.1 / res))
+        ghost_iy = int(math.floor(0.0 / res))
+        blind_ix = int(math.floor(0.7 / res))
+        blind_iy = int(math.floor(0.0 / res))
+        curb_ix = int(math.floor(2.0 / res))
+        curb_iy = int(math.floor(2.25 / res))
+        self.assertEqual(cmap.get((ghost_ix, ghost_iy)), 0)
+        self.assertEqual(cmap.get((blind_ix, blind_iy)), 0)
+        self.assertEqual(cmap.get((curb_ix, curb_iy)), 1)
+        self.assertEqual(cmap.get((curb_ix, int(math.floor(-2.25 / res)))), 1)
+
+        feas = compute_action_feasibility(cleaned, (), (0.0, 0.0, 0.0), 0.0, turning_circle_safe=True)
+        self.assertEqual(feas["FWD"]["status"], "observed_free")
+        self.assertGreaterEqual(float(feas["FWD"]["safe_step_m"]), 2.0)
+
+    def test_live_dynamic_tracker_detects_compact_occupied_person_island_not_wall(self) -> None:
+        res = 0.12
+        xs, ys = np.meshgrid(np.arange(-10, 40, dtype=np.int32), np.arange(-25, 26, dtype=np.int32))
+        ix_all = xs.ravel()
+        iy_all = ys.ravel()
+        code = np.zeros(ix_all.size, dtype=np.int32)
+        # 在 (2.0, 0.0) 构造 3x3（9 格）孤立行人小岛，在 y=-1.6 构造 35 格长墙
+        person_mask = (ix_all >= 16) & (ix_all <= 18) & (iy_all >= -1) & (iy_all <= 1)
+        wall_mask = (ix_all >= 0) & (ix_all <= 34) & (iy_all == -13)
+        code[person_mask | wall_mask] = 1
+        grid = StaticFloorGrid(
+            ix=ix_all,
+            iy=iy_all,
+            code=code,
+            resolution_m=res,
+            level_z_m=0.0,
+            floor_z_m=-0.34,
+        )
+        person_pts = np.array(
+            [
+                [2.05, 0.02, 0.4],
+                [2.10, -0.05, 0.7],
+                [2.00, 0.08, 1.0],
+                [2.08, 0.04, 1.2],
+            ],
+            dtype=np.float64,
+        )
+        wall_pts = np.array(
+            [
+                [1.80, -1.52, 0.5],
+                [1.90, -1.52, 0.7],
+                [2.00, -1.52, 0.9],
+                [2.10, -1.52, 1.1],
+            ],
+            dtype=np.float64,
+        )
+        tracker = LiveDynamicClusterTracker(min_points=4)
+        overlays = tracker.update(np.vstack([person_pts, wall_pts]), grid, robot_xyz=(0.0, 0.0, 0.0), stamp_s=1.0)
+        self.assertEqual(len(overlays), 1)
+        self.assertAlmostEqual(overlays[0].xyz_m[0], 2.06, delta=0.15)
+        self.assertAlmostEqual(overlays[0].xyz_m[1], 0.02, delta=0.15)
+
+    def test_navigation_chatter_anomaly_does_not_abort_goto_while_real_emergency_wakes(self) -> None:
+        v_stuck = FastSelectorVerdict(
+            playbook_id="HOLD_WAIT",
+            risk=3,
+            direction_act="HOLD",
+            signal="ANOMALY",
+            signal_note="STUCK_4.3s LOW_CLEARANCE",
+            reason_code="stuck 4.3s, clearance 0.78m",
+            frame_seq=1,
+        )
+        v_fwd = FastSelectorVerdict(
+            playbook_id="HOLD_WAIT",
+            risk=2,
+            direction_act="HOLD",
+            signal="ANOMALY",
+            signal_note="FWD blocked 0.6m, low clearance",
+            reason_code="front wall/vehicle 0.6m",
+            frame_seq=2,
+        )
+        v_real = FastSelectorVerdict(
+            playbook_id="HOLD_WAIT",
+            risk=3,
+            direction_act="HOLD",
+            signal="ANOMALY",
+            signal_note="person fallen on sidewalk",
+            reason_code="fall_detected",
+            frame_seq=3,
+        )
+        self.assertTrue(is_navigation_chatter_anomaly(v_stuck))
+        self.assertTrue(is_navigation_chatter_anomaly(v_fwd))
+        self.assertFalse(should_trigger_urgent_s1_wakeup(v_stuck))
+        self.assertFalse(should_trigger_urgent_s1_wakeup(v_fwd))
+        self.assertFalse(is_navigation_chatter_anomaly(v_real))
+        self.assertTrue(should_trigger_urgent_s1_wakeup(v_real))
+
+        ledger = FourDCurationLedger()
+        lock = threading.Lock()
+        self.assertIsNone(
+            record_s1_event_to_ledger_and_curator(
+                ledger=ledger,
+                curation_lock=lock,
+                curator=None,
+                verdict=v_stuck,
+                sim_time_s=10.0,
+                robot_xyz=(0.0, 0.0, 0.0),
+                yaw_rad=0.0,
+                floor_id="F1",
+                dynamic_tracks_body=[],
+            )
+        )
+        self.assertEqual(len(ledger.events), 0)
+
+        # 前向空旷时仲裁应抑制误标为 ANOMALY 的低净空唠叨并恢复 CONT
+        open_grid = _make_open_grid()
+        feas_open = compute_action_feasibility(open_grid, (), (0.0, 0.0, 0.0), 0.0, turning_circle_safe=True)
+        v_rewritten, arb_tag = arbitrate_s1_verdict_for_inner_loop(
+            v_fwd, active_goto=True, dynamic_tracks_body=[], action_feasibility=feas_open
+        )
+        self.assertEqual(arb_tag, "suppressed_false_static_hold")
+        self.assertEqual(v_rewritten.direction_act, "CONT")
+        self.assertEqual(v_rewritten.signal, "NONE")
+
+    def test_self_recovery_escape_rotates_to_open_side_instead_of_blind_back_fallback(self) -> None:
+        calls: list[dict] = []
+
+        class _FakeRunner:
+            _latest_action_feasibility: dict = {}
+            _latest_sector_clearance = {"front": 0.62, "left": 1.98, "right": 2.26, "back": 3.48}
+            _last_turning_circle_safe = True
+            _consec_preempt_hits = 2
+            _urgent_s1_wakeup = True
+            bridge = None
+
+            def _run_maneuver_pulse(self, _run_id, *, forward, yaw_rate, duration_s, pump_fast=False):
+                calls.append({"forward": forward, "yaw_rate": yaw_rate, "duration_s": duration_s, "pump_fast": pump_fast})
+                return {"status": "completed", "success": True}
+
+        res = execute_patrol_self_recovery(_FakeRunner(), "run_x", 1, "escape_open_sector")
+        self.assertTrue(res["success"])
+        self.assertEqual(res["chosen_sector"], "TURN_RIGHT_SCAN")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["forward"], 0.0)
+        self.assertLess(calls[0]["yaw_rate"], 0.0)
 
 
 if __name__ == "__main__":

@@ -214,6 +214,74 @@ def estimate_target_event_xyz(
     return [round(rx, 3), round(ry, 3), round(rz, 3)]
 
 
+_EMERGENCY_HAZARD_KEYWORDS: tuple[str, ...] = (
+    "fall",
+    "fallen",
+    "collapse",
+    "injur",
+    "lying",
+    "bleed",
+    "fire",
+    "smoke",
+    "spill",
+    "leak",
+    "fight",
+    "theft",
+    "steal",
+    "unconscious",
+    "topple",
+    "overturn",
+    "跌倒",
+    "摔倒",
+    "倒地",
+    "受伤",
+    "泄漏",
+    "倾倒",
+    "起火",
+)
+
+_NAVIGATION_CHATTER_KEYWORDS: tuple[str, ...] = (
+    "stuck",
+    "low_clearance",
+    "low clearance",
+    "fwd blocked",
+    "cont unknown",
+    "all moves occupied",
+    "all forward sectors",
+    "front wall",
+    "rear_wall",
+    "clearance 0.",
+    "low forward clearance",
+)
+
+
+def has_emergency_hazard_keyword(text: str) -> bool:
+    """判断文本是否包含明确的人员/环境安全险情关键词。"""
+    low = str(text or "").lower()
+    return any(tok in low for tok in _EMERGENCY_HAZARD_KEYWORDS)
+
+
+def is_navigation_chatter_anomaly(verdict: FastSelectorVerdict) -> bool:
+    """识别被误标为 `ANOMALY` 的纯导航/净空/卡滞唠叨，避免打断 S2 子目标。"""
+    combined = f"{verdict.signal_note or ''} {verdict.reason_code or ''}".lower()
+    if has_emergency_hazard_keyword(combined):
+        return False
+    return any(tok in combined for tok in _NAVIGATION_CHATTER_KEYWORDS)
+
+
+def should_trigger_urgent_s1_wakeup(verdict: FastSelectorVerdict | None) -> bool:
+    """仅对 `SUBGOAL_DONE` 或经核验的真实险情 `ANOMALY` 触发立即唤醒 S2。"""
+    if verdict is None:
+        return False
+    sig = str(getattr(verdict, "signal", "NONE") or "NONE").strip().upper()
+    if sig == "SUBGOAL_DONE":
+        return True
+    if sig != "ANOMALY" or is_navigation_chatter_anomaly(verdict):
+        return False
+    combined = f"{verdict.signal_note or ''} {verdict.reason_code or ''}"
+    return int(verdict.risk) >= 3 or has_emergency_hazard_keyword(combined)
+
+
 def arbitrate_s1_verdict_for_inner_loop(
     verdict: FastSelectorVerdict,
     *,
@@ -224,7 +292,11 @@ def arbitrate_s1_verdict_for_inner_loop(
 ) -> tuple[FastSelectorVerdict, str]:
     """区分动态逼近冲突与静止阻挡/静态墙误报，避免 S1 在静止场景反复 `HOLD` 死锁。"""
     del consecutive_stationary_holds
-    if not active_goto or verdict.signal != "NONE":
+    if not active_goto:
+        return verdict, "passthrough"
+    if verdict.signal != "NONE" and not (
+        verdict.signal == "ANOMALY" and is_navigation_chatter_anomaly(verdict)
+    ):
         return verdict, "passthrough"
     is_hold = verdict.direction_act == "HOLD" or (
         verdict.direction_act is None and verdict.playbook_id == "HOLD_WAIT"
@@ -354,8 +426,8 @@ def should_handoff_preempt_to_s2(
         return True, "urgent_backend_wakeup"
     if urgent_s1_wakeup:
         return True, "urgent_s1_wakeup"
-    if verdict is not None and verdict.signal in ("SUBGOAL_DONE", "ANOMALY"):
-        return True, f"s1_signal:{verdict.signal}"
+    if should_trigger_urgent_s1_wakeup(verdict):
+        return True, f"s1_signal:{verdict.signal}"  # type: ignore[union-attr]
     pb_id = str(preempt_res.get("playbook_id") or "")
     pb = DEFAULT_TACTICAL_PLAYBOOKS.get(pb_id)
     if pb is not None and pb.wakes_slow_brain:
@@ -613,6 +685,8 @@ def record_s1_event_to_ledger_and_curator(
         "STEP_BACK",
     )
     if not is_non_cont and signal == "NONE":
+        return None
+    if is_navigation_chatter_anomaly(verdict) and not dynamic_tracks_body:
         return None
 
     track_id, dist_m, bearing_deg, _closing = _nearest_track_summary(dynamic_tracks_body)
@@ -1157,8 +1231,11 @@ __all__ = [
     "build_sandtable_and_revisit_cards",
     "estimate_target_event_xyz",
     "handle_s1_verdict_side_effects",
+    "has_emergency_hazard_keyword",
     "ingest_s2_signage_observations",
+    "is_navigation_chatter_anomaly",
     "maybe_resume_goto_after_preempt",
     "record_s1_event_to_ledger_and_curator",
     "should_handoff_preempt_to_s2",
+    "should_trigger_urgent_s1_wakeup",
 ]

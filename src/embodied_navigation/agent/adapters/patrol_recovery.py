@@ -124,14 +124,30 @@ def execute_patrol_self_recovery(
                 pump_fast=False,
             )
         else:
-            chosen = chosen or "BACK_FALLBACK"
-            res = runner._run_maneuver_pulse(
-                run_id,
-                forward=-0.28,
-                yaw_rate=(0.15 if step % 2 == 0 else -0.15),
-                duration_s=1.3,
-                pump_fast=False,
-            )
+            sec4 = getattr(runner, "_latest_sector_clearance", None) or {}
+            tc_safe = bool(getattr(runner, "_last_turning_circle_safe", True))
+            left_c = float(sec4.get("left") or 0.0)
+            right_c = float(sec4.get("right") or 0.0)
+            front_c = float(sec4.get("front") or 0.0)
+            if strat != "back_and_turn" and tc_safe and max(left_c, right_c, front_c) >= 1.2:
+                turn_left = left_c >= right_c
+                chosen = "TURN_LEFT_SCAN" if turn_left else "TURN_RIGHT_SCAN"
+                res = runner._run_maneuver_pulse(
+                    run_id,
+                    forward=0.0,
+                    yaw_rate=(0.15 if turn_left else -0.15),
+                    duration_s=1.8,
+                    pump_fast=False,
+                )
+            else:
+                chosen = chosen or "BACK_FALLBACK"
+                res = runner._run_maneuver_pulse(
+                    run_id,
+                    forward=-0.28,
+                    yaw_rate=(0.15 if step % 2 == 0 else -0.15),
+                    duration_s=1.3,
+                    pump_fast=False,
+                )
 
     ok = _is_confirmed_success(res)
     _reset_recovery_state(runner)
@@ -291,7 +307,7 @@ def run_panoramic_scan_helper(
         req = waypoint_mailbox.submit(
             runner.mailbox,
             action="yaw",
-            ttl_s=22.0,
+            ttl_s=45.0,
             pose_source=runner.pose_source,
             run_id=run_id,
             extra={"delta_yaw_rad": math.radians(step_deg), "action_epoch": runner._action_epoch},
@@ -299,7 +315,7 @@ def run_panoramic_scan_helper(
         res = runner._wait_for_action(
             int(req["seq"]),
             run_id,
-            timeout_s=24.0,
+            timeout_s=48.0,
             pump_fast_selector=True,
             allow_preemption=False,
         )
@@ -312,7 +328,7 @@ def run_panoramic_scan_helper(
                 r_req = waypoint_mailbox.submit(
                     runner.mailbox,
                     action="yaw",
-                    ttl_s=20.0,
+                    ttl_s=40.0,
                     pose_source=runner.pose_source,
                     run_id=run_id,
                     extra={"delta_yaw_rad": math.radians(retry_deg), "action_epoch": runner._action_epoch},
@@ -320,7 +336,7 @@ def run_panoramic_scan_helper(
                 r_res = runner._wait_for_action(
                     int(r_req["seq"]),
                     run_id,
-                    timeout_s=22.0,
+                    timeout_s=43.0,
                     pump_fast_selector=False,
                     allow_preemption=False,
                 )

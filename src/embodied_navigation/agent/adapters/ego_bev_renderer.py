@@ -47,6 +47,7 @@ class StaticFloorGrid:
     level_z_m: float
     source: str = "operator_grid"
     mtime_wall_s: float | None = None
+    floor_z_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -79,11 +80,17 @@ def _load_chart_npz(npz_path: Path, *, source: str) -> StaticFloorGrid | None:
     meta_path = npz_path.with_suffix(".json")
     resolution_m = 0.05
     level_z_m = 0.0
+    floor_z_m: float | None = None
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             resolution_m = float(meta.get("resolution_m", 0.05))
             level_z_m = float(meta.get("level_z_m", 0.0))
+            raw_fz = meta.get("classification_floor_z_m")
+            if raw_fz is not None:
+                fz_val = float(raw_fz)
+                if math.isfinite(fz_val):
+                    floor_z_m = fz_val
         except (OSError, ValueError, TypeError):
             pass
     if not math.isfinite(resolution_m) or resolution_m <= 0.0:
@@ -112,6 +119,7 @@ def _load_chart_npz(npz_path: Path, *, source: str) -> StaticFloorGrid | None:
         level_z_m=level_z_m,
         source=source,
         mtime_wall_s=mtime_wall_s,
+        floor_z_m=floor_z_m,
     )
 
 
@@ -206,29 +214,167 @@ def load_static_grid_for_floor(
     return None
 
 
+def load_measured_map_points_and_stamps(
+    run_dir: str | Path,
+) -> tuple[np.ndarray, np.ndarray]:
+    """读取 `planner_measured_map.npz` 中的全部实测点云与纳秒时间戳。"""
+    measured_path = Path(run_dir) / "capture" / "interactive" / "planner_measured_map.npz"
+    empty_pts = np.zeros((0, 3), dtype=np.float64)
+    empty_stamps = np.zeros(0, dtype=np.int64)
+    if not measured_path.is_file():
+        return empty_pts, empty_stamps
+    try:
+        with np.load(measured_path, allow_pickle=False) as data:
+            if "points_xyz_m" not in data.files or "point_source_stamp_ns" not in data.files:
+                return empty_pts, empty_stamps
+            pts = np.asarray(data["points_xyz_m"], dtype=np.float64)
+            stamps = np.asarray(data["point_source_stamp_ns"], dtype=np.int64)
+    except Exception:
+        return empty_pts, empty_stamps
+    if pts.ndim != 2 or pts.shape[1] < 3 or pts.shape[0] == 0 or pts.shape[0] != stamps.shape[0]:
+        return empty_pts, empty_stamps
+    return pts, stamps
+
+
 def load_recent_measured_points(
     run_dir: str | Path,
     *,
     window_s: float = 0.60,
 ) -> tuple[np.ndarray, int | None]:
     """读取 `planner_measured_map.npz` 中最新 `window_s` 秒内的实测点云。"""
-    measured_path = Path(run_dir) / "capture" / "interactive" / "planner_measured_map.npz"
-    if not measured_path.is_file():
-        return np.zeros((0, 3), dtype=np.float64), None
-    try:
-        with np.load(measured_path, allow_pickle=False) as data:
-            if "points_xyz_m" not in data.files or "point_source_stamp_ns" not in data.files:
-                return np.zeros((0, 3), dtype=np.float64), None
-            pts = np.asarray(data["points_xyz_m"], dtype=np.float64)
-            stamps = np.asarray(data["point_source_stamp_ns"], dtype=np.int64)
-    except Exception:
-        return np.zeros((0, 3), dtype=np.float64), None
-    if pts.shape[0] == 0 or pts.shape[0] != stamps.shape[0]:
+    pts, stamps = load_measured_map_points_and_stamps(run_dir)
+    if pts.shape[0] == 0 or stamps.shape[0] == 0:
         return np.zeros((0, 3), dtype=np.float64), None
     max_stamp = int(np.max(stamps))
     cutoff = max_stamp - int(round(max(0.1, float(window_s)) * 1e9))
     keep = stamps >= cutoff
     return pts[keep], max_stamp
+
+
+def sanitize_static_grid_with_live_points(
+    grid: StaticFloorGrid | None,
+    points_xyz: np.ndarray,
+    stamps_ns: np.ndarray,
+    *,
+    robot_xyz: Sequence[float],
+    recent_window_s: float = 1.8,
+    max_scrub_radius_m: float = 6.0,
+    near_blind_radius_m: float = 1.65,
+) -> StaticFloorGrid | None:
+    """仅用最新纯地面射线清除动态鬼影占据并补全近场盲区，不动原始 `operator_map`。"""
+    if (
+        grid is None
+        or points_xyz.ndim != 2
+        or points_xyz.shape[1] < 3
+        or points_xyz.shape[0] == 0
+        or points_xyz.shape[0] != stamps_ns.shape[0]
+        or not math.isfinite(float(grid.resolution_m))
+        or float(grid.resolution_m) <= 0.0
+    ):
+        return grid
+    max_stamp = int(np.max(stamps_ns))
+    cutoff = max_stamp - int(round(max(0.2, float(recent_window_s)) * 1e9))
+    rec_mask = (stamps_ns >= cutoff) & np.isfinite(points_xyz[:, :3]).all(axis=1)
+    rec = points_xyz[rec_mask, :3]
+    if rec.shape[0] == 0:
+        return grid
+
+    rx, ry, rz = float(robot_xyz[0]), float(robot_xyz[1]), float(robot_xyz[2])
+    floor_z: float | None = None
+    if grid.floor_z_m is not None and math.isfinite(float(grid.floor_z_m)):
+        floor_z = float(grid.floor_z_m)
+    else:
+        d_xy = np.hypot(rec[:, 0] - rx, rec[:, 1] - ry)
+        z_cand = rec[
+            (d_xy >= 0.5) & (d_xy <= 4.5) & (rec[:, 2] >= rz - 0.60) & (rec[:, 2] <= rz - 0.18),
+            2,
+        ]
+        if z_cand.size >= 20:
+            floor_z = float(np.median(z_cand))
+    if floor_z is None:
+        return grid
+
+    res = float(grid.resolution_m)
+    h_rec = rec[:, 2] - floor_z
+    obs_rec = rec[(h_rec >= 0.15) & (h_rec <= 1.80)]
+    obs_guard: set[tuple[int, int]] = set()
+    if obs_rec.shape[0] > 0:
+        oix = np.floor(obs_rec[:, 0] / res).astype(np.int64)
+        oiy = np.floor(obs_rec[:, 1] / res).astype(np.int64)
+        for cx, cy in set(zip(oix.tolist(), oiy.tolist())):
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    obs_guard.add((cx + ox, cy + oy))
+
+    # 仅追踪纯地面回波（-0.15 <= h < 0.15），防止高空树冠射线误擦除低矮静态物体。
+    floor_pts = rec[(h_rec >= -0.15) & (h_rec < 0.15)]
+    cleared_by_ray: set[tuple[int, int]] = set()
+    if floor_pts.shape[0] > 0:
+        f_cells = np.floor(floor_pts[:, :2] / res).astype(np.int64)
+        _, uniq_idx = np.unique(f_cells, axis=0, return_index=True)
+        half_res = 0.5 * res
+        max_scrub = float(max_scrub_radius_m)
+        for pt in floor_pts[uniq_idx]:
+            dx = float(pt[0]) - rx
+            dy = float(pt[1]) - ry
+            dist = math.hypot(dx, dy)
+            if dist < 0.35 or dist > 8.0:
+                continue
+            usable = min(dist, max_scrub)
+            steps = int(usable / half_res)
+            inv_dist = 1.0 / dist
+            for s in range(1, steps + 1):
+                d = s * half_res
+                cx = int(math.floor((rx + dx * d * inv_dist) / res))
+                cy = int(math.floor((ry + dy * d * inv_dist) / res))
+                cell = (cx, cy)
+                if cell not in obs_guard:
+                    cleared_by_ray.add(cell)
+
+    grid_map: dict[tuple[int, int], int] = {
+        (int(x), int(y)): int(c)
+        for x, y, c in zip(grid.ix.tolist(), grid.iy.tolist(), grid.code.tolist())
+    }
+    max_scrub = float(max_scrub_radius_m)
+    near_blind = float(near_blind_radius_m)
+    for cell in cleared_by_ray:
+        cur = grid_map.get(cell, -1)
+        d_rob = math.hypot((cell[0] + 0.5) * res - rx, (cell[1] + 0.5) * res - ry)
+        if cur == 1 and d_rob <= max_scrub:
+            grid_map[cell] = 0
+        elif cur == -1 and d_rob <= near_blind:
+            grid_map[cell] = 0
+
+    # 仅在当前自车足迹内（r <= 0.36m）且无近期障碍保护时补齐未观测地面。
+    gx_lo = int(math.floor((rx - 0.40) / res))
+    gx_hi = int(math.floor((rx + 0.40) / res))
+    gy_lo = int(math.floor((ry - 0.40) / res))
+    gy_hi = int(math.floor((ry + 0.40) / res))
+    for gx in range(gx_lo, gx_hi + 1):
+        for gy in range(gy_lo, gy_hi + 1):
+            cell = (gx, gy)
+            if cell in obs_guard:
+                continue
+            if math.hypot((gx + 0.5) * res - rx, (gy + 0.5) * res - ry) <= 0.36:
+                if grid_map.get(cell, -1) == -1:
+                    grid_map[cell] = 0
+
+    if not grid_map:
+        return grid
+    items = list(grid_map.items())
+    new_ix = np.fromiter((k[0] for k, _ in items), dtype=np.int32, count=len(items))
+    new_iy = np.fromiter((k[1] for k, _ in items), dtype=np.int32, count=len(items))
+    new_code = np.fromiter((v for _, v in items), dtype=np.int32, count=len(items))
+    return StaticFloorGrid(
+        ix=new_ix,
+        iy=new_iy,
+        code=new_code,
+        resolution_m=res,
+        level_z_m=float(grid.level_z_m),
+        source=f"{grid.source}+live_scrubbed",
+        mtime_wall_s=grid.mtime_wall_s,
+        floor_z_m=floor_z,
+    )
 
 
 def _world_to_body_xy(dx: np.ndarray | float, dy: np.ndarray | float, yaw_rad: float):
@@ -284,7 +430,17 @@ class LiveDynamicClusterTracker:
                 free_keys = set(
                     zip(grid.ix[free_mask].tolist(), grid.iy[free_mask].tolist())
                 )
+                occ_mask = grid.code == 1
+                occ_keys = set(
+                    zip(grid.ix[occ_mask].tolist(), grid.iy[occ_mask].tolist())
+                ) if np.any(occ_mask) else set()
                 rx, ry, rz = float(robot_xyz[0]), float(robot_xyz[1]), float(robot_xyz[2])
+                if grid.floor_z_m is not None and math.isfinite(float(grid.floor_z_m)):
+                    z_lo = float(grid.floor_z_m) + 0.20
+                    z_hi = float(grid.floor_z_m) + 1.90
+                else:
+                    z_lo = rz + 0.20
+                    z_hi = rz + 1.65
                 dx = recent_points[:, 0] - rx
                 dy = recent_points[:, 1] - ry
                 dist = np.hypot(dx, dy)
@@ -292,56 +448,86 @@ class LiveDynamicClusterTracker:
                     np.isfinite(recent_points).all(axis=1)
                     & (dist >= 0.35)
                     & (dist <= 5.5)
-                    & (recent_points[:, 2] >= rz + 0.25)
-                    & (recent_points[:, 2] <= rz + 1.65)
+                    & (recent_points[:, 2] >= z_lo)
+                    & (recent_points[:, 2] <= z_hi)
                 )
                 pts = recent_points[keep]
                 if pts.shape[0] >= self.min_points:
-                    gix = np.floor(pts[:, 0] / grid.resolution_m).astype(np.int32)
-                    giy = np.floor(pts[:, 1] / grid.resolution_m).astype(np.int32)
-                    in_free = np.fromiter(
-                        ((int(x), int(y)) in free_keys for x, y in zip(gix, giy)),
-                        dtype=bool,
-                        count=pts.shape[0],
-                    )
-                    dyn_pts = pts[in_free]
-                    if dyn_pts.shape[0] >= self.min_points:
-                        bins: dict[tuple[int, int], list[np.ndarray]] = {}
-                        for pt in dyn_pts:
-                            key = (
-                                int(math.floor(float(pt[0]) / self.cell_m)),
-                                int(math.floor(float(pt[1]) / self.cell_m)),
+                    bins: dict[tuple[int, int], list[np.ndarray]] = {}
+                    for pt in pts:
+                        key = (
+                            int(math.floor(float(pt[0]) / self.cell_m)),
+                            int(math.floor(float(pt[1]) / self.cell_m)),
+                        )
+                        bins.setdefault(key, []).append(pt)
+                    # 按 8 邻域合并相邻网格单元，避免行人恰好站在 0.5m 边界上被拆散漏检。
+                    visited: set[tuple[int, int]] = set()
+                    for start_key in bins:
+                        if start_key in visited:
+                            continue
+                        stack = [start_key]
+                        visited.add(start_key)
+                        group: list[np.ndarray] = []
+                        comp_bins: list[tuple[int, int]] = []
+                        while stack:
+                            cx_i, cy_i = stack.pop()
+                            comp_bins.append((cx_i, cy_i))
+                            group.extend(bins[(cx_i, cy_i)])
+                            for ox in (-1, 0, 1):
+                                for oy in (-1, 0, 1):
+                                    nk = (cx_i + ox, cy_i + oy)
+                                    if nk in bins and nk not in visited:
+                                        visited.add(nk)
+                                        stack.append(nk)
+                        if len(group) < self.min_points:
+                            continue
+                        arr = np.asarray(group, dtype=np.float64)
+                        gix = np.floor(arr[:, 0] / grid.resolution_m).astype(np.int32)
+                        giy = np.floor(arr[:, 1] / grid.resolution_m).astype(np.int32)
+                        cell_pairs = [(int(x), int(y)) for x, y in zip(gix.tolist(), giy.tolist())]
+                        free_hit_count = sum(1 for cp in cell_pairs if cp in free_keys)
+                        accepted = free_hit_count >= self.min_points
+                        if not accepted and len(comp_bins) <= 5 and occ_keys:
+                            # 兼容已被 operator_map 标为 code==1 的孤立行人小岛，拒绝 >28 格墙体与停放车辆。
+                            span_x = float(np.ptp(arr[:, 0]))
+                            span_y = float(np.ptp(arr[:, 1]))
+                            if max(span_x, span_y) <= 1.15:
+                                seeds = {cp for cp in cell_pairs if cp in occ_keys}
+                                if seeds:
+                                    seen_occ: set[tuple[int, int]] = set(seeds)
+                                    free_border: set[tuple[int, int]] = set()
+                                    queue = list(seeds)
+                                    too_large = len(seen_occ) > 28
+                                    while queue and not too_large:
+                                        ox0, oy0 = queue.pop()
+                                        for ox in (-1, 0, 1):
+                                            for oy in (-1, 0, 1):
+                                                if ox == 0 and oy == 0:
+                                                    continue
+                                                nk = (ox0 + ox, oy0 + oy)
+                                                if nk in free_keys:
+                                                    free_border.add(nk)
+                                                elif nk in occ_keys and nk not in seen_occ:
+                                                    seen_occ.add(nk)
+                                                    if len(seen_occ) > 28:
+                                                        too_large = True
+                                                        break
+                                                    queue.append(nk)
+                                            if too_large:
+                                                break
+                                    if not too_large and len(free_border) >= 4:
+                                        accepted = True
+                        if not accepted:
+                            continue
+                        center = np.mean(arr, axis=0)
+                        rad = float(
+                            np.clip(
+                                np.max(np.hypot(arr[:, 0] - center[0], arr[:, 1] - center[1])),
+                                0.25,
+                                0.65,
                             )
-                            bins.setdefault(key, []).append(pt)
-                        # 按 8 邻域合并相邻网格单元，避免行人恰好站在 0.5m 边界上被拆散漏检。
-                        visited: set[tuple[int, int]] = set()
-                        for start_key in bins:
-                            if start_key in visited:
-                                continue
-                            stack = [start_key]
-                            visited.add(start_key)
-                            group: list[np.ndarray] = []
-                            while stack:
-                                cx_i, cy_i = stack.pop()
-                                group.extend(bins[(cx_i, cy_i)])
-                                for ox in (-1, 0, 1):
-                                    for oy in (-1, 0, 1):
-                                        nk = (cx_i + ox, cy_i + oy)
-                                        if nk in bins and nk not in visited:
-                                            visited.add(nk)
-                                            stack.append(nk)
-                            if len(group) < self.min_points:
-                                continue
-                            arr = np.asarray(group, dtype=np.float64)
-                            center = np.mean(arr, axis=0)
-                            rad = float(
-                                np.clip(
-                                    np.max(np.hypot(arr[:, 0] - center[0], arr[:, 1] - center[1])),
-                                    0.25,
-                                    0.65,
-                                )
-                            )
-                            clusters.append((center, rad))
+                        )
+                        clusters.append((center, rad))
 
         # 贪心最近邻匹配已有轨迹
         used_tids: set[int] = set()
@@ -1406,8 +1592,10 @@ __all__ = [
     "compute_action_feasibility",
     "compute_sector8_clearances",
     "compute_sector_clearances",
+    "load_measured_map_points_and_stamps",
     "load_recent_measured_points",
     "load_static_grid_for_floor",
     "render_ego_bev_and_composite",
+    "sanitize_static_grid_with_live_points",
     "summarize_tracks_body",
 ]

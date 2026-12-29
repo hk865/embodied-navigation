@@ -35,9 +35,10 @@ from embodied_navigation.agent.adapters.ego_bev_renderer import (
     LiveDynamicClusterTracker,
     StaticFloorGrid,
     clamp_direction_action_to_safe_goal,
-    load_recent_measured_points,
+    load_measured_map_points_and_stamps,
     load_static_grid_for_floor,
     render_ego_bev_and_composite,
+    sanitize_static_grid_with_live_points,
 )
 from embodied_navigation.agent.adapters.midterm_harness_bridge import MidtermHarnessBridge
 from embodied_navigation.agent.adapters.patrol_recovery import (
@@ -55,7 +56,9 @@ from embodied_navigation.agent.adapters.s1_patrol_handoff import (
     build_sandtable_and_revisit_cards,
     handle_s1_verdict_side_effects,
     ingest_s2_signage_observations,
+    is_navigation_chatter_anomaly,
     maybe_resume_goto_after_preempt,
+    should_trigger_urgent_s1_wakeup,
 )
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
@@ -140,7 +143,7 @@ def _is_action_confirmed_success(res: Mapping[str, Any] | None) -> bool:
         and res.get("success") is True
     )
 _DEFAULT_FAST_REDLINES = (
-    "输入为双联图：[左:前视RGB | 右:360°自车居中Ego-BEV(±5m，红圆/橙箭=动态目标与预测位移)]。Prefix B含子目标起点t_0双联图，对比t_0与t_now识别跌倒/异常/物体移位并设signal=\"ANOMALY\"或\"NEED_INSPECT\"。",
+    "输入为双联图：[左:前视RGB | 右:360°自车居中Ego-BEV(±5m，红圆/橙箭=动态目标与预测位移)]。Prefix B含子目标起点t_0双联图，对比t_0与t_now仅在人员跌倒/受伤/打斗/盗窃/烟火泄漏/物品倾倒等真实险情时设signal=\"ANOMALY\"或\"NEED_INSPECT\"；静态墙/车辆/低净空/常规让行/卡滞一律保持signal=\"NONE\"。",
     "S0/SCAN在GOTO中自动避静态墙与停放车辆：若action_feasibility.CONT.ok为true且track_deltas无closing=true(ttc_s<=3.0)，必须输出CONT，禁因侧后墙0.5-0.7m或远处静止物误输出HOLD。",
     "区分逼近冲突与静止阻挡：closing=true且ttc_s<=3.0才短暂HOLD或向safe_m>=0.6扇区让行；静止行人/车辆(v≈0)堵住FWD时优先选observed_free且safe_m>=0.5的DIAG_LEFT/DIAG_RIGHT绕行，避免死锁HOLD。",
 )
@@ -753,6 +756,8 @@ class Phase5EmbodiedLiveRunner:
         sig = str(getattr(verdict, "signal", "NONE") or "NONE").strip().upper()
         if sig == "NONE":
             return False
+        if sig == "ANOMALY" and is_navigation_chatter_anomaly(verdict):
+            return False
         note = str(getattr(verdict, "signal_note", "") or "")
         cd_key = (sig, note[:16])
         now = time.monotonic()
@@ -777,7 +782,7 @@ class Phase5EmbodiedLiveRunner:
             if callable(hint_fn):
                 sim_s = extract_observation_sim_time_s(waypoint_mailbox.read_observation(self.mailbox))
                 hint_fn(f"{sig}:{note or verdict.reason_code or 's1_signal'}", sim_s)
-        if sig in ("SUBGOAL_DONE", "ANOMALY"):
+        if should_trigger_urgent_s1_wakeup(verdict):
             if (now - self._last_s1_wakeup_mono) >= 12.0:
                 self._urgent_s1_wakeup = True
                 self._last_s1_wakeup_mono = now
@@ -1331,13 +1336,20 @@ class Phase5EmbodiedLiveRunner:
         if resized is None:
             return
         stamp_ns = time.monotonic_ns()
-        grid = load_static_grid_for_floor(
+        raw_grid = load_static_grid_for_floor(
             self.run_dir,
             robot_xyz[2],
             active_chart_npz=self._active_chart_npz,
         )
+        all_pts, all_stamps = load_measured_map_points_and_stamps(self.run_dir)
+        pts_stamp_ns: int | None = None
+        if all_pts.shape[0] > 0 and all_stamps.shape[0] == all_pts.shape[0]:
+            pts_stamp_ns = int(np.max(all_stamps))
+            recent_pts = all_pts[all_stamps >= (pts_stamp_ns - 600_000_000)]
+        else:
+            recent_pts = np.zeros((0, 3), dtype=np.float64)
+        grid = sanitize_static_grid_with_live_points(raw_grid, all_pts, all_stamps, robot_xyz=robot_xyz)
         self._latest_static_grid = grid
-        recent_pts, pts_stamp_ns = load_recent_measured_points(self.run_dir, window_s=0.60)
         self._last_measured_pts = recent_pts
         stamp_s = (pts_stamp_ns / 1e9) if pts_stamp_ns is not None else (stamp_ns / 1e9)
         overlays = self._live_track_extractor.update(
